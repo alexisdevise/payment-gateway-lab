@@ -103,6 +103,23 @@ curl -s -X POST localhost:8080/api/v1/merchant/payments/<payment_id>/refund \
 Sandbox PSP behaviour: token `tok_sandbox_decline` → `FAILED / card_declined`; `tok_sandbox_unavailable` →
 `503 + Retry-After`, payment stays `INITIATED` until retried with the same key.
 
+### Browser demo pages (dev only)
+
+Two plain HTML/JS pages in [`tools/demo/`](./tools/demo) play the consumer apps: a **checkout** (`ECOMMERCE`) that
+encrypts the consumer payload in the browser with WebCrypto (same format and AAD as `tools/EncryptPayload.java`) and
+authorizes, and a **merchant back-office** (`MERCHANT_BO`) that captures, voids and refunds. They are not in the jar
+nor the image (`tools/` is in `.dockerignore`). Serve them with the JDK's static server, on the port the `local`
+profile allows for CORS (`payment.dev-cors.allowed-origins`: `http://localhost:5500`, `http://127.0.0.1:5500`):
+
+```bash
+jwebserver -d "$(pwd)/tools/demo" -p 5500 -b 127.0.0.1     # then open http://localhost:5500
+```
+
+API URL, API keys and AES key are editable in each page's settings panel, pre-filled with the public demo values
+(kept in the browser's localStorage). The API has no list endpoint, so the back-office remembers the payment ids
+created from the checkout page in localStorage. Errors are shown as the raw RFC 7807 `ProblemDetail`.
+CORS is only enabled by the `local` profile, with explicit origins (never `*`).
+
 ## Tests
 
 ```bash

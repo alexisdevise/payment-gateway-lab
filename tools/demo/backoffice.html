@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Back-office démo · canal MERCHANT_BO</title>
+  <link rel="stylesheet" href="demo.css">
+</head>
+<body>
+<main>
+  <header class="top">
+    <h1>Back-office marchand</h1>
+    <nav><a href="index.html">Accueil</a><a href="ecommerce.html">← Checkout</a></nav>
+  </header>
+  <p class="lead">Canal <code>MERCHANT_BO</code> : capture, annulation (void) et remboursement d'un paiement
+    autorisé. Le marchand est déduit de la clé API, jamais du corps de la requête.</p>
+
+  <details class="card" id="settings">
+    <summary>Réglages</summary>
+    <div class="grid">
+      <div class="full"><label for="s-base">URL de l'API</label>
+        <input id="s-base" data-setting="baseUrl" inputmode="url" autocomplete="off"></div>
+      <div class="full"><label for="s-key">Clé API <span class="hint">(X-Api-Key, MERCHANT_BO)</span></label>
+        <input id="s-key" data-setting="merchantBoApiKey" autocomplete="off" spellcheck="false"></div>
+    </div>
+    <p class="small muted">Clés de démo publiques : <code>dev-merchant-bo-key-change-me</code> (merchant-demo),
+      <code>dev-other-merchant-key-change-me</code> (merchant-other : les paiements de merchant-demo répondent 404).
+      Mémorisées dans ce navigateur uniquement.</p>
+    <div class="actions"><button type="button" class="secondary" data-reset-settings>Valeurs de démo</button></div>
+  </details>
+
+  <form class="card" id="pick">
+    <h2>Paiement</h2>
+    <label for="known">Paiements créés depuis la page checkout <span class="hint">(mémoire locale du navigateur)</span></label>
+    <div class="row">
+      <select id="known"></select>
+      <button type="button" class="secondary" id="forget" title="Vider la liste locale">Vider</button>
+    </div>
+    <label for="pid" style="margin-top:12px">payment_id</label>
+    <div class="row">
+      <input id="pid" autocomplete="off" spellcheck="false" placeholder="UUID du paiement">
+      <button type="submit" id="load">Charger</button>
+    </div>
+  </form>
+
+  <section class="card result" id="state" hidden aria-live="polite"></section>
+
+  <section class="card" id="ops" hidden>
+    <h2>Opérations</h2>
+    <p class="small muted" id="hint"></p>
+    <div class="grid">
+      <div><label for="cap-amount">Capture <span class="hint">(vide = montant autorisé)</span></label>
+        <input id="cap-amount" inputmode="numeric" pattern="[0-9]*" placeholder="unités mineures"></div>
+      <div style="display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap">
+        <button type="button" id="capture">Capturer</button>
+        <button type="button" class="danger" id="void">Annuler (void)</button></div>
+      <div><label for="ref-amount">Remboursement <span class="hint">(unités mineures)</span></label>
+        <div class="row"><input id="ref-amount" inputmode="numeric" pattern="[0-9]*">
+          <button type="button" class="secondary" id="ref-full" title="Montant restant remboursable">Total</button></div></div>
+      <div><label for="ref-idem">Idempotency-Key <span class="hint">(obligatoire)</span></label>
+        <div class="row"><input id="ref-idem" autocomplete="off" spellcheck="false">
+          <button type="button" class="secondary" id="ref-idem-new">Nouvelle</button></div></div>
+      <div class="full"><button type="button" id="refund">Rembourser</button></div>
+    </div>
+    <p class="small muted" id="op-error" role="alert"></p>
+  </section>
+
+  <section class="card" hidden>
+    <h2>Journal des échanges</h2>
+    <div id="log"></div>
+  </section>
+</main>
+<script src="demo.js"></script>
+<script>
+(function () {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const { el } = Demo;
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  let current = null; // last PaymentResponse loaded
+
+  Demo.bindSettings($("settings"));
+
+  function fillKnown() {
+    const list = Demo.payments.list();
+    const sel = $("known");
+    sel.replaceChildren(el("option", { value: "", text: list.length ? "— choisir (" + list.length + ") —" : "— aucun paiement mémorisé —" }));
+    list.forEach(p => sel.append(el("option", { value: p.payment_id,
+      text: p.payment_id.slice(0, 8) + "… · " + Demo.formatMinor(p.amount_minor, p.currency) + " · " + p.status +
+        (p.created_at ? " · " + new Date(p.created_at).toLocaleString("fr-FR") : "") })));
+  }
+  fillKnown();
+  $("known").addEventListener("change", () => { if ($("known").value) { $("pid").value = $("known").value; load(); } });
+  $("forget").addEventListener("click", () => { Demo.payments.clear(); fillKnown(); });
+
+  const renewRefundKey = () => { $("ref-idem").value = Demo.newIdempotencyKey("refund"); };
+  renewRefundKey();
+  $("ref-idem-new").addEventListener("click", renewRefundKey);
+
+  $("pick").addEventListener("submit", ev => { ev.preventDefault(); load(); });
+
+  function paymentId() {
+    const id = $("pid").value.trim();
+    if (!UUID.test(id)) { $("op-error").textContent = "payment_id : UUID attendu."; return null; }
+    return id;
+  }
+
+  async function run(label, btn, req) {
+    $("op-error").textContent = "";
+    const s = Demo.settings.get();
+    btn.disabled = true;
+    try {
+      const r = await Demo.callApi(Object.assign({ apiKey: s.merchantBoApiKey }, req));
+      Demo.renderExchange($("log"), label, r);
+      if (r.ok && r.body && r.body.payment_id) {
+        current = r.body;
+        Demo.payments.upsert(r.body);
+        fillKnown();
+        $("known").value = r.body.payment_id;
+      }
+      renderState(r);
+      return r;
+    } finally { btn.disabled = false; }
+  }
+
+  async function load() {
+    const id = paymentId();
+    if (!id) { $("state").hidden = false; $("state").textContent = $("op-error").textContent; return; }
+    location.hash = id;
+    if (current && current.payment_id !== id) current = null; // never show another payment's state on a 404
+    await run("Lecture", $("load"), { method: "GET", path: "/api/v1/merchant/payments/" + id });
+  }
+
+  $("capture").addEventListener("click", () => {
+    const id = paymentId(); if (!id) return;
+    const raw = $("cap-amount").value.trim();
+    let body;
+    if (raw) {
+      const amount = Demo.parseMinor(raw);
+      if (amount === null) { $("op-error").textContent = "Montant de capture : entier positif."; return; }
+      body = { amount_minor: amount };
+    }
+    run("Capture", $("capture"), { method: "POST", path: "/api/v1/merchant/payments/" + id + "/capture", body });
+  });
+
+  $("void").addEventListener("click", () => {
+    const id = paymentId(); if (!id) return;
+    run("Annulation", $("void"), { method: "POST", path: "/api/v1/merchant/payments/" + id + "/void" });
+  });
+
+  $("ref-full").addEventListener("click", () => {
+    if (current) $("ref-amount").value = Math.max(0, current.captured_amount_minor - current.refunded_amount_minor);
+  });
+
+  $("refund").addEventListener("click", async () => {
+    const id = paymentId(); if (!id) return;
+    const amount = Demo.parseMinor($("ref-amount").value);
+    if (amount === null) { $("op-error").textContent = "Montant du remboursement : entier positif en unités mineures."; return; }
+    const key = $("ref-idem").value.trim();
+    if (!/^[A-Za-z0-9._:-]{8,128}$/.test(key)) {
+      $("op-error").textContent = "Idempotency-Key : 8 à 128 caractères parmi A-Z a-z 0-9 . _ : -"; return;
+    }
+    const r = await run("Remboursement", $("refund"), {
+      method: "POST", path: "/api/v1/merchant/payments/" + id + "/refund", idempotencyKey: key,
+      body: { amount_minor: amount } });
+    if (r.ok && r.headers["Idempotent-Replayed"] !== "true") renewRefundKey();
+  });
+
+  function renderState(r) {
+    const box = $("state");
+    box.hidden = false;
+    box.replaceChildren();
+    if (!r.ok) {
+      box.className = "card result err";
+      box.append(el("h2", { text: r.networkError ? "Erreur réseau" : "Erreur " + r.status + (r.body && r.body.code ? " · " + r.body.code : "") }),
+        el("p", { text: r.networkError || (r.body && (r.body.detail || r.body.title)) || "Réponse inattendue." }),
+        current ? el("p", { class: "small muted", text: "Dernier état connu affiché ci-dessous ; voir le journal pour le ProblemDetail complet." }) : null);
+      if (current) box.append(stateDetails(current));
+      return;
+    }
+    box.className = "card result ok";
+    const replayed = r.headers["Idempotent-Replayed"] === "true";
+    box.append(el("h2", {}, "État ", el("span", { class: "badge " + current.status, text: current.status }),
+      replayed ? el("span", { class: "small muted", text: "  (rejeu idempotent)" }) : null), stateDetails(current));
+  }
+
+  function stateDetails(p) {
+    const fmt = m => Demo.formatMinor(m, p.currency);
+    const refundable = p.captured_amount_minor - p.refunded_amount_minor;
+    $("ops").hidden = false;
+    $("hint").textContent = {
+      AUTHORIZED: "Possible : capture (totale ou partielle) ou annulation.",
+      CAPTURED: "Possible : remboursement partiel ou total (reste " + fmt(refundable) + ").",
+      INITIATED: "PSP en attente : rejouez l'autorisation avec la même Idempotency-Key.",
+    }[p.status] || "État final : toute opération renverra un ProblemDetail 409.";
+    $("ref-amount").placeholder = refundable > 0 ? "max " + refundable : "unités mineures";
+    return el("dl", { class: "kv" },
+      el("dt", { text: "payment_id" }), el("dd", {}, el("code", { text: p.payment_id })),
+      el("dt", { text: "Autorisé" }), el("dd", { text: fmt(p.amount_minor) }),
+      el("dt", { text: "Capturé" }), el("dd", { text: fmt(p.captured_amount_minor) }),
+      el("dt", { text: "Remboursé" }), el("dd", { text: fmt(p.refunded_amount_minor) }),
+      el("dt", { text: "PSP" }), el("dd", { text: (p.psp_code || "—") + " · " + (p.psp_reference || "—") }),
+      p.failure_code ? [el("dt", { text: "failure_code" }), el("dd", { text: p.failure_code })] : null,
+      el("dt", { text: "Mis à jour" }), el("dd", { text: p.updated_at ? new Date(p.updated_at).toLocaleString("fr-FR") : "—" }));
+  }
+
+  const fromHash = decodeURIComponent(location.hash.slice(1));
+  if (UUID.test(fromHash)) { $("pid").value = fromHash; load(); }
+})();
+</script>
+</body>
+</html>

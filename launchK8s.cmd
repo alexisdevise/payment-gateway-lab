@@ -4,15 +4,18 @@ if not exist .env (
     goto :end
 )
 
-echo [1/6] Selection du contexte Docker Desktop...
+rem Tous les objets du lab sont dans ce namespace (voir deploy/k8s/k8s-local.yml).
+set NS=payment
+
+echo [1/7] Selection du contexte Docker Desktop...
 kubectl config use-context docker-desktop
 if %errorlevel% neq 0 goto :error
 
-echo [2/6] Build de l'image Docker locale...
+echo [2/7] Build de l'image Docker locale...
 docker build -t payment-gateway-lab:local .
 if %errorlevel% neq 0 goto :error
 
-echo [3/6] Import de l'image dans tous les nodes du cluster...
+echo [3/7] Import de l'image dans tous les nodes du cluster...
 docker save payment-gateway-lab:local -o payment-gateway-lab.tar
 if %errorlevel% neq 0 goto :error
 
@@ -28,33 +31,42 @@ for /f "delims=" %%n in ('kubectl get nodes --no-headers -o custom-columns^=:met
 )
 del /f /q payment-gateway-lab.tar
 
-echo [4/6] Creation / mise a jour du Secret depuis .env...
-rem --dry-run=client -o yaml ^| apply : cree le Secret s'il n'existe pas, le met a jour sinon (rejouable).
-kubectl create secret generic payment-secrets --from-env-file=.env --dry-run=client -o yaml | kubectl apply -f -
+echo [4/7] metrics-server (requis par le HorizontalPodAutoscaler)...
+rem Docker Desktop ne l'installe pas, et le perd quand il recree le cluster : on l'applique a chaque fois (rejouable).
+kubectl apply -f deploy/k8s/addons/metrics-server.yml
 if %errorlevel% neq 0 goto :error
 
-echo [5/6] Deploiement dans Kubernetes...
+echo [5/7] Namespace %NS% et Secret depuis .env...
+rem --dry-run=client -o yaml ^| apply : cree l'objet s'il n'existe pas, le met a jour sinon (rejouable).
+rem Le namespace doit exister avant le Secret, et le Secret avant les pods qui le lisent.
+kubectl create namespace %NS% --dry-run=client -o yaml | kubectl apply -f -
+if %errorlevel% neq 0 goto :error
+kubectl create secret generic payment-secrets -n %NS% --from-env-file=.env --dry-run=client -o yaml | kubectl apply -f -
+if %errorlevel% neq 0 goto :error
+
+echo [6/7] Deploiement dans Kubernetes...
 kubectl apply -f deploy/k8s/k8s-local.yml
 if %errorlevel% neq 0 goto :error
 rem Restart de l'app : nouvelle image + Secret relu (un pod ne relit ses variables qu'au demarrage).
-rem Postgres n'est pas redemarre : inutile, ses donnees sont sur le PVC postgres-data.
+rem Postgres n'est pas redemarre : inutile, ses donnees sont sur le PVC postgres-data-postgres-0.
 rem Attention : POSTGRES_USER / POSTGRES_PASSWORD ne sont lus qu'a l'initialisation d'un volume VIDE.
 rem Si tu les changes dans .env, il faut repartir d'un volume neuf (efface toutes les donnees) :
-rem   kubectl delete deployment/postgres pvc/postgres-data  puis relancer ce script.
-kubectl rollout restart deployment/payment-app
+rem   kubectl delete statefulset/postgres pvc/postgres-data-postgres-0 -n payment  puis relancer ce script.
+kubectl rollout restart deployment/payment-app -n %NS%
 if %errorlevel% neq 0 goto :error
 
-echo [6/6] Attente du demarrage des pods...
+echo [7/7] Attente du demarrage des pods...
 rem 180 s : la startupProbe de Postgres tolere 150 s (initialisation d'un volume vide).
-kubectl rollout status deployment/postgres --timeout=180s
+kubectl rollout status statefulset/postgres -n %NS% --timeout=180s
 if %errorlevel% neq 0 goto :error
-kubectl rollout status deployment/payment-app --timeout=120s
+rem 300 s : 3 pods remplaces un par un, chacun avec jusqu'a 150 s de startupProbe.
+kubectl rollout status deployment/payment-app -n %NS% --timeout=300s
 if %errorlevel% neq 0 goto :error
 
 echo.
 rem Service de type LoadBalancer : Docker Desktop publie le port sur la machine, plus besoin de port-forward.
 echo Application deployee sur http://localhost:8080
-kubectl get svc payment-app
+kubectl get pods,svc,hpa,pdb -n %NS% -o wide
 goto :end
 
 :error

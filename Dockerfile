@@ -18,7 +18,9 @@ RUN --mount=type=cache,target=/root/.m2 sh mvnw -B -q package -DskipTests \
 FROM eclipse-temurin:21-jre
 WORKDIR /app
 
-RUN groupadd --system app && useradd --system --gid app --no-create-home app
+# Fixed numeric UID/GID: Kubernetes can only verify runAsNonRoot on a numeric user, and the pod securityContext
+# (runAsUser: 10001) must match it. 10001 stays outside the range of system users of the base image.
+RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid app --no-create-home app
 
 # Least-changing layers first: a code change only rebuilds the last (small) layer.
 COPY --from=build /workspace/target/extracted/dependencies/ ./
@@ -26,7 +28,7 @@ COPY --from=build /workspace/target/extracted/spring-boot-loader/ ./
 COPY --from=build /workspace/target/extracted/snapshot-dependencies/ ./
 COPY --from=build /workspace/target/extracted/application/ ./
 
-USER app
+USER 10001:10001
 EXPOSE 8080
 
 # Size the heap from the container memory limit (K8s resources.limits.memory), not from the host.

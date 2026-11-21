@@ -47,8 +47,22 @@ public record Money(long amountMinor, Currency currency) {
         }
     }
 
+    /**
+     * Human-readable major units with a decimal comma, e.g. 4990 EUR -> "49,90 EUR", 1500 JPY -> "1500 JPY".
+     * Pure long arithmetic on the ISO-4217 fraction digits: no float/double, no rounding.
+     */
     @Override
     public String toString() {
-        return amountMinor + " " + currency.getCurrencyCode();
+        int digits = Math.max(currency.getDefaultFractionDigits(), 0); // -1 for pseudo-currencies (XXX...)
+        String code = currency.getCurrencyCode();
+        if (digits == 0) {
+            return amountMinor + " " + code;
+        }
+        long divisor = 1;
+        for (int i = 0; i < digits; i++) {
+            divisor = Math.multiplyExact(divisor, 10L);
+        }
+        String fraction = Long.toString(amountMinor % divisor);
+        return amountMinor / divisor + "," + "0".repeat(digits - fraction.length()) + fraction + " " + code;
     }
 }
