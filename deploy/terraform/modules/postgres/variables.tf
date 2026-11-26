@@ -1,0 +1,108 @@
+variable "name" {
+  type = string
+}
+
+variable "resource_group_name" {
+  type = string
+}
+
+variable "location" {
+  type = string
+}
+
+variable "tenant_id" {
+  type = string
+}
+
+variable "postgres_version" {
+  type    = string
+  default = "16" # même version majeure qu'en local (postgres:16-alpine)
+}
+
+variable "sku_name" {
+  description = "B_ = burstable (dev), GP_ = general purpose (prod), MO_ = memory optimized."
+  type        = string
+  default     = "B_Standard_B1ms"
+}
+
+variable "storage_mb" {
+  type    = number
+  default = 32768
+}
+
+variable "storage_tier" {
+  type    = string
+  default = "P4"
+}
+
+variable "zone" {
+  type    = string
+  default = null
+}
+
+variable "delegated_subnet_id" {
+  type = string
+}
+
+variable "private_dns_zone_id" {
+  description = "Zone DNS privée se terminant par .postgres.database.azure.com, déjà liée au VNet."
+  type        = string
+}
+
+variable "backup_retention_days" {
+  type    = number
+  default = 7
+
+  validation {
+    condition     = var.backup_retention_days >= 7 && var.backup_retention_days <= 35
+    error_message = "backup_retention_days : entre 7 et 35."
+  }
+}
+
+variable "geo_redundant_backup_enabled" {
+  type    = bool
+  default = false
+}
+
+variable "high_availability" {
+  description = "HA zonale. Non disponible avec un SKU burstable (B_)."
+  type        = bool
+  default     = false
+}
+
+variable "administrator_login" {
+  type    = string
+  default = "pgadmin"
+}
+
+variable "administrator_password" {
+  description = "Mot de passe admin, valeur éphémère : jamais stockée dans le state."
+  type        = string
+  sensitive   = true
+  ephemeral   = true
+}
+
+variable "administrator_password_version" {
+  description = "À incrémenter pour pousser un nouveau mot de passe (rotation)."
+  type        = number
+  default     = 1
+}
+
+variable "database_name" {
+  type    = string
+  default = "payment_db"
+}
+
+variable "entra_administrators" {
+  description = "Administrateurs Entra ID : nom affiché => { object_id, principal_type (User, Group, ServicePrincipal) }."
+  type = map(object({
+    object_id      = string
+    principal_type = string
+  }))
+  default = {}
+}
+
+variable "tags" {
+  type    = map(string)
+  default = {}
+}

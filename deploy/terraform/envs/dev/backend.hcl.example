@@ -1,0 +1,4 @@
+# Copier en backend.hcl avec les valeurs de : terraform -chdir=../../bootstrap output backend_config
+resource_group_name  = "rg-tfstate-frc"
+storage_account_name = "sttfstatefrcxxxxx"
+container_name       = "tfstate"

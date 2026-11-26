@@ -142,7 +142,7 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 - [x] Unit, architecture and Testcontainers integration tests
 - [x] ADRs, `CLAUDE.md`, `AI.md`
 - [x] Multi-stage `Dockerfile`, app service in `docker-compose.yml`
-- [ ] Kubernetes manifests on `kind` (Deployment, Service, ConfigMap, Secret, probes, limits)
+- [x] Kubernetes manifests on `kind` (Deployment, Service, ConfigMap, Secret, probes, limits)
 - [ ] Observability: Micrometer business metrics, Prometheus, Grafana dashboard, alert rules (logs are already ECS JSON)
 - [ ] GitHub Actions: build, tests, image, deploy to kind
 - [ ] SQL performance: 1M+ rows, merchant reporting queries, index + `EXPLAIN ANALYZE` before/after

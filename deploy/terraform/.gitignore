@@ -1,0 +1,17 @@
+# Dossier de travail (providers, modules téléchargés)
+.terraform/
+# State local (bootstrap) et ses sauvegardes : peut contenir des données sensibles, jamais dans git
+*.tfstate
+*.tfstate.*
+# Plans sauvegardés (terraform plan -out) : binaires, contiennent les valeurs
+*.tfplan
+crash.log
+crash.*.log
+# Config du backend propre à chacun (voir backend.hcl.example)
+backend.hcl
+# Surcharges locales
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+# .terraform.lock.hcl est volontairement versionné
