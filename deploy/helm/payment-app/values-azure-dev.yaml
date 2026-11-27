@@ -1,0 +1,59 @@
+# Surcharge pour l'environnement Azure dev (deploy/terraform/envs/dev).
+# Chaque valeur "<...>" vient d'un output Terraform :
+#   terraform -chdir=deploy/terraform/envs/dev output
+# Déploiement :
+#   helm upgrade --install payment-app deploy/helm/payment-app -n payment --create-namespace \
+#     -f deploy/helm/payment-app/values-azure-dev.yaml --set image.digest=sha256:... (etc.)
+# Prérequis dans le cluster : External Secrets Operator, Container Insights configuré par
+# deploy/k8s/addons/azure-monitor-agentconfig.yml. Prérequis dans Key Vault : les secrets listés sous
+# secrets.externalSecrets.data, créés à la main (rôles Postgres : deploy/terraform/sql/001-app-roles.sql).
+
+image:
+  repository: <acr_login_server>/payment-gateway-lab # output acr_login_server
+  tag: 0.0.1
+  # Digest poussé par la CI (docker buildx ... --metadata-file), prioritaire sur le tag :
+  # digest: sha256:<64 caractères hex>
+  digest: ""
+  pullPolicy: IfNotPresent
+
+config:
+  # Pas encore de profil Spring "azure" dans l'appli : le profil local reste le seul à déclarer clés et consommateurs.
+  springProfilesActive: local
+  allowLocalProfile: true # dev seulement : en prod, le chart refuse "local"
+  dbUrl: <db_url> # output db_url (sslmode=require)
+
+waitForPostgres:
+  enabled: false # Postgres managé : déjà là, et l'appli réessaie au démarrage
+
+serviceAccount:
+  workloadIdentity:
+    enabled: true
+    clientId: <workload_identity_client_id> # output workload_identity_client_id
+    tenantId: <tenant_id> # output tenant_id
+
+secrets:
+  flywayUser:
+    enabled: true
+  externalSecrets:
+    enabled: true
+    vaultUrl: <key_vault_uri> # output key_vault_uri
+    # DB-USER / DB-PASSWORD (values.yaml) = rôle payment_app, jamais l'admin du serveur (coffre kv-...-adm).
+
+service:
+  # Pas d'IP publique directe : l'entrée passe par un ingress / Application Gateway avec WAF.
+  type: ClusterIP
+
+topologySpread:
+  zoneSpread: false # dev non zonal
+
+nodeSelector:
+  workload: payment # label du pool "apps" (modules/aks), le pool system est réservé aux add-ons
+
+networkPolicy:
+  defaultDeny: true
+  ingress:
+    fromNamespaces:
+      - app-routing-system # ingress controller managé d'AKS (add-on application routing)
+  egress:
+    postgres:
+      cidr: 10.20.4.0/24 # snet-postgres de dev (output subnet_address_prefixes de la stack)

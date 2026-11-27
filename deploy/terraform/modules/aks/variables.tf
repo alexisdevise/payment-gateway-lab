@@ -43,6 +43,23 @@ variable "private_cluster_enabled" {
   default = false
 }
 
+variable "run_command_enabled" {
+  description = "az aks command invoke. false en prod (contournerait le cluster privé)."
+  type        = bool
+  default     = true
+}
+
+variable "api_server_authorized_ip_ranges" {
+  description = "IP autorisées sur l'API server d'un cluster public (poste, runners). Ignoré si cluster privé."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = var.private_cluster_enabled || length(var.api_server_authorized_ip_ranges) > 0
+    error_message = "Cluster public : api_server_authorized_ip_ranges ne doit pas être vide (API server ouverte à Internet sinon)."
+  }
+}
+
 variable "zones" {
   description = "Zones de disponibilité des nodes. Vide = non zonal (régions sans zones, ou lab)."
   type        = list(string)

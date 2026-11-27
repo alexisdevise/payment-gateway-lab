@@ -25,3 +25,12 @@ During the initial generation pass, the following issues surfaced and were resol
 - Refund replay initially returned `200` on a previously declined refund instead of re-raising `psp_declined`.
 - Nested Spring Data repository interfaces were ignored by component scanning (moved to top-level interfaces).
 - Testcontainers bumped from `1.20.x` to `1.21.x` for compatibility with Docker Engine `29.9`.
+
+## Generation notes (2026-11-23 → 2026-11-27 — Azure IaC session)
+
+- Terraform for Azure generated under `deploy/terraform` (state bootstrap, network/AKS/ACR/Key Vault/Postgres
+  modules, `envs/dev`). Target architecture defined with me: only the app runs in AKS, all stateful services are
+  managed PaaS, fixed egress IP for PSP allowlists, no secret in the Terraform state (ephemeral + write-only).
+- Validated with Terraform 1.17.2 / azurerm 4.81.0 (`fmt`, `validate`); no `plan` against a real subscription yet.
+- Next batch (tests, Helm chart, CI, `envs/prod`) delivered through a worker / reviewer / security architect
+  subagent loop, up to 3 iterations: see [ADR-0005](./docs/adr/0005-multi-agent-review-loop.md).

@@ -1,0 +1,11 @@
+# Configuration non sensible. Les secrets sont dans le Secret {{ .Values.secrets.name }}.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payment-app-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" . | nindent 4 }}
+data:
+  SPRING_PROFILES_ACTIVE: {{ .Values.config.springProfilesActive | quote }}
+  DB_URL: {{ required "config.dbUrl est requis" .Values.config.dbUrl | quote }}

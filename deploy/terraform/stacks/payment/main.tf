@@ -1,0 +1,303 @@
+# Stack "payment" : assemble les modules pour UN environnement. Elle est appelée par envs/dev et envs/prod, qui ne
+# portent que leurs valeurs, leur backend (un state par env) et leur provider : le code de l'assemblage n'existe
+# qu'une fois. On préfère un dossier par env aux workspaces Terraform : un dossier se relit et s'isole mieux en CI.
+
+data "azurerm_client_config" "current" {}
+
+locals {
+  # Convention de nommage CAF : <type>-<workload>-<env>-<région>, ex. aks-payment-dev-frc.
+  name    = "${var.workload}-${var.environment}-${var.location_short}"
+  name_az = replace(local.name, "-", "") # pour les ressources sans tiret autorisé (ACR)
+
+  tags = merge(var.tags, {
+    workload    = var.workload
+    environment = var.environment
+    managed_by  = "terraform"
+  })
+
+  # Identité de l'appli dans Kubernetes : namespace et ServiceAccount du chart deploy/helm/payment-app.
+  k8s_namespace       = "payment"
+  k8s_service_account = "payment-app"
+
+  # Plan d'adressage, calculé (cidrsubnet(base, bits ajoutés, index)) plutôt que recopié à la main.
+  cidr_aks      = cidrsubnet(var.vnet_cidr, 6, 0) # /22 : nodes seulement (pods en overlay)
+  cidr_postgres = cidrsubnet(var.vnet_cidr, 8, 4) # /24
+  cidr_pe       = cidrsubnet(var.vnet_cidr, 8, 5) # /24 : Private Endpoints
+}
+
+resource "azurerm_resource_group" "this" {
+  name     = "rg-${local.name}"
+  location = var.location
+  tags     = local.tags
+}
+
+# --- Journaux ---------------------------------------------------------------------------------------------------
+
+resource "azurerm_log_analytics_workspace" "this" {
+  name                = "log-${local.name}"
+  resource_group_name = azurerm_resource_group.this.name
+  location            = azurerm_resource_group.this.location
+  sku                 = "PerGB2018"
+  retention_in_days   = var.log_retention_days # rétention « interactive » (requêtable), la plus chère
+  # Pas de clé partagée (primary_shared_key) : ingestion et requêtes en Entra ID uniquement (agents AKS en MSI).
+  local_authentication_enabled = false
+  tags                         = local.tags
+}
+
+# Les journaux d'audit (Key Vault, AKS, Postgres, ACR) arrivent dans la table AzureDiagnostics. Rétention totale
+# plus longue que la rétention interactive : au-delà, les données sont archivées (restaurables, peu coûteuses).
+resource "azurerm_log_analytics_workspace_table" "audit" {
+  for_each = toset(["AzureDiagnostics"])
+
+  name                    = each.key
+  workspace_id            = azurerm_log_analytics_workspace.this.id
+  retention_in_days       = var.log_retention_days
+  total_retention_in_days = var.log_total_retention_days
+}
+
+# --- Réseau -----------------------------------------------------------------------------------------------------
+
+module "network" {
+  source = "../../modules/network"
+
+  name                = local.name
+  resource_group_name = azurerm_resource_group.this.name
+  location            = azurerm_resource_group.this.location
+  address_space       = [var.vnet_cidr]
+
+  subnets = {
+    # Pas de NSG ici : AKS gère le sien sur les nodes, et un NSG mal réglé casse le trafic du plan de contrôle.
+    aks = {
+      address_prefixes = [local.cidr_aks]
+    }
+    postgres = {
+      address_prefixes = [local.cidr_postgres]
+      delegation = {
+        name    = "postgres-flexible"
+        service = "Microsoft.DBforPostgreSQL/flexibleServers"
+        actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
+      }
+      # Seuls les nodes AKS joignent Postgres. Le trafic interne au sous-réseau reste permis (réplication HA).
+      nsg_rules = concat(
+        [
+          { name = "allow-aks-postgres", priority = 100, access = "Allow", protocol = "Tcp", source_address_prefixes = [local.cidr_aks], destination_port_ranges = ["5432"] },
+          { name = "allow-intra-subnet", priority = 110, access = "Allow", protocol = "*", source_address_prefixes = [local.cidr_postgres], destination_port_ranges = ["*"] },
+        ],
+        # Runners self-hosted : exécution du script sql/001-app-roles.sql (création des rôles Postgres).
+        length(var.private_endpoint_allowed_cidrs) > 0 ? [
+          { name = "allow-runners-postgres", priority = 120, access = "Allow", protocol = "Tcp", source_address_prefixes = var.private_endpoint_allowed_cidrs, destination_port_ranges = ["5432"] },
+        ] : [],
+        [
+          { name = "deny-all-inbound", priority = 4096, access = "Deny", protocol = "*", source_address_prefixes = ["*"], destination_port_ranges = ["*"] },
+        ],
+      )
+    }
+    pe = {
+      address_prefixes = [local.cidr_pe]
+      # "Enabled" : les NSG s'appliquent aussi aux Private Endpoints (désactivé par défaut par Azure).
+      private_endpoint_network_policies = "Enabled"
+      nsg_rules = [
+        { name = "allow-aks-https", priority = 100, access = "Allow", protocol = "Tcp", source_address_prefixes = [local.cidr_aks], destination_port_ranges = ["443"] },
+        # Runners CI self-hosted (prod) : écriture des secrets Key Vault, push d'images ACR.
+        { name = "allow-runners-https", priority = 110, access = "Allow", protocol = "Tcp", source_address_prefixes = length(var.private_endpoint_allowed_cidrs) > 0 ? var.private_endpoint_allowed_cidrs : [local.cidr_aks], destination_port_ranges = ["443"] },
+        { name = "deny-all-inbound", priority = 4096, access = "Deny", protocol = "*", source_address_prefixes = ["*"], destination_port_ranges = ["*"] },
+      ]
+    }
+  }
+
+  nat_subnet_keys = ["aks"]
+  nat_zones       = var.zones
+
+  private_dns_zones = {
+    postgres = "${local.name}.private.postgres.database.azure.com"
+    keyvault = "privatelink.vaultcore.azure.net"
+    acr      = "privatelink.azurecr.io"
+  }
+
+  tags = local.tags
+}
+
+# --- AKS --------------------------------------------------------------------------------------------------------
+
+module "aks" {
+  source = "../../modules/aks"
+
+  name                       = local.name
+  resource_group_name        = azurerm_resource_group.this.name
+  location                   = azurerm_resource_group.this.location
+  tenant_id                  = data.azurerm_client_config.current.tenant_id
+  subnet_id                  = module.network.subnet_ids["aks"]
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.this.id
+
+  kubernetes_version              = var.kubernetes_version
+  sku_tier                        = var.aks_sku_tier
+  private_cluster_enabled         = var.aks_private_cluster_enabled
+  run_command_enabled             = !var.aks_private_cluster_enabled
+  api_server_authorized_ip_ranges = var.aks_api_server_authorized_ip_ranges
+  zones                           = var.zones
+  system_node_pool                = var.aks_system_node_pool
+  apps_node_pool                  = var.aks_apps_node_pool
+
+  tags = local.tags
+}
+
+# --- Registre d'images ------------------------------------------------------------------------------------------
+
+module "acr" {
+  source = "../../modules/acr"
+
+  name                       = "acr${local.name_az}"
+  resource_group_name        = azurerm_resource_group.this.name
+  location                   = azurerm_resource_group.this.location
+  sku                        = var.acr_sku
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.this.id
+
+  public_network_access_enabled = var.acr_public_network_access_enabled
+
+  pull_principal_ids = {
+    aks_kubelet = module.aks.kubelet_object_id
+  }
+
+  private_endpoint = var.acr_sku == "Premium" ? {
+    subnet_id           = module.network.subnet_ids["pe"]
+    private_dns_zone_id = module.network.private_dns_zone_ids["acr"]
+  } : null
+
+  tags = local.tags
+}
+
+# --- Identité workload de l'appli -------------------------------------------------------------------------------
+# Le pod (ServiceAccount payment/payment-app) obtient un token Entra de cette identité, sans aucun secret :
+# AKS signe le token du ServiceAccount, Entra ID vérifie la signature via l'OIDC issuer et la règle ci-dessous.
+# Aujourd'hui, seul External Secrets Operator s'en sert (serviceAccountRef) pour lire Key Vault.
+
+resource "azurerm_user_assigned_identity" "payment_app" {
+  name                = "id-${local.name}-app"
+  resource_group_name = azurerm_resource_group.this.name
+  location            = azurerm_resource_group.this.location
+  tags                = local.tags
+}
+
+resource "azurerm_federated_identity_credential" "payment_app" {
+  name      = "fic-${local.k8s_namespace}-${local.k8s_service_account}"
+  parent_id = azurerm_user_assigned_identity.payment_app.id # resource_group_name : déprécié en 4.x, déduit du parent
+  audience  = ["api://AzureADTokenExchange"]
+  issuer    = module.aks.oidc_issuer_url
+  subject   = "system:serviceaccount:${local.k8s_namespace}:${local.k8s_service_account}"
+}
+
+# --- Key Vault --------------------------------------------------------------------------------------------------
+
+module "keyvault" {
+  source = "../../modules/keyvault"
+
+  name                          = "kv-${local.name}"
+  resource_group_name           = azurerm_resource_group.this.name
+  location                      = azurerm_resource_group.this.location
+  tenant_id                     = data.azurerm_client_config.current.tenant_id
+  soft_delete_retention_days    = var.key_vault_soft_delete_retention_days
+  public_network_access_enabled = var.key_vault_public_network_access_enabled
+  network_default_action        = var.key_vault_network_default_action
+  allowed_ip_ranges             = var.deployer_ip_ranges
+  log_analytics_workspace_id    = azurerm_log_analytics_workspace.this.id
+
+  role_assignments = {
+    # Principal explicite (identité d'apply de l'environnement), pas « celui qui lance Terraform » : un plan lancé
+    # par quelqu'un d'autre ne doit pas déplacer le rôle.
+    deployer = {
+      role         = "Key Vault Secrets Officer" # secrets applicatifs créés à la main (rôles Postgres, clé AES...)
+      principal_id = var.key_vault_secrets_officer_principal_id
+    }
+    payment_app = {
+      role         = "Key Vault Secrets User" # lecture seule, via External Secrets Operator
+      principal_id = azurerm_user_assigned_identity.payment_app.principal_id
+    }
+  }
+
+  private_endpoint = {
+    subnet_id           = module.network.subnet_ids["pe"]
+    private_dns_zone_id = module.network.private_dns_zone_ids["keyvault"]
+  }
+
+  tags = local.tags
+}
+
+# Coffre ADMIN : uniquement les secrets d'administration (PG-ADMIN-PASSWORD). L'identité de l'appli n'y a aucun
+# rôle : même en cas de compromission du pod (ou d'ESO), le mot de passe admin du serveur reste hors d'atteinte.
+# Un seul coffre ne suffit pas : un rôle par secret n'est possible que pour des secrets créés par Terraform.
+module "keyvault_admin" {
+  source = "../../modules/keyvault"
+
+  name                          = "kv-${local.name}-adm"
+  resource_group_name           = azurerm_resource_group.this.name
+  location                      = azurerm_resource_group.this.location
+  tenant_id                     = data.azurerm_client_config.current.tenant_id
+  soft_delete_retention_days    = var.key_vault_soft_delete_retention_days
+  public_network_access_enabled = var.key_vault_public_network_access_enabled
+  network_default_action        = var.key_vault_network_default_action
+  allowed_ip_ranges             = var.deployer_ip_ranges
+  log_analytics_workspace_id    = azurerm_log_analytics_workspace.this.id
+
+  role_assignments = {
+    deployer = {
+      role         = "Key Vault Secrets Officer"
+      principal_id = var.key_vault_secrets_officer_principal_id
+    }
+  }
+
+  private_endpoint = {
+    subnet_id           = module.network.subnet_ids["pe"]
+    private_dns_zone_id = module.network.private_dns_zone_ids["keyvault"]
+  }
+
+  tags = local.tags
+}
+
+# --- PostgreSQL -------------------------------------------------------------------------------------------------
+
+# Ressource éphémère : le mot de passe existe le temps du plan/apply, il n'est jamais écrit dans le state.
+# Il n'est consommé que par des attributs write-only (Postgres et le secret Key Vault), poussés à la même
+# version : les deux restent cohérents.
+ephemeral "random_password" "postgres_admin" {
+  length           = 32
+  special          = true
+  override_special = "-_.~" # caractères sans risque dans une URL JDBC ou un fichier .env
+}
+
+module "postgres" {
+  source = "../../modules/postgres"
+
+  name                       = local.name
+  resource_group_name        = azurerm_resource_group.this.name
+  location                   = azurerm_resource_group.this.location
+  tenant_id                  = data.azurerm_client_config.current.tenant_id
+  log_analytics_workspace_id = azurerm_log_analytics_workspace.this.id
+
+  sku_name                     = var.postgres_sku_name
+  zone                         = length(var.zones) > 0 ? var.zones[0] : null
+  high_availability            = var.postgres_high_availability
+  backup_retention_days        = var.postgres_backup_retention_days
+  geo_redundant_backup_enabled = var.postgres_geo_redundant_backup
+
+  delegated_subnet_id = module.network.subnet_ids["postgres"]
+  private_dns_zone_id = module.network.private_dns_zone_ids["postgres"]
+
+  administrator_password         = ephemeral.random_password.postgres_admin.result
+  administrator_password_version = var.postgres_password_version
+  entra_administrators           = var.postgres_entra_administrators
+
+  tags = local.tags
+}
+
+# Mot de passe ADMIN du serveur : réservé à l'administration (création des rôles, voir ../../sql/001-app-roles.sql).
+# Il n'est PAS exposé à l'appli : l'ExternalSecret lit DB-USER / DB-PASSWORD, ceux du rôle de moindre privilège
+# payment_app, créés et rangés dans Key Vault hors Terraform (procédure dans le README).
+resource "azurerm_key_vault_secret" "pg_admin_password" {
+  name             = "PG-ADMIN-PASSWORD"
+  key_vault_id     = module.keyvault_admin.id # coffre admin ; attend la propagation RBAC (time_sleep du module)
+  value_wo         = ephemeral.random_password.postgres_admin.result
+  value_wo_version = var.postgres_password_version
+  content_type     = "password"
+  # Pas d'expiration_date : un secret expiré n'est plus lisible, la rotation se fait en incrémentant
+  # postgres_password_version (voir .checkov.yaml, CKV_AZURE_41).
+}

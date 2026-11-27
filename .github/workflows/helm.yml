@@ -1,0 +1,61 @@
+# CI du chart deploy/helm/payment-app : lint, rendu des trois jeux de valeurs, validation des manifests contre les
+# schémas Kubernetes. Aucun accès à un cluster ni à Azure.
+name: helm
+
+on:
+  pull_request:
+    paths:
+      - "deploy/helm/**"
+      - ".github/workflows/helm.yml"
+  push:
+    branches: [main]
+    paths:
+      - "deploy/helm/**"
+      - ".github/workflows/helm.yml"
+
+permissions:
+  contents: read
+
+env:
+  CHART: deploy/helm/payment-app
+  # Digest factice valide : values-azure-prod.yaml exige un digest (image.requireDigest).
+  DUMMY_DIGEST: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  KUBECONFORM_VERSION: v0.6.7
+
+jobs:
+  chart:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.17.3
+
+      - name: kubeconform
+        run: |
+          # TODO pin checksum : vérifier le sha256 de l'archive publiée avec la release.
+          curl -sSfL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C /usr/local/bin kubeconform
+
+      - name: helm lint
+        run: |
+          helm lint "$CHART"
+          helm lint "$CHART" -f "$CHART/values-azure-dev.yaml"
+          helm lint "$CHART" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" --set image.digest=$DUMMY_DIGEST
+
+      - name: helm template | kubeconform
+        run: |
+          set -euo pipefail
+          # -ignore-missing-schemas : SecretStore / ExternalSecret sont des CRD (External Secrets), sans schéma ici.
+          kc="kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0"
+          helm template payment-app "$CHART" -n payment | $kc
+          helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" | $kc
+          helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" --set image.digest=$DUMMY_DIGEST | $kc
+
+      - name: garde-fous (doivent échouer)
+        run: |
+          if helm template x "$CHART" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" >/dev/null 2>&1; then
+            echo "::error::la prod sans digest devrait être refusée"; exit 1; fi
+          if helm template x "$CHART" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" --set image.digest=$DUMMY_DIGEST --set config.springProfilesActive=local >/dev/null 2>&1; then
+            echo "::error::le profil local en prod devrait être refusé"; exit 1; fi

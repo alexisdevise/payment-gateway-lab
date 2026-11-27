@@ -6,10 +6,16 @@
 # "payment-secrets" (même nom qu'en local avec kind) : les manifests de l'appli ne changent pas.
 
 terraform {
+  required_version = ">= 1.11"
+
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
       version = "~> 4.40"
+    }
+    time = {
+      source  = "hashicorp/time"
+      version = "~> 0.13"
     }
   }
 }
@@ -25,11 +31,13 @@ resource "azurerm_key_vault" "this" {
   purge_protection_enabled   = true # un secret supprimé ne peut pas être purgé avant la fin de la rétention
   soft_delete_retention_days = var.soft_delete_retention_days
 
-  # Tant que le runner Terraform/CI est hors du VNet, il lui faut un accès public filtré par IP pour écrire
-  # les secrets (plan de données). Une fois les runners dans le VNet : public_network_access_enabled = false.
+  # Accès au plan de données :
+  #  - dev  : accès public, default_action = "Allow" ; la protection repose sur Entra ID + RBAC (pas de clé ni
+  #           d'access policy). Les runners GitHub hébergés ont des IP changeantes : un filtre IP les bloquerait.
+  #  - prod : accès public coupé ; runners self-hosted dans le VNet, qui passent par le Private Endpoint.
   public_network_access_enabled = var.public_network_access_enabled
   network_acls {
-    default_action = "Deny"
+    default_action = var.network_default_action
     bypass         = "AzureServices"
     ip_rules       = var.allowed_ip_ranges
   }
@@ -44,6 +52,27 @@ resource "azurerm_role_assignment" "this" {
   scope                = azurerm_key_vault.this.id
   role_definition_name = each.value.role
   principal_id         = each.value.principal_id
+}
+
+# Propagation RBAC Azure : un rôle tout juste attribué peut mettre plusieurs minutes à être effectif sur le plan
+# de données. Sans cette attente, l'écriture d'un secret juste après échoue en 403 au premier apply.
+resource "time_sleep" "rbac_propagation" {
+  create_duration = "90s"
+
+  triggers = {
+    role_assignments = join(",", [for k in sort(keys(azurerm_role_assignment.this)) : azurerm_role_assignment.this[k].id])
+  }
+}
+
+# Journal d'audit (qui a lu quel secret, quand) vers Log Analytics.
+resource "azurerm_monitor_diagnostic_setting" "this" {
+  name                       = "diag-${var.name}"
+  target_resource_id         = azurerm_key_vault.this.id
+  log_analytics_workspace_id = var.log_analytics_workspace_id
+
+  enabled_log {
+    category = "AuditEvent"
+  }
 }
 
 resource "azurerm_private_endpoint" "this" {

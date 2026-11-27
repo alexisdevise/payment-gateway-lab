@@ -29,7 +29,9 @@ Seule l'appli tourne dans Kubernetes (AKS, stateless). Tout ce qui a un état es
 | `modules/acr` | Registre, `AcrPull`, Private Endpoint optionnel |
 | `modules/keyvault` | Coffre RBAC, rôles, Private Endpoint |
 | `modules/postgres` | Flexible Server privé, base `payment_db`, admins Entra |
-| `envs/dev/` | Assemble les modules : un dossier et un state par environnement |
+| `stacks/payment` | Assemble les modules pour un environnement (écrit une seule fois) |
+| `envs/dev/`, `envs/prod/` | Valeurs de l'environnement, backend (un state par env), provider |
+| `*/tests/*.tftest.hcl` | Tests `terraform test` hors ligne (`mock_provider`, sans Azure) |
 
 ## Lancer
 
@@ -38,21 +40,100 @@ Prérequis : Terraform >= 1.11, Azure CLI, `az login`, puis `$env:ARM_SUBSCRIPTI
 ```powershell
 terraform -chdir=bootstrap init
 terraform -chdir=bootstrap apply
-terraform -chdir=bootstrap output backend_config   # à recopier dans envs/dev/backend.hcl
+terraform -chdir=bootstrap output backend_config   # à recopier dans envs/<env>/backend.hcl (tfstate-dev / tfstate-prod)
 
 cd envs/dev
 terraform init -backend-config=backend.hcl
-terraform plan -var-file=dev.tfvars -out=dev.tfplan
+terraform plan -var="key_vault_secrets_officer_principal_id=<object id>" `
+  -var='aks_api_server_authorized_ip_ranges=["<ton ip>/32"]' -out=dev.tfplan
 terraform apply dev.tfplan
 ```
 
-Sans souscription : `terraform init -backend=false` puis `terraform validate` vérifie le code sans rien créer.
+Sans souscription, rien n'est créé :
+
+```powershell
+terraform -chdir=stacks/payment init
+terraform -chdir=stacks/payment test     # idem dans modules/acr, modules/aks, modules/network, modules/postgres
+terraform -chdir=envs/prod init -backend=false
+terraform -chdir=envs/prod test          # les valeurs de prod passent toutes les validations
+```
+
+La CI ([.github/workflows/terraform.yml](../../.github/workflows/terraform.yml)) :
+
+- **PR** : fmt, validate, tests, tflint, checkov ([.checkov.yaml](.checkov.yaml), exceptions justifiées), puis
+  plan **dev uniquement** avec l'identité dev-pr (`-lock=false -refresh=false` : sans accès aux secrets, le plan
+  ne voit pas une dérive hors Terraform ; elle apparaît au plan de main). Le commentaire de PR est posté par
+  un job séparé qui ne lance pas Terraform (seul job avec `pull-requests: write`).
+- **main** : `plan-dev` → `apply-dev`, puis `plan-prod` → `apply-prod`. Chaque plan est enregistré, publié dans
+  le résumé du run, et **c'est ce plan-là** qui est appliqué : le relecteur de l'environnement `prod` approuve en
+  connaissant le plan. Les jobs prod tournent sur des runners self-hosted du VNet (`vars.PROD_RUNNER_LABEL`).
+- **Runners prod** : **éphémères (JIT)**, détruits après un job, dans un **groupe de runners** limité à ce dépôt et
+  au workflow `.github/workflows/terraform.yml@refs/heads/main`. Chaque job prod commence par une garde (push sur
+  main uniquement) et finit par un nettoyage (`tfplan`, `.terraform`, `~/.azure`). **Sur un dépôt personnel**
+  (pas de groupes de runners), les jobs prod ne doivent **pas** utiliser de runner self-hosted : un workflow de PR
+  pourrait le cibler et réutiliser ce qu'il a laissé.
+
+## Identités CI (OIDC, une identité fédérée par usage)
+
+| Identité | Sujet OIDC | Rôles Azure |
+|---|---|---|
+| **dev-pr** | `pull_request` | Reader sur le RG dev, Storage Blob Data Reader sur `tfstate-dev`. **Aucun** rôle Key Vault ni AKS (du code de PR ne lit aucun secret) |
+| **dev-plan** | `environment:dev-plan` (main) | Reader sur le RG dev, Azure Kubernetes Service Cluster User Role sur AKS dev, Key Vault Secrets User sur les deux coffres dev, Storage Blob Data Reader sur `tfstate-dev` |
+| **prod-plan** | `environment:prod-plan` | Les mêmes, sur les ressources prod et `tfstate-prod` |
+| **dev apply** | `environment:dev` | Contributor sur le RG dev ; Role Based Access Control Administrator avec **condition ABAC** limitée aux rôles AcrPull, Key Vault Secrets User, Key Vault Secrets Officer et Network Contributor ; Storage Blob Data Contributor sur `tfstate-dev` |
+| **prod apply** | `environment:prod` (relecteurs obligatoires) | Les mêmes, sur prod et `tfstate-prod` |
+
+**Risque résiduel accepté** : rafraîchir un secret géré par Terraform exige de pouvoir le lire. Les identités
+dev-plan et prod-plan lisent donc `PG-ADMIN-PASSWORD`, et prod-plan tourne sur chaque push sur `main`, **avant**
+l'approbation prod : du code fusionné sur `main` peut le lire. Parades : relecteurs aussi sur `prod-plan`, ou sortir
+ce secret de Terraform (auth Entra seule sur Postgres).
+
+- L'identité d'apply est aussi `key_vault_secrets_officer_principal_id` (une seule variable GitHub par
+  environnement, `DEV_KV_OFFICER_PRINCIPAL_ID` / `PROD_KV_OFFICER_PRINCIPAL_ID`) : c'est elle qui écrit
+  `PG-ADMIN-PASSWORD` dans le coffre admin `kv-<env>-adm`, sur lequel l'identité de l'appli n'a **aucun** rôle.
+- La stack crée son resource group : avec « Contributor sur le RG », le RG doit être créé avant (équipe
+  plateforme) et importé (`import {}`), sinon Contributor sur une souscription dédiée à l'environnement.
+- Les droits sur les conteneurs du state se déclarent dans le bootstrap (`state_writers`, `state_readers`).
+- Aucune identité prod n'est utilisable depuis une PR.
+
+## Environnements GitHub à configurer
+
+À créer dans Settings > Environments, ou par code avec [deploy/github](../github/main.tf) (provider
+`integrations/github`, validé hors ligne, jamais appliqué) :
+
+| Environnement | Branche de déploiement | Relecteurs | Identité (variables `AZURE_CLIENT_ID`, `AZURE_SUBSCRIPTION_ID`) |
+|---|---|---|---|
+| `dev-plan` | `main` uniquement | non | dev-plan |
+| `dev` | `main` uniquement | non | dev apply |
+| `prod-plan` | `main` uniquement | non | prod-plan |
+| `prod` | `main` uniquement | **oui**, sans auto-approbation | prod apply |
+
+Aucun secret GitHub, ni au niveau dépôt ni au niveau environnement : tout est OIDC. Ces protections ne valent que si
+elles sont réellement configurées ; les commentaires du workflow ne protègent rien.
+
+## Rôles Postgres (une fois par environnement, hors Terraform)
+
+Terraform ne crée que l'admin du serveur (`pgadmin`, mot de passe sous `PG-ADMIN-PASSWORD` dans le coffre
+**admin** `kv-<env>-adm`, distinct du coffre lu par l'appli). L'appli utilise deux rôles de moindre privilège ([sql/001-app-roles.sql](sql/001-app-roles.sql)) :
+
+1. Depuis le VNet (runner self-hosted : `runner_cidrs` ouvre aussi 5432 vers `snet-postgres` ; en dev,
+   `az aks command invoke`), avec `PG-ADMIN-PASSWORD` dans un `PGPASSFILE` temporaire :
+   `psql "host=<fqdn> dbname=payment_db user=pgadmin sslmode=require" -f sql/001-app-roles.sql`
+   (les deux mots de passe des rôles sont demandés par `\prompt`, jamais passés en ligne de commande).
+2. Ranger dans Key Vault : `DB-USER` = `payment_app`, `DB-PASSWORD`, `DB-MIGRATOR-USER` = `payment_migrator`,
+   `DB-MIGRATOR-PASSWORD` (`az keyvault secret set`).
+3. L'ExternalSecret du chart les mappe : `payment_app` pour l'appli (DML), `payment_migrator` pour Flyway (DDL).
+
+Cible passwordless : `pgaadauth_create_principal` pour l'identité managée de l'appli (voir le script).
 
 ## Choix et points d'attention
 
-- **Aucun secret dans le state.** Le mot de passe Postgres est une ressource `ephemeral` passée à des attributs
-  write-only (`administrator_password_wo`, `value_wo`). Rotation : incrémenter `postgres_password_version`.
-  La clé AES et les hash des clés API sont mis dans Key Vault hors Terraform.
+- **Secrets et state.** Le mot de passe admin Postgres est une ressource `ephemeral` passée à des attributs
+  write-only (`administrator_password_wo`, `value_wo`) : il n'est ni dans le state ni dans le plan. Rotation :
+  incrémenter `postgres_password_version`. La clé AES et les hash des clés API sont mis dans Key Vault hors
+  Terraform. Log Analytics sans clé partagée (`local_authentication_enabled = false`). Ce qui reste : le state
+  contient les autres attributs des ressources (id, FQDN...), et l'artefact `tfplan` de la CI embarque une copie
+  du state précédent (artefact privé au run, rétention 1 jour, supprimé du runner en fin de job).
 - **Secrets dans le cluster.** External Secrets Operator lit Key Vault avec l'identité workload et crée le Secret
   `payment-secrets` (même nom qu'avec kind) : les manifests de l'appli ne changent pas.
 - **Cible passwordless.** Postgres accepte déjà l'auth Entra. Il reste à créer le rôle de l'identité dans Postgres
@@ -62,14 +143,32 @@ Sans souscription : `terraform init -backend=false` puis `terraform validate` v�
   `depends_on` : AKS n'est créé qu'après l'association NAT, Postgres qu'après le lien DNS.
 - **Garde-fous** : `prevent_destroy` sur la base et le state, `ignore_changes` sur la zone Postgres (bascule HA)
   et le nombre de nodes (autoscaler), purge protection sur Key Vault.
-- **Accès Key Vault depuis la CI.** Tant que les runners sont hors du VNet, le coffre garde un accès public filtré
-  par IP (`deployer_ip_ranges`). Avec des runners dans le VNet : accès public coupé.
+- **Accès Key Vault depuis la CI.** Dev : accès public avec `default_action = "Allow"`, la garde est Entra ID +
+  RBAC (les runners GitHub hébergés ont des IP changeantes, un filtre IP les bloquerait). Prod : accès public
+  coupé, `Deny`, runners self-hosted passant par le Private Endpoint. `time_sleep` de 90 s après l'attribution
+  des rôles : la propagation RBAC sur le plan de données n'est pas immédiate.
+- **Journaux d'audit** vers Log Analytics : Key Vault (AuditEvent), AKS (kube-audit-admin, guard), Postgres
+  (PostgreSQLLogs, avec log_connections / log_disconnections), ACR (connexions, push/pull). Prod : 365 jours de
+  rétention totale (table AzureDiagnostics), dont 90 consultables.
+- **Secrets et Container Insights.** L'agent collecte par défaut les variables d'environnement des conteneurs :
+  coupé par `deploy/k8s/addons/azure-monitor-agentconfig.yml` et `AZMON_COLLECT_ENV=false` dans le chart.
+  Correctif cible côté appli (suivi, non fait) : secrets montés en fichiers et lus par Spring `configtree:`.
+- **Filtrage réseau** : NSG sur `snet-postgres` (5432 depuis `snet-aks` seulement) et `snet-pe` (443 depuis
+  `snet-aks` et les runners), refus explicite ensuite ; NetworkPolicy du chart en entrée et en sortie.
+- **Tests sans Azure.** `mock_provider` simule azurerm : on teste le nommage, l'adressage, les validations
+  croisées (HA interdite en burstable, Private Endpoint ACR seulement en Premium). Le test prod évalue le vrai module AKS
+  (`override_resource`) et vérifie l'output `posture` (SKU, cluster privé, HA, rétention).
 - **Terraform face à Helm.** Terraform pose le socle (change rarement), Helm/GitOps déploie l'appli (à chaque
-  release). Les outputs d'`envs/dev` (ACR, URL JDBC, URI Key Vault, client id) alimentent les values du chart.
+  release). Les outputs d'`envs/<env>` (ACR, URL JDBC, URI Key Vault, client id) alimentent les values du chart
+  [deploy/helm/payment-app](../helm/payment-app/values-azure-dev.yaml).
+
+- **Refactor sans `moved`.** dev n'a jamais été appliqué : le passage à `stacks/payment` n'a pas besoin de blocs
+  `moved`. Si un state existait d'avant ce refactor, il faudrait des `moved { from = azurerm_x.y, to = module.payment.azurerm_x.y }`.
+- **Ingress** : add-on AKS application routing (`web_app_routing`, NGINX managé dans `app-routing-system`),
+  référencé par la NetworkPolicy du chart.
 
 ## Pour aller plus loin (hors lab, pour des raisons de coût)
 
 Front Door ou Application Gateway avec WAF en entrée, Azure Firewall et hub (topologie hub & spoke de la landing
 zone), Managed Prometheus et Grafana, Azure Policy (refus des IP publiques, tags obligatoires), Defender for
-Containers. Côté CI : `fmt -check`, `validate`, `tflint` et `checkov` sur la PR, plan commenté, apply au merge,
-authentification par OIDC (identité fédérée GitHub, sans secret client).
+Containers, signature des images (Notation + Ratify).

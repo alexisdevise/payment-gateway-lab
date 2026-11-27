@@ -3,6 +3,8 @@
 # un StatefulSet dans AKS comme en local avec kind.
 
 terraform {
+  required_version = ">= 1.11"
+
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
@@ -67,6 +69,28 @@ resource "azurerm_postgresql_flexible_server_database" "this" {
 
   lifecycle {
     prevent_destroy = true # la base de paiement ne se supprime pas par un terraform apply mal relu
+  }
+}
+
+# Traçabilité : chaque connexion / déconnexion apparaît dans les journaux du serveur.
+resource "azurerm_postgresql_flexible_server_configuration" "this" {
+  for_each = {
+    log_connections    = "on"
+    log_disconnections = "on"
+  }
+
+  name      = each.key
+  server_id = azurerm_postgresql_flexible_server.this.id
+  value     = each.value
+}
+
+resource "azurerm_monitor_diagnostic_setting" "this" {
+  name                       = "diag-psql-${var.name}"
+  target_resource_id         = azurerm_postgresql_flexible_server.this.id
+  log_analytics_workspace_id = var.log_analytics_workspace_id
+
+  enabled_log {
+    category = "PostgreSQLLogs"
   }
 }
 

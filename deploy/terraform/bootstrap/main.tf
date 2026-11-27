@@ -3,6 +3,9 @@
 # Problème de l'œuf et de la poule : ce state-ci ne peut pas être stocké dans le compte qu'il crée.
 # Il reste donc en LOCAL (petit, sans secret, une seule fois par souscription). Alternative courante : le créer
 # par un script az CLI, ou le confier à l'équipe plateforme (landing zone).
+#
+# Droits nécessaires pour le lancer : Owner (ou Contributor + User Access Administrator) sur la souscription :
+# il pose un verrou de gestion et des attributions de rôle.
 
 terraform {
   required_version = ">= 1.11"
@@ -69,16 +72,46 @@ resource "azurerm_storage_account" "tfstate" {
   }
 }
 
+# prevent_destroy ne protège que contre Terraform. Le verrou protège aussi contre le portail, az CLI, un script :
+# même un Owner doit d'abord retirer le verrou pour supprimer le compte.
+resource "azurerm_management_lock" "tfstate" {
+  name       = "lock-tfstate-cannot-delete"
+  scope      = azurerm_storage_account.tfstate.id
+  lock_level = "CanNotDelete"
+  notes      = "State Terraform de tous les environnements : ne pas supprimer."
+}
+
+# Un conteneur par environnement : les droits se donnent par conteneur, l'identité de dev ne lit pas le state prod.
 resource "azurerm_storage_container" "tfstate" {
-  name                  = "tfstate"
+  for_each = toset(var.environments)
+
+  name                  = "tfstate-${each.key}"
   storage_account_id    = azurerm_storage_account.tfstate.id
   container_access_type = "private"
 }
 
-# Celui qui lance le bootstrap (humain ou pipeline) doit pouvoir lire/écrire le state.
+# Celui qui lance le bootstrap (humain ou pipeline) doit pouvoir lire/écrire le state de tous les environnements.
 # Le verrou du state = un « lease » posé sur le blob par le backend azurerm pendant plan/apply.
-resource "azurerm_role_assignment" "state_writer" {
+resource "azurerm_role_assignment" "bootstrap_writer" {
   scope                = azurerm_storage_account.tfstate.id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = data.azurerm_client_config.current.object_id
+}
+
+# Droits des identités CI, limités au conteneur de LEUR environnement (voir le README pour la liste des identités).
+locals {
+  container_role_assignments = merge(
+    { for pair in flatten([for env, ids in var.state_writers : [for id in ids : { env = env, id = id }]]) :
+    "writer-${pair.env}-${pair.id}" => { env = pair.env, id = pair.id, role = "Storage Blob Data Contributor" } },
+    { for pair in flatten([for env, ids in var.state_readers : [for id in ids : { env = env, id = id }]]) :
+    "reader-${pair.env}-${pair.id}" => { env = pair.env, id = pair.id, role = "Storage Blob Data Reader" } },
+  )
+}
+
+resource "azurerm_role_assignment" "container" {
+  for_each = local.container_role_assignments
+
+  scope                = azurerm_storage_container.tfstate[each.value.env].id
+  role_definition_name = each.value.role
+  principal_id         = each.value.id
 }

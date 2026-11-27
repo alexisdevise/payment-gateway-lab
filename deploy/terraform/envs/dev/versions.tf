@@ -11,6 +11,10 @@ terraform {
       source  = "hashicorp/random"
       version = "~> 3.7"
     }
+    time = {
+      source  = "hashicorp/time"
+      version = "~> 0.13"
+    }
   }
   # Le fichier .terraform.lock.hcl (versions exactes + hash des providers) est commité : même provider partout.
 }

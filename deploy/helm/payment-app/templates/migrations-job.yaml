@@ -1,0 +1,160 @@
+{{- if .Values.migrations.job.enabled }}
+{{- with .Values.secrets.externalSecrets }}
+# Identifiants du rôle payment_migrator, dans un Secret à part que SEUL le Job de migration monte.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: payment-migrator-secrets
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" $ | nindent 4 }}
+spec:
+  refreshInterval: {{ .refreshInterval }}
+  secretStoreRef:
+    kind: SecretStore
+    name: payment-keyvault
+  target:
+    name: payment-migrator-secrets
+    creationPolicy: Owner
+  data:
+    - secretKey: DB_MIGRATOR_USER
+      remoteRef:
+        key: {{ .migratorKeys.user }}
+    - secretKey: DB_MIGRATOR_PASSWORD
+      remoteRef:
+        key: {{ .migratorKeys.password }}
+{{- end }}
+---
+# ServiceAccount du Job : sans Workload Identity, sans token Kubernetes. Il ne parle qu'à Postgres.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: payment-migrations
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# Job Flyway, lancé par Helm :
+#  - pre-upgrade  : le schéma est migré AVANT que la nouvelle version de l'appli ne démarre ;
+#  - post-install : au premier install, le Secret (ExternalSecret) et le ServiceAccount ci-dessus n'existent qu'après
+#    la création des ressources normales. Les pods de l'appli échouent leur readiness jusqu'à la fin de la
+#    migration, puis redémarrent sur un schéma à jour.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: payment-migrations
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrations.job.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.job.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: payment-migrations
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/part-of: payment-gateway-lab
+    spec:
+      restartPolicy: Never
+      serviceAccountName: payment-migrations
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: flyway
+          image: {{ include "payment-app.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: payment-app-config
+          env:
+            - name: AZMON_COLLECT_ENV
+              value: "false"
+            # Pas de serveur web : le contexte Spring démarre, Flyway migre, puis le processus doit s'arrêter
+            # (voir l'avertissement NON VÉRIFIÉ de values.yaml).
+            - name: SPRING_MAIN_WEB_APPLICATION_TYPE
+              value: none
+            - name: SPRING_FLYWAY_ENABLED
+              value: "true"
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: payment-migrator-secrets
+                  key: DB_MIGRATOR_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: payment-migrator-secrets
+                  key: DB_MIGRATOR_PASSWORD
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.migrations.job.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+{{- if .Values.networkPolicy.enabled }}
+---
+# Le Job n'accepte aucune connexion entrante et ne sort que vers le DNS et Postgres.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: payment-migrations
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: payment-migrations
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        {{- if .Values.networkPolicy.egress.postgres.cidr }}
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.egress.postgres.cidr }}
+        {{- else }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.egress.postgres.port }}
+{{- end }}
+{{- end }}

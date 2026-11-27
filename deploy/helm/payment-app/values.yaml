@@ -1,0 +1,138 @@
+# Valeurs par défaut = cluster LOCAL (kind / Docker Desktop).
+#
+# ATTENTION : ce chart REMPLACE les objets de l'appli de deploy/k8s/k8s-local.yml (Deployment, Service, HPA, PDB,
+# NetworkPolicy payment-app-http). Ne pas appliquer les deux : mêmes noms, ils s'écraseraient.
+# Postgres en local avec le chart : voir README.md (docker compose, ou la seule section StatefulSet de k8s-local.yml).
+# Sur Azure : surcharger avec values-azure-dev.yaml / values-azure-prod.yaml (valeurs issues des outputs Terraform).
+
+image:
+  repository: payment-gateway-lab
+  tag: local
+  # sha256:... : prioritaire sur le tag. Recommandé hors local (un tag peut être réécrit, pas un digest).
+  digest: ""
+  # true : refus de rendre le chart sans digest valide (sha256:<64 hex>). Activé en prod.
+  requireDigest: false
+  pullPolicy: Never # image importée dans les nodes par launchK8s.cmd, sans registry
+
+# Configuration non sensible (ConfigMap, lue par envFrom).
+config:
+  springProfilesActive: local # DEV ONLY : seed de données et CORS des pages de démo
+  # Garde-fou : le chart refuse un profil contenant "local" si false (prod).
+  allowLocalProfile: true
+  dbUrl: jdbc:postgresql://postgres:5432/payment_db # Service headless du StatefulSet local
+
+# Attente de Postgres avant de démarrer (équivalent du depends_on: service_healthy). Inutile avec un Postgres managé.
+waitForPostgres:
+  enabled: true
+  host: postgres
+  port: 5432
+  image: busybox:1.36
+
+serviceAccount:
+  name: payment-app # = sujet de l'identité fédérée Terraform : system:serviceaccount:payment:payment-app
+  # Workload Identity : le pod reçoit un token Entra de l'identité managée, sans secret.
+  workloadIdentity:
+    enabled: false
+    clientId: "" # output Terraform workload_identity_client_id
+    tenantId: ""
+
+# Secret "payment-secrets" lu par le Deployment. Mêmes clés qu'en local (.env) dans tous les cas.
+secrets:
+  name: payment-secrets
+  # false : le Secret est créé à part (launchK8s.cmd depuis .env).
+  # true  : External Secrets Operator le crée à partir de Key Vault (nécessite ESO installé dans le cluster).
+  externalSecrets:
+    enabled: false
+    vaultUrl: "" # output Terraform key_vault_uri
+    refreshInterval: 1h
+    # clé du Secret Kubernetes => nom du secret dans Key Vault (les "_" y sont interdits, d'où les tirets)
+    data:
+      POSTGRES_USER: DB-USER
+      POSTGRES_PASSWORD: DB-PASSWORD
+      PAYMENT_CRYPTO_KEY_DEV: PAYMENT-CRYPTO-KEY-DEV
+      API_KEY_SHA256_CHECKOUT_WEB: API-KEY-SHA256-CHECKOUT-WEB
+      API_KEY_SHA256_MERCHANT_BACKOFFICE: API-KEY-SHA256-MERCHANT-BACKOFFICE
+      API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE: API-KEY-SHA256-OTHER-MERCHANT-BACKOFFICE
+
+    # Secrets du rôle de migration (payment_migrator), dans Key Vault.
+    migratorKeys:
+      user: DB-MIGRATOR-USER
+      password: DB-MIGRATOR-PASSWORD
+
+  # Mode 1 (simple) : Flyway tourne dans le pod de l'appli avec le rôle payment_migrator (SPRING_FLYWAY_USER).
+  # Inconvénient : les identifiants DDL sont dans chaque pod de l'appli. false en local (.env ne les contient pas).
+  flywayUser:
+    enabled: false
+
+# Mode 2 (cible) : Flyway dans un Job à part (hook Helm), seul détenteur des identifiants du migrateur ; l'appli
+# démarre avec SPRING_FLYWAY_ENABLED=false et ne voit jamais ces identifiants. Exclusif avec secrets.flywayUser.
+# NON VÉRIFIÉ : le Job lance l'image de l'appli en mode non web (spring.main.web-application-type=none) pour
+# qu'elle s'arrête après la migration. Sans modification de src/, rien ne garantit que le contexte démarre sans
+# les secrets métier, ni qu'aucun thread non-daemon ne le garde en vie : à valider (ou ajouter un mode
+# "migrate-only" côté appli). Désactivé par défaut pour cette raison.
+migrations:
+  job:
+    enabled: false
+    backoffLimit: 2
+    activeDeadlineSeconds: 600 # une migration qui dure plus de 10 min est abandonnée
+    resources:
+      requests:
+        memory: 384Mi
+        cpu: 250m
+      limits:
+        memory: 768Mi
+
+service:
+  # LoadBalancer en local : Docker Desktop publie le port sur localhost:8080.
+  type: LoadBalancer
+  port: 8080
+  annotations: {}
+
+# Le HPA calcule son % de CPU par rapport à requests.cpu.
+resources:
+  requests:
+    memory: 512Mi
+    cpu: 250m
+  limits:
+    memory: 1Gi
+    cpu: 1000m
+
+autoscaling:
+  minReplicas: 3
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+  scaleDownStabilizationWindowSeconds: 300 # évite le yo-yo
+
+podDisruptionBudget:
+  minAvailable: 2
+
+# Répartition des pods : par node toujours, et par zone de disponibilité si zoneSpread (cluster zonal).
+topologySpread:
+  zoneSpread: false
+
+nodeSelector: {}
+tolerations: []
+
+networkPolicy:
+  enabled: true
+  # Refus de tout trafic entrant ET sortant dans le namespace, sauf ce qui est autorisé ensuite.
+  # Laisser à false si une autre ressource (équipe plateforme) le pose déjà.
+  defaultDeny: false
+  ingress:
+    # Namespaces autorisés à joindre l'API sur 8080 (ex. celui de l'ingress controller).
+    # Vide = de partout (local : le LoadBalancer de Docker Desktop n'a pas de namespace source).
+    fromNamespaces: []
+  egress:
+    postgres:
+      # CIDR du sous-réseau Postgres (Azure). Vide = pod Postgres local (label app.kubernetes.io/name=postgres).
+      cidr: ""
+      port: 5432
+    # Appels sortants HTTPS (PSP). Internet seulement : les plages privées et l'IMDS (169.254.0.0/16) sont exclues.
+    # En prod, à restreindre aux FQDN des PSP (CiliumNetworkPolicy toFQDNs, ou Azure Firewall).
+    https:
+      enabled: true
+      exceptCidrs:
+        - 10.0.0.0/8
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 169.254.0.0/16

@@ -15,6 +15,10 @@ variable "location" {
   type = string
 }
 
+variable "log_analytics_workspace_id" {
+  type = string
+}
+
 variable "sku" {
   type    = string
   default = "Basic"
@@ -44,6 +48,11 @@ variable "private_endpoint" {
     private_dns_zone_id = string
   })
   default = null
+
+  validation {
+    condition     = var.private_endpoint == null || var.sku == "Premium"
+    error_message = "Un Private Endpoint ACR exige le SKU Premium."
+  }
 }
 
 variable "tags" {

@@ -14,6 +14,10 @@ variable "tenant_id" {
   type = string
 }
 
+variable "log_analytics_workspace_id" {
+  type = string
+}
+
 variable "postgres_version" {
   type    = string
   default = "16" # même version majeure qu'en local (postgres:16-alpine)
@@ -68,6 +72,11 @@ variable "high_availability" {
   description = "HA zonale. Non disponible avec un SKU burstable (B_)."
   type        = bool
   default     = false
+
+  validation {
+    condition     = !(var.high_availability && startswith(var.sku_name, "B_"))
+    error_message = "La HA n'est pas disponible avec un SKU burstable (B_) : prendre un GP_ ou MO_."
+  }
 }
 
 variable "administrator_login" {

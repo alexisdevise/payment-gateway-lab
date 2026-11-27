@@ -2,6 +2,8 @@
 # En landing zone CAF, ce VNet serait appairé (peering) au hub de l'équipe plateforme (firewall, DNS, VPN).
 
 terraform {
+  required_version = ">= 1.11"
+
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
@@ -41,6 +43,49 @@ resource "azurerm_subnet" "this" {
       }
     }
   }
+}
+
+# --- NSG : filtrage L4 par sous-réseau ----------------------------------------------------------------------------
+# Un NSG n'est créé que pour les sous-réseaux qui déclarent des nsg_rules. Les règles par défaut d'Azure
+# (AllowVnetInBound, priorité 65000) laissent tout le VNet entrer : chaque liste se termine donc par un refus
+# explicite, de priorité plus forte (numéro plus petit) que 65000.
+
+locals {
+  subnets_with_nsg = { for k, s in var.subnets : k => s if s.nsg_rules != null }
+}
+
+resource "azurerm_network_security_group" "this" {
+  for_each = local.subnets_with_nsg
+
+  name                = "nsg-${each.key}-${var.name}"
+  resource_group_name = var.resource_group_name
+  location            = var.location
+  tags                = var.tags
+
+  dynamic "security_rule" {
+    for_each = each.value.nsg_rules
+    content {
+      name                       = security_rule.value.name
+      priority                   = security_rule.value.priority
+      direction                  = security_rule.value.direction
+      access                     = security_rule.value.access
+      protocol                   = security_rule.value.protocol
+      source_port_range          = "*"
+      destination_address_prefix = security_rule.value.destination_address_prefix
+      # Azure distingue « une valeur » (attribut singulier, accepte "*" ou un service tag) et « une liste ».
+      source_address_prefix   = length(security_rule.value.source_address_prefixes) == 1 ? security_rule.value.source_address_prefixes[0] : null
+      source_address_prefixes = length(security_rule.value.source_address_prefixes) > 1 ? security_rule.value.source_address_prefixes : null
+      destination_port_range  = length(security_rule.value.destination_port_ranges) == 1 ? security_rule.value.destination_port_ranges[0] : null
+      destination_port_ranges = length(security_rule.value.destination_port_ranges) > 1 ? security_rule.value.destination_port_ranges : null
+    }
+  }
+}
+
+resource "azurerm_subnet_network_security_group_association" "this" {
+  for_each = local.subnets_with_nsg
+
+  subnet_id                 = azurerm_subnet.this[each.key].id
+  network_security_group_id = azurerm_network_security_group.this[each.key].id
 }
 
 # --- Egress : NAT Gateway ---------------------------------------------------------------------------------------

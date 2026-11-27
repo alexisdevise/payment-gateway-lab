@@ -1,0 +1,193 @@
+variable "workload" {
+  type    = string
+  default = "payment"
+}
+
+variable "environment" {
+  type = string
+
+  validation {
+    condition     = contains(["dev", "staging", "prod"], var.environment)
+    error_message = "environment : dev, staging ou prod."
+  }
+}
+
+variable "location" {
+  type    = string
+  default = "francecentral"
+}
+
+variable "location_short" {
+  type    = string
+  default = "frc"
+}
+
+variable "zones" {
+  description = "Zones de disponibilité utilisées (AKS, NAT, Postgres). [] = non zonal."
+  type        = list(string)
+  default     = []
+}
+
+variable "tags" {
+  type    = map(string)
+  default = {}
+}
+
+variable "log_retention_days" {
+  description = "Rétention interactive (requêtable) de Log Analytics."
+  type        = number
+  default     = 30
+}
+
+variable "log_total_retention_days" {
+  description = "Rétention totale des journaux d'audit (interactive + archive)."
+  type        = number
+  default     = 90
+
+  validation {
+    condition     = var.log_total_retention_days >= var.log_retention_days
+    error_message = "log_total_retention_days doit être >= log_retention_days."
+  }
+}
+
+# --- Réseau ---
+
+variable "vnet_cidr" {
+  description = "CIDR du VNet (/16 attendu : les sous-réseaux sont découpés avec cidrsubnet)."
+  type        = string
+  default     = "10.20.0.0/16"
+
+  validation {
+    condition     = can(cidrhost(var.vnet_cidr, 0)) && endswith(var.vnet_cidr, "/16")
+    error_message = "vnet_cidr : un CIDR /16 valide."
+  }
+}
+
+variable "private_endpoint_allowed_cidrs" {
+  description = "CIDR autorisés en 443 sur snet-pe en plus des nodes AKS (runners CI self-hosted)."
+  type        = list(string)
+  default     = []
+}
+
+variable "deployer_ip_ranges" {
+  description = "IP publiques du poste ou des runners CI autorisées sur Key Vault (écriture des secrets)."
+  type        = list(string)
+  default     = []
+}
+
+# --- AKS ---
+
+variable "kubernetes_version" {
+  type    = string
+  default = null
+}
+
+variable "aks_sku_tier" {
+  type    = string
+  default = "Free"
+}
+
+variable "aks_private_cluster_enabled" {
+  type    = bool
+  default = false
+}
+
+variable "aks_api_server_authorized_ip_ranges" {
+  description = "IP autorisées sur l'API server quand le cluster est public (dev)."
+  type        = list(string)
+  default     = []
+}
+
+variable "aks_system_node_pool" {
+  type = object({
+    vm_size   = string
+    min_count = number
+    max_count = number
+  })
+}
+
+variable "aks_apps_node_pool" {
+  type = object({
+    vm_size   = string
+    min_count = number
+    max_count = number
+  })
+}
+
+# --- ACR ---
+
+variable "acr_sku" {
+  type    = string
+  default = "Basic"
+}
+
+variable "acr_public_network_access_enabled" {
+  description = "false seulement en Premium, et quand le pipeline qui pousse les images est dans le VNet."
+  type        = bool
+  default     = true
+}
+
+# --- Key Vault ---
+
+variable "key_vault_soft_delete_retention_days" {
+  type    = number
+  default = 90
+}
+
+variable "key_vault_network_default_action" {
+  description = "Allow (dev : protégé par Entra ID + RBAC, runners hébergés) ou Deny (prod)."
+  type        = string
+  default     = "Deny"
+}
+
+variable "key_vault_secrets_officer_principal_id" {
+  description = "Object id de l'identité qui écrit PG-ADMIN-PASSWORD (l'identité d'apply de l'environnement)."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", var.key_vault_secrets_officer_principal_id))
+    error_message = "key_vault_secrets_officer_principal_id : un object id Entra (UUID)."
+  }
+}
+
+variable "key_vault_public_network_access_enabled" {
+  description = "Accès public filtré par deployer_ip_ranges. false quand les runners Terraform sont dans le VNet."
+  type        = bool
+  default     = true
+}
+
+# --- PostgreSQL ---
+
+variable "postgres_sku_name" {
+  type    = string
+  default = "B_Standard_B1ms"
+}
+
+variable "postgres_high_availability" {
+  type    = bool
+  default = false
+}
+
+variable "postgres_backup_retention_days" {
+  type    = number
+  default = 7
+}
+
+variable "postgres_geo_redundant_backup" {
+  type    = bool
+  default = false
+}
+
+variable "postgres_password_version" {
+  description = "Incrémenter pour faire tourner le mot de passe admin (Postgres + secret Key Vault)."
+  type        = number
+  default     = 1
+}
+
+variable "postgres_entra_administrators" {
+  type = map(object({
+    object_id      = string
+    principal_type = string
+  }))
+  default = {}
+}

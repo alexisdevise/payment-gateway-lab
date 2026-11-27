@@ -1,0 +1,32 @@
+# Configuration de l'agent Container Insights (AKS, add-on monitoring), lue au démarrage des pods ama-logs.
+# kubectl apply -f deploy/k8s/addons/azure-monitor-agentconfig.yml
+#
+# Par défaut, l'agent envoie à Log Analytics les VARIABLES D'ENVIRONNEMENT de chaque conteneur : pour payment-app,
+# ce seraient les secrets (DB_PASSWORD, clé AES, hash des clés API). On coupe cette collecte pour tout le cluster
+# (le chart ajoute aussi AZMON_COLLECT_ENV=false sur son conteneur).
+#
+# La collecte de stdout/stderr est conservée (logs JSON ECS de l'appli) : l'appli ne doit donc JAMAIS journaliser
+# le payload consommateur, déchiffré ou non, ni un token PSP (règle du CLAUDE.md).
+#
+# Cible côté appli (suivi, non fait) : monter les secrets en fichiers (volume du Secret) et les lire avec
+# spring.config.import=configtree:, pour qu'aucun secret ne soit plus une variable d'environnement.
+kind: ConfigMap
+apiVersion: v1
+metadata:
+  name: container-azm-ms-agentconfig
+  namespace: kube-system
+data:
+  schema-version: v1
+  config-version: ver1
+  log-data-collection-settings: |-
+    [log_collection_settings]
+       [log_collection_settings.stdout]
+          enabled = true
+          exclude_namespaces = ["kube-system", "gatekeeper-system"]
+       [log_collection_settings.stderr]
+          enabled = true
+          exclude_namespaces = ["kube-system", "gatekeeper-system"]
+       [log_collection_settings.env_var]
+          enabled = false
+       [log_collection_settings.enrich_container_logs]
+          enabled = false

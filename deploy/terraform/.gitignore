@@ -15,3 +15,6 @@ override.tf.json
 *_override.tf
 *_override.tf.json
 # .terraform.lock.hcl est volontairement versionné
+# Les modules ne sont pas des racines : leur lock file (créé par init pour les tests) ne sert à rien
+modules/**/.terraform.lock.hcl
+stacks/**/.terraform.lock.hcl

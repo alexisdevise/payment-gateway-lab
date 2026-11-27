@@ -1,0 +1,41 @@
+# Surcharge pour l'environnement Azure prod (deploy/terraform/envs/prod), à combiner avec values-azure-dev.yaml :
+#   helm upgrade --install payment-app deploy/helm/payment-app -n payment \
+#     -f values-azure-dev.yaml -f values-azure-prod.yaml --set image.digest=sha256:<64 hex>
+# Depuis un runner du VNet : le cluster prod est privé. Valeurs "<...>" : terraform -chdir=deploy/terraform/envs/prod output
+# Sans --set image.digest=..., le rendu échoue volontairement (image.requireDigest).
+
+image:
+  repository: <acr_login_server>/payment-gateway-lab
+  digest: "" # fourni au déploiement : digest de l'image promue depuis dev
+  requireDigest: true
+
+config:
+  # Pas de profil "local" en prod (seed de démo, CORS de dev) : le chart le refuse (allowLocalProfile: false).
+  # L'appli n'a pas encore de profil "azure" (hors périmètre) : sans profil, elle ne trouve ni clés ni
+  # consommateurs et s'arrête au démarrage. C'est le comportement voulu : échouer plutôt que démarrer mal configurée.
+  springProfilesActive: ""
+  allowLocalProfile: false
+  dbUrl: <db_url>
+
+serviceAccount:
+  workloadIdentity:
+    clientId: <workload_identity_client_id>
+    tenantId: <tenant_id>
+
+secrets:
+  # RISQUE ACCEPTÉ : flywayUser.enabled (hérité de values-azure-dev.yaml) met les identifiants DDL de payment_migrator
+  # dans chaque pod de l'appli. Cible : migrations.job.enabled, à activer une fois le Job validé (voir README du chart).
+  externalSecrets:
+    vaultUrl: <key_vault_uri>
+
+autoscaling:
+  minReplicas: 3
+  maxReplicas: 9
+
+topologySpread:
+  zoneSpread: true # nodes sur les zones 1, 2 et 3 : un pod par zone au minimum
+
+networkPolicy:
+  egress:
+    postgres:
+      cidr: 10.21.4.0/24 # snet-postgres de prod

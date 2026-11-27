@@ -1,0 +1,179 @@
+{{- include "payment-app.guards" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-app
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" . | nindent 4 }}
+spec:
+  # Pas de "replicas" : c'est le HPA qui fixe le nombre de pods. Avec un replicas ici, chaque helm upgrade
+  # écraserait la décision du HPA.
+  selector:
+    matchLabels:
+      {{- include "payment-app.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "payment-app.labels" . | nindent 8 }}
+        # Pas de label azure.workload.identity/use : l'appli n'appelle pas encore Entra ID (JDBC par mot de passe).
+        # Seul External Secrets Operator utilise l'identité, via serviceAccountRef : inutile d'injecter un token
+        # fédéré dans le pod. À ajouter quand le JDBC passera à l'auth Entra (azure-identity-extensions).
+      annotations:
+        # Un changement de ConfigMap redémarre les pods (un pod ne relit ses variables qu'au démarrage).
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001 # = USER 10001 du Dockerfile
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      # Jamais plus d'1 pod d'écart entre deux nodes (et entre deux zones si zoneSpread) : la perte d'un node
+      # ou d'une zone ne coupe pas tout.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              {{- include "payment-app.selectorLabels" . | nindent 14 }}
+          nodeTaintsPolicy: Honor # ignore les nodes tainted (control-plane en local, pool system sur AKS)
+          matchLabelKeys:
+            - pod-template-hash # pendant un rolling update, ne compter que la nouvelle version
+        {{- if .Values.topologySpread.zoneSpread }}
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              {{- include "payment-app.selectorLabels" . | nindent 14 }}
+          nodeTaintsPolicy: Honor
+          matchLabelKeys:
+            - pod-template-hash
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.waitForPostgres.enabled }}
+      # Équivalent du depends_on: service_healthy (Postgres local dans le cluster).
+      initContainers:
+        - name: wait-for-postgres
+          image: {{ .Values.waitForPostgres.image }}
+          command:
+            - sh
+            - -c
+            - until nc -z {{ .Values.waitForPostgres.host }} {{ .Values.waitForPostgres.port }}; do echo "Waiting for postgres..."; sleep 2; done;
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      {{- end }}
+      containers:
+        - name: app
+          # Digest (immuable, ce qui a été scanné / signé) si fourni, sinon tag.
+          image: {{ include "payment-app.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true # Tomcat / JVM n'écrivent que dans /tmp (emptyDir ci-dessous)
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: payment-app-config
+          # Clé par clé (pas envFrom du Secret) : variable vue par Spring <- clé du Secret.
+          # Mêmes clés qu'en local, que le Secret vienne de .env (launchK8s.cmd) ou de Key Vault (ExternalSecret).
+          env:
+            # Container Insights collecte par défaut les variables d'environnement des conteneurs vers Log
+            # Analytics : ici, ce seraient les secrets. Désactivé pour ce conteneur (et pour tout le cluster via
+            # deploy/k8s/addons/azure-monitor-agentconfig.yml).
+            - name: AZMON_COLLECT_ENV
+              value: "false"
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: POSTGRES_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: POSTGRES_PASSWORD
+            - name: PAYMENT_CRYPTO_KEY_DEV
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: PAYMENT_CRYPTO_KEY_DEV
+            - name: API_KEY_SHA256_CHECKOUT_WEB
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: API_KEY_SHA256_CHECKOUT_WEB
+            - name: API_KEY_SHA256_MERCHANT_BACKOFFICE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: API_KEY_SHA256_MERCHANT_BACKOFFICE
+            - name: API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE
+            {{- if .Values.migrations.job.enabled }}
+            # Schéma migré par le Job payment-migrations (hook Helm) : l'appli ne lance pas Flyway.
+            - name: SPRING_FLYWAY_ENABLED
+              value: "false"
+            {{- else if .Values.secrets.flywayUser.enabled }}
+            # Flyway (DDL) se connecte avec le rôle payment_migrator ; le reste de l'appli avec payment_app (DML).
+            - name: SPRING_FLYWAY_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: FLYWAY_USER
+            - name: SPRING_FLYWAY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.name }}
+                  key: FLYWAY_PASSWORD
+            {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          # Exploitée par JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75" du Dockerfile. Le HPA se base sur requests.cpu.
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          # startup : jusqu'à 150 s pour démarrer (Flyway...). Readiness et liveness attendent qu'elle réussisse.
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 10
+          # Le groupe liveness de Spring ne vérifie pas la DB : une panne Postgres ne redémarre pas les pods.
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 15
+            failureThreshold: 3
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

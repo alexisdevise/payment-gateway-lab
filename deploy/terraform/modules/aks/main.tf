@@ -2,6 +2,8 @@
 # donc le cluster peut être détruit/recréé (ou basculé en blue/green) sans risque pour les données.
 
 terraform {
+  required_version = ">= 1.11"
+
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
@@ -53,6 +55,16 @@ resource "azurerm_kubernetes_cluster" "this" {
 
   # Cluster privé : l'API server n'a pas d'IP publique (le pipeline de déploiement doit être dans le VNet).
   private_cluster_enabled = var.private_cluster_enabled
+  # "az aks command invoke" contourne le réseau privé de l'API server : coupé quand le cluster est privé.
+  run_command_enabled = var.run_command_enabled
+
+  # Cluster public (dev) : l'API server n'accepte que ces IP. Sans objet pour un cluster privé.
+  dynamic "api_server_access_profile" {
+    for_each = var.private_cluster_enabled ? [] : [1]
+    content {
+      authorized_ip_ranges = var.api_server_authorized_ip_ranges
+    }
+  }
 
   # Pool système : uniquement les pods système (CoreDNS, metrics-server, konnectivity...), via un taint
   # CriticalAddonsOnly. L'appli va sur le pool "apps" : une appli qui s'emballe ne prive pas CoreDNS de CPU.
@@ -65,6 +77,7 @@ resource "azurerm_kubernetes_cluster" "this" {
     min_count                    = var.system_node_pool.min_count
     max_count                    = var.system_node_pool.max_count
     only_critical_addons_enabled = true
+    max_pods                     = 110         # explicite : la valeur par défaut dépend du plugin réseau
     temporary_name_for_rotation  = "systemtmp" # permet de changer vm_size sans recréer le cluster
 
     upgrade_settings {
@@ -92,6 +105,12 @@ resource "azurerm_kubernetes_cluster" "this" {
     outbound_type = "userAssignedNATGateway"
   }
 
+  # Add-on "application routing" : ingress controller NGINX managé, namespace app-routing-system (référencé par la
+  # NetworkPolicy du chart). Sans zone DNS gérée ici : l'entrée publique passera par Application Gateway / WAF.
+  web_app_routing {
+    dns_zone_ids = []
+  }
+
   # Container Insights : logs des conteneurs (les logs JSON ECS de l'appli) vers Log Analytics.
   oms_agent {
     log_analytics_workspace_id      = var.log_analytics_workspace_id
@@ -108,6 +127,21 @@ resource "azurerm_kubernetes_cluster" "this" {
   }
 }
 
+# Audit de l'API Kubernetes (écritures : "kube-audit-admin") et des authentifications Entra ("guard").
+resource "azurerm_monitor_diagnostic_setting" "this" {
+  name                       = "diag-aks-${var.name}"
+  target_resource_id         = azurerm_kubernetes_cluster.this.id
+  log_analytics_workspace_id = var.log_analytics_workspace_id
+
+  enabled_log {
+    category = "kube-audit-admin"
+  }
+
+  enabled_log {
+    category = "guard"
+  }
+}
+
 resource "azurerm_kubernetes_cluster_node_pool" "apps" {
   name                  = "apps"
   kubernetes_cluster_id = azurerm_kubernetes_cluster.this.id
@@ -116,6 +150,7 @@ resource "azurerm_kubernetes_cluster_node_pool" "apps" {
   vnet_subnet_id        = var.subnet_id
   zones                 = var.zones
   auto_scaling_enabled  = true
+  max_pods              = 110
   min_count             = var.apps_node_pool.min_count
   max_count             = var.apps_node_pool.max_count
 

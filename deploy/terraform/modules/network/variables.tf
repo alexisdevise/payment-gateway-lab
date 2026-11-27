@@ -21,12 +21,32 @@ variable "subnets" {
   type = map(object({
     address_prefixes                  = list(string)
     private_endpoint_network_policies = optional(string, "Disabled")
+    # null = pas de NSG. Sinon, règles du NSG associé au sous-réseau (terminer par un Deny explicite).
+    nsg_rules = optional(list(object({
+      name                       = string
+      priority                   = number
+      direction                  = optional(string, "Inbound")
+      access                     = string
+      protocol                   = string
+      source_address_prefixes    = list(string)
+      destination_port_ranges    = list(string)
+      destination_address_prefix = optional(string, "*")
+    })))
     delegation = optional(object({
       name    = string
       service = string
       actions = list(string)
     }))
   }))
+
+  validation {
+    condition = alltrue(flatten([
+      for s in values(var.subnets) : [
+        for r in coalesce(s.nsg_rules, []) : r.priority >= 100 && r.priority <= 4096 && length(r.source_address_prefixes) > 0 && length(r.destination_port_ranges) > 0
+      ]
+    ]))
+    error_message = "Règle NSG : priorité entre 100 et 4096, au moins une source et un port."
+  }
 }
 
 variable "nat_subnet_keys" {
