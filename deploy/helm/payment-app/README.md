@@ -20,6 +20,25 @@ kubectl create secret generic payment-secrets -n payment --from-env-file=.env
 helm upgrade --install payment-app deploy/helm/payment-app -n payment
 ```
 
+### Testé en local (2026-11-28, Docker Desktop kind, 3 nodes)
+
+Installé dans un namespace à part, `payment-helm`, pour cohabiter avec le déploiement de `launchK8s.cmd` dans
+`payment` : Secret depuis `.env`, section Postgres de `k8s-local.yml` avec `namespace: payment-helm`, puis
+`helm upgrade --install payment-app deploy/helm/payment-app -n payment-helm --set service.type=ClusterIP --wait`
+(ClusterIP : le LoadBalancer de `payment` occupe déjà le port 8080) et `kubectl port-forward svc/payment-app 18080:8080`.
+
+| Vérification | Résultat |
+|---|---|
+| 3 pods `Ready`, répartis sur les nodes ; HPA (métriques OK) et PDB actifs | OK |
+| Parcours du README : autorisation `ECOMMERCE`, rejeu de la même `Idempotency-Key`, capture, remboursement partiel | `AUTHORIZED` → 200 → `CAPTURED` → remboursé 1000 |
+| Isolation : autre marchand sur ce paiement / clé `ECOMMERCE` sur l'API marchand | 404 / 403 |
+| NetworkPolicy : Postgres depuis un pod d'un autre namespace | bloqué |
+| Logs de l'appli : aucune donnée du payload consommateur | OK |
+| `helm upgrade --reuse-values` (rollout) | OK |
+
+Non testé en local : le mode Job des migrations et External Secrets (exigent Workload Identity, donc Azure).
+Nettoyage : `helm uninstall payment-app -n payment-helm` puis `kubectl delete namespace payment-helm`.
+
 ## Sur Azure
 
 `values-azure-dev.yaml` (et `values-azure-prod.yaml` en plus pour la prod) : chaque valeur vient d'un output
