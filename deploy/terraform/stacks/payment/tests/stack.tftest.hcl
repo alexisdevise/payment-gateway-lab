@@ -130,3 +130,13 @@ run "refuse_un_officer_qui_n_est_pas_un_uuid" {
 
   expect_failures = [var.key_vault_secrets_officer_principal_id]
 }
+
+run "refuse_des_runners_ouverts_a_tous" {
+  command = plan
+
+  variables {
+    private_endpoint_allowed_cidrs = ["10.50.0.0/26", "0.0.0.0/0"]
+  }
+
+  expect_failures = [var.private_endpoint_allowed_cidrs]
+}

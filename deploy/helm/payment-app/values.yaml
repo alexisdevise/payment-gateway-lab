@@ -73,8 +73,10 @@ secrets:
 migrations:
   job:
     enabled: false
-    backoffLimit: 2
-    activeDeadlineSeconds: 600 # une migration qui dure plus de 10 min est abandonnée
+    # Un pod en attente du Secret (synchronisation External Secrets) n'est pas un échec : backoffLimit ne compte que
+    # les vraies erreurs (base injoignable, migration en erreur). activeDeadlineSeconds borne l'attente totale.
+    backoffLimit: 4
+    activeDeadlineSeconds: 900 # attente du Secret + migration ; helm --timeout doit être supérieur
     resources:
       requests:
         memory: 384Mi

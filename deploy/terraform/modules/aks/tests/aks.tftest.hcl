@@ -109,3 +109,75 @@ run "cluster_prive_sans_filtre_ip_accepte" {
     error_message = "Cluster privé : run command coupée attendue."
   }
 }
+
+run "container_insights_par_dcr" {
+  command = plan
+
+  assert {
+    condition     = contains(azurerm_monitor_data_collection_rule.container_insights.data_flow[0].streams, "Microsoft-ContainerLogV2")
+    error_message = "La DCR Container Insights doit collecter ContainerLogV2."
+  }
+
+  assert {
+    condition     = azurerm_monitor_data_collection_rule.container_insights.data_sources[0].extension[0].extension_name == "ContainerInsights"
+    error_message = "La DCR doit porter l'extension ContainerInsights."
+  }
+
+  assert {
+    condition     = azurerm_monitor_data_collection_rule_association.container_insights.name == "ContainerInsightsExtension"
+    error_message = "La DCR doit être associée au cluster."
+  }
+}
+
+run "refuse_un_filtre_ip_ouvert_a_tous" {
+  command = plan
+
+  variables {
+    api_server_authorized_ip_ranges = ["0.0.0.0/0"]
+  }
+
+  expect_failures = [var.api_server_authorized_ip_ranges]
+}
+
+run "refuse_un_demi_internet_ipv4" {
+  command = plan
+
+  variables {
+    api_server_authorized_ip_ranges = ["203.0.113.10/32", "0.0.0.0/1"]
+  }
+
+  expect_failures = [var.api_server_authorized_ip_ranges]
+}
+
+run "refuse_tout_ipv6" {
+  command = plan
+
+  variables {
+    api_server_authorized_ip_ranges = ["0::/0"]
+  }
+
+  expect_failures = [var.api_server_authorized_ip_ranges]
+}
+
+run "refuse_un_cidr_mal_forme" {
+  command = plan
+
+  variables {
+    api_server_authorized_ip_ranges = ["203.0.113.300/32"]
+  }
+
+  expect_failures = [var.api_server_authorized_ip_ranges]
+}
+
+run "accepte_un_slash_32_et_un_slash_24" {
+  command = plan
+
+  variables {
+    api_server_authorized_ip_ranges = ["203.0.113.10/32", "198.51.100.0/24", "192.0.2.7"]
+  }
+
+  assert {
+    condition     = length(azurerm_kubernetes_cluster.this.api_server_access_profile[0].authorized_ip_ranges) == 3
+    error_message = "Les trois plages valides doivent être appliquées à l'API server."
+  }
+}

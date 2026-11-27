@@ -35,6 +35,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and .Values.migrations.job.enabled .Values.secrets.flywayUser.enabled }}
 {{- fail "migrations.job.enabled et secrets.flywayUser.enabled sont exclusifs : les identifiants du migrateur n'ont rien à faire dans le pod de l'appli en mode Job" }}
 {{- end }}
+{{- if and .Values.migrations.job.enabled (not .Values.serviceAccount.workloadIdentity.enabled) }}
+{{- fail "migrations.job.enabled exige serviceAccount.workloadIdentity.enabled (SecretStore des migrations)" }}
+{{- end }}
 {{- if and .Values.migrations.job.enabled (not .Values.secrets.externalSecrets.enabled) }}
 {{- fail "migrations.job.enabled exige secrets.externalSecrets.enabled (Secret payment-migrator-secrets depuis Key Vault)" }}
 {{- end }}

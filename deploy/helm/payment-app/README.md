@@ -33,20 +33,27 @@ Deux modes, exclusifs (le chart refuse les deux à la fois) :
 
 - `secrets.flywayUser.enabled` (dev par défaut) : Flyway tourne dans le pod de l'appli avec le rôle
   `payment_migrator`. Simple, mais les identifiants DDL sont dans chaque pod.
-- `migrations.job.enabled` (cible, **désactivé, non vérifié**) : Job hook Helm (`post-install,pre-upgrade`) avec son
-  ServiceAccount (sans Workload Identity) et son Secret `payment-migrator-secrets` ; l'appli démarre avec
+- `migrations.job.enabled` (cible, **désactivé, non vérifié**) : Job hook Helm (`pre-install,pre-upgrade`) avec son
+  ServiceAccount (sans Workload Identity) et son Secret `payment-migrator-secrets` ; ServiceAccount, SecretStore,
+  ExternalSecret et NetworkPolicy des migrations sont eux aussi des hooks, créés avant le Job ; l'appli démarre avec
   `SPRING_FLYWAY_ENABLED=false` et ne voit jamais ces identifiants. Le Job lance l'image en mode non web : il reste
   à vérifier, côté appli, que le contexte démarre sans les secrets métier et s'arrête après la migration.
 
+Fonctionnement du mode Job : le Job **et tout ce dont il dépend** (ServiceAccount sans Workload Identity,
+ServiceAccount + `SecretStore` dédiés à External Secrets, `ExternalSecret` du migrateur, NetworkPolicy) sont des
+hooks `pre-install,pre-upgrade` : ils sont créés avant les ressources de la release, au premier install comme au
+passage du mode 1 au mode 2. Le Job lit `config.dbUrl` et le profil dans les values de la release en cours (pas
+dans la ConfigMap de l'appli, encore celle de la release précédente en pre-upgrade).
+
 Limites connues du mode Job :
-- **Passage du mode 1 au mode 2** : le Job est un hook `pre-upgrade`, mais son ServiceAccount, son ExternalSecret et
-  sa NetworkPolicy sont des objets ordinaires, créés *après* les hooks pre-upgrade. Activer le Job sur une release
-  existante bloque l'upgrade jusqu'au `--timeout`. Correctif prévu : faire de ces trois objets des hooks
-  `pre-install,pre-upgrade` (poids -10) et passer le Job en `pre-install,pre-upgrade`.
-- **Pas de `--wait` / `--atomic` au premier install** : Helm attend que les pods soient prêts avant les hooks
-  post-install, or l'appli (`ddl-auto: validate`) ne devient pas prête sans schéma.
-- En pre-upgrade, le Job lit la ConfigMap de la release **précédente** : changer `config.dbUrl` et migrer dans la
-  même release migre l'ancienne base.
+- **Non vérifié côté appli** : arrêt du processus après la migration en mode non web (voir plus haut).
+- **`--timeout`** : Helm attend la fin du Job ; le prendre supérieur à `migrations.job.activeDeadlineSeconds`
+  (900 s par défaut, synchronisation d'External Secrets comprise), ex. `--timeout 20m`.
+- **Nettoyage** : ExternalSecret (et son Secret), SecretStore et ServiceAccount d'External Secrets des migrations
+  sont supprimés après un passage réussi (`hook-succeeded`, à confirmer sur un vrai cluster). **Après un échec**
+  seulement, ils restent (`helm uninstall` ne suit pas les hooks) : supprimer à la main les objets de label
+  `app.kubernetes.io/component=migrations`.
+- Terraform crée l'identité fédérée `payment-migrations-eso` nécessaire au `SecretStore` des migrations.
 
 ## Garde-fous du rendu
 

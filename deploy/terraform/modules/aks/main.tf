@@ -127,6 +127,67 @@ resource "azurerm_kubernetes_cluster" "this" {
   }
 }
 
+# --- Container Insights en identité managée -----------------------------------------------------------------
+# Avec msi_auth_for_monitoring_enabled, l'agent ne lit plus sa configuration dans le workspace mais dans une Data
+# Collection Rule (DCR) associée au cluster. Sans DCR, rien n'est collecté.
+# Variables d'environnement : la DCR ne sait pas les exclure ; c'est la ConfigMap container-azm-ms-agentconfig
+# (deploy/k8s/addons/azure-monitor-agentconfig.yml, env_var désactivé) et AZMON_COLLECT_ENV=false du chart.
+locals {
+  container_insights_streams = [
+    "Microsoft-ContainerLogV2", # logs stdout/stderr (JSON ECS de l'appli), schéma v2
+    "Microsoft-KubeEvents",
+    "Microsoft-KubePodInventory",
+    "Microsoft-KubeNodeInventory",
+    "Microsoft-KubePVInventory",
+    "Microsoft-KubeServices",
+    "Microsoft-KubeMonAgentEvents",
+    "Microsoft-InsightsMetrics",
+    "Microsoft-ContainerInventory",
+    "Microsoft-ContainerNodeInventory",
+    "Microsoft-Perf",
+  ]
+}
+
+resource "azurerm_monitor_data_collection_rule" "container_insights" {
+  name                = "dcr-ci-${var.name}"
+  resource_group_name = var.resource_group_name
+  location            = var.location
+  tags                = var.tags
+
+  destinations {
+    log_analytics {
+      name                  = "ciworkspace"
+      workspace_resource_id = var.log_analytics_workspace_id
+    }
+  }
+
+  data_flow {
+    streams      = local.container_insights_streams
+    destinations = ["ciworkspace"]
+  }
+
+  data_sources {
+    extension {
+      name           = "ContainerInsightsExtension"
+      extension_name = "ContainerInsights"
+      streams        = local.container_insights_streams
+      extension_json = jsonencode({
+        dataCollectionSettings = {
+          interval               = "1m"
+          namespaceFilteringMode = "Off"
+          enableContainerLogV2   = true
+        }
+      })
+    }
+  }
+}
+
+resource "azurerm_monitor_data_collection_rule_association" "container_insights" {
+  name                    = "ContainerInsightsExtension"
+  target_resource_id      = azurerm_kubernetes_cluster.this.id
+  data_collection_rule_id = azurerm_monitor_data_collection_rule.container_insights.id
+}
+
 # Audit de l'API Kubernetes (écritures : "kube-audit-admin") et des authentifications Entra ("guard").
 resource "azurerm_monitor_diagnostic_setting" "this" {
   name                       = "diag-aks-${var.name}"

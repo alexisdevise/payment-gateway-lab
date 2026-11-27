@@ -4,12 +4,32 @@ variable "deployer_ip_ranges" {
   description = "IP publiques du poste ou des runners CI autorisées sur Key Vault, ex. [\"203.0.113.10/32\"]."
   type        = list(string)
   default     = []
+  # Préfixe trop large = pas de filtre (0.0.0.0/0, mais aussi 0.0.0.0/1, ::/0...) : IPv4 < /8 et IPv6 < /32
+  # refusés. Une IP seule (sans "/") est acceptée si elle est bien formée.
+  validation {
+    condition = alltrue([
+      for c in var.deployer_ip_ranges : strcontains(c, "/")
+      ? can(cidrhost(c, 0)) && tonumber(split("/", c)[1]) >= (strcontains(c, ":") ? 32 : 8)
+      : can(cidrhost("${c}/${strcontains(c, ":") ? 128 : 32}", 0))
+    ])
+    error_message = "Plage IP refusée : CIDR mal formé, ou préfixe trop large (IPv4 < /8, IPv6 < /32)."
+  }
 }
 
 variable "runner_cidrs" {
   description = "CIDR des runners CI self-hosted (VNet appairé) autorisés vers les Private Endpoints."
   type        = list(string)
   default     = []
+  # Préfixe trop large = pas de filtre (0.0.0.0/0, mais aussi 0.0.0.0/1, ::/0...) : IPv4 < /8 et IPv6 < /32
+  # refusés. Une IP seule (sans "/") est acceptée si elle est bien formée.
+  validation {
+    condition = alltrue([
+      for c in var.runner_cidrs : strcontains(c, "/")
+      ? can(cidrhost(c, 0)) && tonumber(split("/", c)[1]) >= (strcontains(c, ":") ? 32 : 8)
+      : can(cidrhost("${c}/${strcontains(c, ":") ? 128 : 32}", 0))
+    ])
+    error_message = "Plage IP refusée : CIDR mal formé, ou préfixe trop large (IPv4 < /8, IPv6 < /32)."
+  }
 }
 
 variable "postgres_password_version" {

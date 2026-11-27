@@ -186,6 +186,20 @@ resource "azurerm_federated_identity_credential" "payment_app" {
   subject   = "system:serviceaccount:${local.k8s_namespace}:${local.k8s_service_account}"
 }
 
+# Même identité, ServiceAccount du SecretStore des migrations (créé en hook Helm pre-install, avant le ServiceAccount
+# de l'appli) : External Secrets peut lire Key Vault avant même le premier démarrage de l'appli.
+resource "azurerm_federated_identity_credential" "payment_migrations_eso" {
+  name      = "fic-${local.k8s_namespace}-payment-migrations-eso"
+  parent_id = azurerm_user_assigned_identity.payment_app.id
+  audience  = ["api://AzureADTokenExchange"]
+  issuer    = module.aks.oidc_issuer_url
+  subject   = "system:serviceaccount:${local.k8s_namespace}:payment-migrations-eso"
+
+  # Azure refuse les écritures concurrentes d'identités fédérées sur une même identité (409 Conflict) :
+  # Terraform les crée donc l'une après l'autre.
+  depends_on = [azurerm_federated_identity_credential.payment_app]
+}
+
 # --- Key Vault --------------------------------------------------------------------------------------------------
 
 module "keyvault" {

@@ -34,3 +34,4 @@ During the initial generation pass, the following issues surfaced and were resol
 - Validated with Terraform 1.17.2 / azurerm 4.81.0 (`fmt`, `validate`); no `plan` against a real subscription yet.
 - Next batch (tests, Helm chart, CI, `envs/prod`) delivered through a worker / reviewer / security architect
   subagent loop, up to 3 iterations: see [ADR-0005](./docs/adr/0005-multi-agent-review-loop.md).
+- Target Azure infrastructure, trade-offs and residual risks: [ADR-0006](./docs/adr/0006-azure-target-infrastructure.md).

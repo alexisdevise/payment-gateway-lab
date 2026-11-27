@@ -21,6 +21,8 @@ env:
   # Digest factice valide : values-azure-prod.yaml exige un digest (image.requireDigest).
   DUMMY_DIGEST: sha256:0000000000000000000000000000000000000000000000000000000000000000
   KUBECONFORM_VERSION: v0.6.7
+  # sha256 de kubeconform-linux-amd64.tar.gz, fichier CHECKSUMS de la release v0.6.7.
+  KUBECONFORM_SHA256: 95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73
 
 jobs:
   chart:
@@ -32,11 +34,15 @@ jobs:
         with:
           version: v3.17.3
 
-      - name: kubeconform
+      - name: kubeconform (version et sha256 épinglés)
         run: |
-          # TODO pin checksum : vérifier le sha256 de l'archive publiée avec la release.
-          curl -sSfL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
-            | tar -xz -C /usr/local/bin kubeconform
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -sSfLo kubeconform.tar.gz "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  kubeconform.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf kubeconform.tar.gz -C "$RUNNER_TEMP/bin" kubeconform
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: helm lint
         run: |
@@ -59,3 +65,11 @@ jobs:
             echo "::error::la prod sans digest devrait être refusée"; exit 1; fi
           if helm template x "$CHART" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" --set image.digest=$DUMMY_DIGEST --set config.springProfilesActive=local >/dev/null 2>&1; then
             echo "::error::le profil local en prod devrait être refusé"; exit 1; fi
+          if helm template x "$CHART" -f "$CHART/values-azure-dev.yaml" --set migrations.job.enabled=true >/dev/null 2>&1; then
+            echo "::error::les deux modes de migration à la fois devraient être refusés"; exit 1; fi
+
+      - name: helm template (mode Job de migration)
+        run: |
+          helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" \
+            --set migrations.job.enabled=true --set secrets.flywayUser.enabled=false \
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0

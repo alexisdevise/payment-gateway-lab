@@ -12,3 +12,7 @@ output "vault_uri" {
 output "public_network_access_enabled" {
   value = azurerm_key_vault.this.public_network_access_enabled
 }
+
+output "network_default_action" {
+  value = azurerm_key_vault.this.network_acls[0].default_action
+}
