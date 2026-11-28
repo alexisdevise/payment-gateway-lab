@@ -5,7 +5,7 @@ terraform {
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~> 4.45" # ~> : accepte les 4.x >= 4.45 (ACNS du module AKS), refuse une 5.0 (changements cassants)
+      version = "~> 5.15" # ~> : accepte les 4.x >= 4.45 (ACNS du module AKS), refuse une 5.0 (changements cassants)
     }
     random = {
       source  = "hashicorp/random"
