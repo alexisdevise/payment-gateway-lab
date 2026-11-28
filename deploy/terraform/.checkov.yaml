@@ -1,6 +1,6 @@
 # Configuration checkov (CI : checkov --config-file deploy/terraform/.checkov.yaml).
 # Chaque exception est assumée et justifiée ici ; toute nouvelle alerte casse la CI.
-# Liste établie sans pouvoir lancer checkov en local : à ajuster au premier passage en CI.
+# Liste ajustée au premier passage en CI (checkov 3.2.451) : CKV_AZURE_6, CKV2_AZURE_57, CKV2_AZURE_21 ajoutés.
 framework:
   - terraform
 directory:
@@ -21,6 +21,9 @@ skip-check:
   # Cluster public en dev : API server filtrée par authorized_ip_ranges, liste rendue OBLIGATOIRE par une validation
   # de modules/aks (refus d'un cluster public sans filtre). Privé en prod.
   - CKV_AZURE_115
+  # Même règle vue autrement : authorized_ip_ranges est posé dans un bloc dynamic (absent quand le cluster est
+  # privé), que l'analyse statique ne résout pas. Liste obligatoire en dev (validation), cluster privé en prod.
+  - CKV_AZURE_6
   # Disques chiffrés par clé client (CMK / disk encryption set) : hors périmètre du lab (clés gérées par Azure).
   - CKV_AZURE_117
   # Chiffrement côté hôte : exige l'enregistrement de la fonctionnalité EncryptionAtHost sur la souscription.
@@ -50,6 +53,9 @@ skip-check:
   # --- PostgreSQL ---
   # Sauvegardes géo-redondantes : désactivées en dev (coût), activées en prod.
   - CKV_AZURE_136
+  # Private Endpoint : sans objet. Le serveur est injecté dans le VNet (delegated_subnet_id, zone DNS privée,
+  # public_network_access_enabled = false) ; Azure n'accepte pas de Private Endpoint sur un serveur en VNet.
+  - CKV2_AZURE_57
   # --- Compte de stockage du state (bootstrap) ---
   # Accès réseau public : clés désactivées, Entra ID + RBAC par conteneur. Pas de Private Endpoint pour le state
   # tant que les runners dev sont hébergés par GitHub.
@@ -63,6 +69,11 @@ skip-check:
   - CKV2_AZURE_41
   # Réplication GRS : ZRS choisi (une seule région, le state est versionné et verrouillé).
   - CKV_AZURE_206
+  # Journal des lectures du state (blob) : écart RÉEL, accepté pour le lab. checkov ne reconnaît que l'ancien
+  # "storage insights" ; la bonne réponse est un diagnostic setting StorageRead sur blobServices/default vers un
+  # workspace central, qui n'existe pas encore au moment du bootstrap (backlog ADR-0006). Le state reste protégé
+  # par Entra ID + RBAC par conteneur (clés désactivées).
+  - CKV2_AZURE_21
   # --- Réseau ---
   # snet-aks sans NSG : AKS gère le NSG des nodes ; un NSG de sous-réseau mal réglé casse le plan de contrôle.
   - CKV2_AZURE_31

@@ -172,6 +172,9 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
     matches the AKS install.
 
 ## Next steps (not done yet)
+- Read audit of the Terraform state: diagnostic setting (StorageRead / StorageWrite / StorageDelete) on
+  `blobServices/default` of the tfstate account, to a central Log Analytics workspace (checkov CKV2_AZURE_21, skipped
+  until then).
 - Tenant Restrictions v2 for the cluster egress to `login.microsoftonline.com`.
 - Entra admin group: role-assignable group, membership through PIM (just-in-time), access reviews.
 - Separate vault for the migrator password (`DB-MIGRATOR-*`), so that the ESO identity of the app no longer reads it.
