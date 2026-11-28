@@ -47,6 +47,16 @@ variable "key_vault_secrets_officer_principal_id" {
   type        = string
 }
 
+variable "aks_cluster_admin_group_object_id" {
+  description = "Groupe Entra plateforme, administrateur du cluster AKS (CI : TF_VAR_aks_cluster_admin_group_object_id)."
+  type        = string
+}
+
+variable "aks_namespace_deployer_principal_id" {
+  description = "Identité CI qui déploie le chart, admin du seul namespace payment (CI : TF_VAR_aks_namespace_deployer_principal_id)."
+  type        = string
+}
+
 variable "postgres_entra_admin_group" {
   description = "Groupe Entra administrateur de Postgres : { display_name, object_id } (CI : TF_VAR_postgres_entra_admin_group, JSON)."
   type = object({

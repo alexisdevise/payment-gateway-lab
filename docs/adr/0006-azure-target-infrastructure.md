@@ -143,17 +143,35 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
   - − `login.microsoftonline.com` is multi-tenant: an app pod can obtain tokens from, and send data to, **any**
     Entra tenant through it (exfiltration channel the FQDN filter cannot see). Mitigation: Tenant Restrictions v2
     (backlog).
-  - − Anyone who can create a pod, a token or an `ExternalSecret` in namespace `payment` can use the ESO
-    ServiceAccounts and read the whole app vault: the real Key Vault boundary is Kubernetes RBAC on that namespace.
+  - − Anyone who can create an `ExternalSecret` or a `SecretStore` in namespace `payment` reads the whole app vault
+    through ESO: the real Key Vault boundary is RBAC on that namespace (CI deployer only, see below). Pods, token
+    requests and legacy token Secrets for the ESO ServiceAccounts are refused at admission.
   - − The "workload identity is not an Entra admin" postconditions compare object ids: they do not see an identity
     that is a (nested) member of the admin group.
   - − Unverified without a real cluster: the exact Entra ID host set used by MSAL (only `login.microsoftonline.com`
     is allowed; another alias would get `REFUSED`), the webhook injection, and the `pgaadauth` call itself.
 
+- **Admission guard on the ESO ServiceAccounts** ([deploy/k8s/policies/eso-serviceaccounts-vap.yml](../../deploy/k8s/policies/eso-serviceaccounts-vap.yml),
+  ValidatingAdmissionPolicy v1, no Kyverno): in namespace `payment`, refuses a pod running as `payment-eso` or
+  `payment-migrations-eso` (`serviceAccountName` or the deprecated `serviceAccount`), a TokenRequest for them by
+  anyone but the ESO controller (`system:serviceaccount:external-secrets:external-secrets`, to adapt to the ESO
+  install), and a legacy `kubernetes.io/service-account-token` Secret bound to them. Cluster-scoped, applied by the
+  platform group, not by the chart. Verified on a local Kubernetes 1.36 (binding on a scratch namespace): every
+  refused case, plus a Deployment whose pods are refused, the ESO controller token allowed (impersonation) and an
+  intruder with RBAC on `serviceaccounts/token` refused.
+- **Kubernetes RBAC limited to two principals** (Azure RBAC for Kubernetes, `local_account_disabled`): the platform
+  group (`aks_cluster_admin_group_object_id`, RBAC Cluster Admin) and the CI deployer
+  (`aks_namespace_deployer_principal_id`, RBAC Admin scoped to `<cluster id>/namespaces/payment`), both with Cluster
+  User Role for the kubeconfig; they must differ (variable validation), so the deployer cannot remove the admission
+  policy.
+  - − The deployer still reads every secret of the namespace and the whole app vault (it creates the
+    `ExternalSecret`s): it is a high-value identity, its federated credential must stay bound to a protected GitHub
+    environment.
+  - − Unverified without a real cluster: that the built-in "RBAC Admin" role at namespace scope covers the CRDs
+    used by the chart (ExternalSecret, SecretStore, CiliumNetworkPolicy), and that the ESO controller username
+    matches the AKS install.
+
 ## Next steps (not done yet)
-- ValidatingAdmissionPolicy (or Kyverno) refusing any pod that runs with the ESO ServiceAccounts (`payment-eso`,
-  `payment-migrations-eso`); Kubernetes RBAC on namespace `payment` (pods, tokens, ExternalSecrets) limited to the CI
-  deployer identity.
 - Tenant Restrictions v2 for the cluster egress to `login.microsoftonline.com`.
 - Entra admin group: role-assignable group, membership through PIM (just-in-time), access reviews.
 - Separate vault for the migrator password (`DB-MIGRATOR-*`), so that the ESO identity of the app no longer reads it.

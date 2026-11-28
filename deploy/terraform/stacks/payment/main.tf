@@ -149,6 +149,32 @@ module "aks" {
   tags = local.tags
 }
 
+# Accès à l'API Kubernetes : Azure RBAC pour Kubernetes (local_account_disabled), aucun RoleBinding Kubernetes géré
+# ici. Personne d'autre n'a de rôle sur le plan de données du cluster (Owner / Contributor de l'abonnement n'en
+# donnent pas). "Cluster User Role" ne sert qu'à récupérer le kubeconfig Entra (listClusterUserCredential).
+# - Groupe plateforme : administrateur du cluster ; il applique deploy/k8s/policies (ValidatingAdmissionPolicy des
+#   ServiceAccounts d'External Secrets), installe ESO et les CRD.
+# - Déployeur CI : "RBAC Admin" limité au namespace payment (CRD comprises : ExternalSecret, SecretStore,
+#   CiliumNetworkPolicy), sans aucun droit sur les objets cluster : il ne peut ni modifier ni supprimer la
+#   politique d'admission. C'est lui seul qui crée des ExternalSecret, donc qui lit le coffre par ESO.
+locals {
+  aks_rbac = {
+    platform_user  = { principal_id = var.aks_cluster_admin_group_object_id, role = "Azure Kubernetes Service Cluster User Role", scope = module.aks.id }
+    platform_admin = { principal_id = var.aks_cluster_admin_group_object_id, role = "Azure Kubernetes Service RBAC Cluster Admin", scope = module.aks.id }
+    deployer_user  = { principal_id = var.aks_namespace_deployer_principal_id, role = "Azure Kubernetes Service Cluster User Role", scope = module.aks.id }
+    # Portée namespace : <id du cluster>/namespaces/<nom> (le namespace n'a pas besoin d'exister).
+    deployer_namespace = { principal_id = var.aks_namespace_deployer_principal_id, role = "Azure Kubernetes Service RBAC Admin", scope = "${module.aks.id}/namespaces/${local.k8s_namespace}" }
+  }
+}
+
+resource "azurerm_role_assignment" "aks" {
+  for_each = local.aks_rbac
+
+  scope                = each.value.scope
+  role_definition_name = each.value.role
+  principal_id         = each.value.principal_id
+}
+
 # --- Registre d'images ------------------------------------------------------------------------------------------
 
 module "acr" {

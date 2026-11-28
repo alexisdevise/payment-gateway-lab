@@ -6,11 +6,13 @@ on:
   pull_request:
     paths:
       - "deploy/helm/**"
+      - "deploy/k8s/policies/**"
       - ".github/workflows/helm.yml"
   push:
     branches: [main]
     paths:
       - "deploy/helm/**"
+      - "deploy/k8s/policies/**"
       - ".github/workflows/helm.yml"
 
 permissions:
@@ -76,6 +78,12 @@ jobs:
           helm template payment-app "$CHART" -n payment | $kc
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" | $kc
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET | $kc
+
+      - name: politiques d'admission du cluster | kubeconform
+        run: |
+          set -euo pipefail
+          # Sans -ignore-missing-schemas : ValidatingAdmissionPolicy (v1, Kubernetes >= 1.30) doit avoir un schéma.
+          kubeconform -strict -summary -kubernetes-version 1.31.0 deploy/k8s/policies/
 
       - name: garde-fous (doivent échouer, pour la raison attendue)
         run: |

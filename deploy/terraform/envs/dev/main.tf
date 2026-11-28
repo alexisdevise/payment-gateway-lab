@@ -29,6 +29,8 @@ module "payment" {
   key_vault_soft_delete_retention_days   = 7
   key_vault_network_default_action       = "Allow" # runners GitHub hébergés (IP changeantes) : la garde est RBAC
   key_vault_secrets_officer_principal_id = var.key_vault_secrets_officer_principal_id
+  aks_cluster_admin_group_object_id      = var.aks_cluster_admin_group_object_id
+  aks_namespace_deployer_principal_id    = var.aks_namespace_deployer_principal_id
   deployer_ip_ranges                     = var.deployer_ip_ranges
 
   postgres_sku_name              = "B_Standard_B1ms"

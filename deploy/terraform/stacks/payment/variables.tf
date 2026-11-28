@@ -102,6 +102,34 @@ variable "kubernetes_version" {
   default = null
 }
 
+# Accès à l'API Kubernetes (Azure RBAC pour Kubernetes, aucun compte local) : deux principaux seulement.
+variable "aks_cluster_admin_group_object_id" {
+  description = "Groupe Entra plateforme : \"Azure Kubernetes Service RBAC Cluster Admin\" (objets cluster : politiques d'admission, ESO, CRD)."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", var.aks_cluster_admin_group_object_id))
+    error_message = "aks_cluster_admin_group_object_id : un object id Entra (UUID)."
+  }
+}
+
+variable "aks_namespace_deployer_principal_id" {
+  description = "Identité CI qui déploie le chart (helm upgrade) : \"Azure Kubernetes Service RBAC Admin\" sur le SEUL namespace payment."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", var.aks_namespace_deployer_principal_id))
+    error_message = "aks_namespace_deployer_principal_id : un object id Entra (UUID)."
+  }
+
+  # Le déployeur du namespace ne doit pas être aussi administrateur du cluster : il pourrait retirer la
+  # ValidatingAdmissionPolicy qui protège les ServiceAccounts d'External Secrets.
+  validation {
+    condition     = var.aks_namespace_deployer_principal_id != var.aks_cluster_admin_group_object_id
+    error_message = "aks_namespace_deployer_principal_id doit être distinct de aks_cluster_admin_group_object_id."
+  }
+}
+
 variable "aks_sku_tier" {
   type    = string
   default = "Free"

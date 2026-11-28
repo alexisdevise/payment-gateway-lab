@@ -37,6 +37,8 @@ override_module {
 variables {
   environment                            = "dev"
   key_vault_secrets_officer_principal_id = "00000000-0000-0000-0000-000000000007"
+  aks_cluster_admin_group_object_id      = "00000000-0000-0000-0000-000000000009"
+  aks_namespace_deployer_principal_id    = "00000000-0000-0000-0000-00000000000a"
   aks_api_server_authorized_ip_ranges    = ["203.0.113.10/32"]
   aks_system_node_pool = {
     vm_size   = "Standard_B2s"
@@ -263,4 +265,38 @@ run "refuse_l_identite_eso_comme_admin_entra" {
   }
 
   expect_failures = [azurerm_user_assigned_identity.eso]
+}
+
+run "rbac_aks_admin_cluster_et_deployeur_limite_au_namespace" {
+  command = plan
+
+  assert {
+    condition     = azurerm_role_assignment.aks["deployer_namespace"].scope == "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-payment-dev-frc/providers/Microsoft.ContainerService/managedClusters/aks-payment-dev-frc/namespaces/payment"
+    error_message = "Le déployeur CI doit être admin du seul namespace payment."
+  }
+  assert {
+    condition = alltrue([
+      for k, a in azurerm_role_assignment.aks : a.scope != "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-payment-dev-frc/providers/Microsoft.ContainerService/managedClusters/aks-payment-dev-frc" || a.role_definition_name == "Azure Kubernetes Service Cluster User Role"
+      if a.principal_id == var.aks_namespace_deployer_principal_id
+    ])
+    error_message = "Le déployeur CI n'a, à la portée du cluster, que le rôle de récupération du kubeconfig."
+  }
+  assert {
+    condition     = azurerm_role_assignment.aks["platform_admin"].scope == "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-payment-dev-frc/providers/Microsoft.ContainerService/managedClusters/aks-payment-dev-frc"
+    error_message = "L'administration du cluster est à la portée du cluster."
+  }
+  assert {
+    condition     = length(azurerm_role_assignment.aks) == 4
+    error_message = "Exactement 4 rôles sur le plan de données AKS (2 principaux)."
+  }
+}
+
+run "refuse_un_deployeur_qui_est_aussi_admin_du_cluster" {
+  command = plan
+
+  variables {
+    aks_namespace_deployer_principal_id = "00000000-0000-0000-0000-000000000009"
+  }
+
+  expect_failures = [var.aks_namespace_deployer_principal_id]
 }

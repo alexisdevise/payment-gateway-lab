@@ -33,6 +33,8 @@ module "payment" {
 
   key_vault_soft_delete_retention_days   = 90
   key_vault_secrets_officer_principal_id = var.key_vault_secrets_officer_principal_id
+  aks_cluster_admin_group_object_id      = var.aks_cluster_admin_group_object_id
+  aks_namespace_deployer_principal_id    = var.aks_namespace_deployer_principal_id
   deployer_ip_ranges                     = var.deployer_ip_ranges
 
   postgres_sku_name              = "GP_Standard_D2ds_v5"

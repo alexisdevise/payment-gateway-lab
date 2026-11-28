@@ -31,6 +31,8 @@ mock_provider "time" {}
 
 variables {
   key_vault_secrets_officer_principal_id = "00000000-0000-0000-0000-000000000007"
+  aks_cluster_admin_group_object_id      = "00000000-0000-0000-0000-000000000009"
+  aks_namespace_deployer_principal_id    = "00000000-0000-0000-0000-00000000000a"
   postgres_entra_admin_group = {
     display_name = "grp-payment-dba-prod"
     object_id    = "00000000-0000-0000-0000-000000000008"

@@ -81,7 +81,7 @@ La CI ([.github/workflows/terraform.yml](../../.github/workflows/terraform.yml))
 | **dev-pr** | `pull_request` | Reader sur le RG dev, Storage Blob Data Reader sur `tfstate-dev`. **Aucun** rôle Key Vault ni AKS (du code de PR ne lit aucun secret) |
 | **dev-plan** | `environment:dev-plan` (main) | Reader sur le RG dev, Azure Kubernetes Service Cluster User Role sur AKS dev, Key Vault Secrets User sur les deux coffres dev, Storage Blob Data Reader sur `tfstate-dev` |
 | **prod-plan** | `environment:prod-plan` | Les mêmes, sur les ressources prod et `tfstate-prod` |
-| **dev apply** | `environment:dev` | Contributor sur le RG dev ; Role Based Access Control Administrator avec **condition ABAC** limitée aux rôles AcrPull, Key Vault Secrets User, Key Vault Secrets Officer et Network Contributor ; Storage Blob Data Contributor sur `tfstate-dev` |
+| **dev apply** | `environment:dev` | Contributor sur le RG dev ; Role Based Access Control Administrator avec **condition ABAC** limitée aux rôles AcrPull, Key Vault Secrets User, Key Vault Secrets Officer, Network Contributor, Azure Kubernetes Service Cluster User Role, Azure Kubernetes Service RBAC Admin et Azure Kubernetes Service RBAC Cluster Admin (et, pour ces trois derniers, aux seuls principaux `aks_cluster_admin_group_object_id` / `aks_namespace_deployer_principal_id`) ; Storage Blob Data Contributor sur `tfstate-dev` |
 | **prod apply** | `environment:prod` (relecteurs obligatoires) | Les mêmes, sur prod et `tfstate-prod` |
 
 **Risque résiduel accepté** : rafraîchir un secret géré par Terraform exige de pouvoir le lire. Les identités
@@ -94,6 +94,14 @@ ce secret de Terraform (auth Entra seule sur Postgres).
   `PG-ADMIN-PASSWORD` dans le coffre admin `kv-<env>-adm`, sur lequel ni ESO ni l'appli n'ont **aucun** rôle.
 - `postgres_entra_admin_group` (variables GitHub `DEV_PG_ENTRA_ADMIN_GROUP` / `PROD_PG_ENTRA_ADMIN_GROUP`, JSON
   `{"display_name": "...", "object_id": "..."}`, pas un secret) : le groupe administrateur Entra de Postgres.
+- Accès à l'API Kubernetes (Azure RBAC pour Kubernetes, pas de compte local) : **deux principaux seulement**.
+  `aks_cluster_admin_group_object_id` (variables `DEV_AKS_ADMIN_GROUP_OBJECT_ID` / `PROD_AKS_ADMIN_GROUP_OBJECT_ID`) :
+  groupe plateforme, « RBAC Cluster Admin » ; il applique [deploy/k8s/policies](../k8s/policies/eso-serviceaccounts-vap.yml)
+  et installe ESO. `aks_namespace_deployer_principal_id` (`DEV_AKS_DEPLOYER_PRINCIPAL_ID` /
+  `PROD_AKS_DEPLOYER_PRINCIPAL_ID`) : identité CI qui fait le `helm upgrade`, « RBAC Admin » sur le **seul**
+  namespace `payment` (portée `<id AKS>/namespaces/payment`), aucun droit sur les objets cluster. Les deux doivent
+  être distincts (validation). Sans la condition ABAC sur les principaux, l'identité d'apply pourrait s'attribuer
+  « RBAC Cluster Admin » : à configurer avec elle.
 - La stack crée son resource group : avec « Contributor sur le RG », le RG doit être créé avant (équipe
   plateforme) et importé (`import {}`), sinon Contributor sur une souscription dédiée à l'environnement.
 - Les droits sur les conteneurs du state se déclarent dans le bootstrap (`state_writers`, `state_readers`).
@@ -173,7 +181,11 @@ ensuite, et l'historique Flyway reste hors de portée (vérifié sur un Postgres
   du state précédent (artefact privé au run, rétention 1 jour, supprimé du runner en fin de job).
 - **Secrets dans le cluster.** External Secrets Operator lit Key Vault avec **son** identité (`id-<env>-eso`,
   « Key Vault Secrets User », fédérée avec les ServiceAccounts `payment-eso` et `payment-migrations-eso`, sur
-  lesquels aucun pod ne tourne) et crée le Secret `payment-secrets` (même nom qu'avec kind).
+  lesquels aucun pod ne tourne) et crée le Secret `payment-secrets` (même nom qu'avec kind). « Aucun pod ne tourne »
+  est imposé à l'admission par [eso-serviceaccounts-vap.yml](../k8s/policies/eso-serviceaccounts-vap.yml)
+  (ValidatingAdmissionPolicy, appliquée par le groupe plateforme) : pod, TokenRequest (sauf par le contrôleur ESO)
+  et Secret de token longue durée refusés pour ces ServiceAccounts dans `payment`. Créer un ExternalSecret reste une
+  lecture du coffre : seul le déployeur CI le peut (RBAC du namespace).
 - **Postgres sans mot de passe pour l'appli** (`db_passwordless`, défaut `true`). Identité dédiée `id-<env>-app`
   (nom = rôle Postgres = DB_USER du chart), fédérée avec `system:serviceaccount:payment:payment-app` et l'OIDC
   issuer d'AKS, **sans aucun rôle Key Vault** : un pod de l'appli compromis obtient un token Postgres (droits DML de
