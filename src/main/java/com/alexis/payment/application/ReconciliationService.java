@@ -7,6 +7,7 @@ import com.alexis.payment.domain.model.PaymentTransaction;
 import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase;
 import com.alexis.payment.domain.port.out.PaymentRepositoryPort;
 import com.alexis.payment.domain.port.out.PspAdapterPort;
+import com.alexis.payment.domain.port.out.PspAdapterPort.PspLookup;
 import com.alexis.payment.domain.port.out.PspAdapterPort.PspResponse;
 import com.alexis.payment.domain.port.out.PspContractPort;
 
@@ -18,7 +19,8 @@ import java.util.List;
 /**
  * Replays the PSP call of payments left unresolved (the client never retried) with the PSP idempotency key of their
  * first attempt: the PSP returns the result it already produced, or executes the request if it never received it.
- * Exactly what a client retry would do, through the same {@link PspCalls}.
+ * Exactly what a client retry would do, through the same {@link PspCalls}. Payments whose first attempt is older than
+ * {@code maxAge} are never sent again: the PSP is asked for the status of that first attempt instead.
  *
  * <p>No claim of its own: the payment is saved with the version loaded before the PSP call, so if a client retry or
  * another replica got there first the save fails ({@link ConcurrentPaymentUpdateException}) and the payment is
@@ -47,9 +49,9 @@ public class ReconciliationService implements ReconcilePaymentsUseCase {
         for (PaymentTransaction payment : payments.findUnresolved(replayFrom, replayBefore, command.batchSize())) {
             outcomes.add(reconcile(payment, replayFrom));
         }
-        // Too old to replay: reported on every run until a human resolves them (never touched here).
+        // Too old to replay: never sent again, the PSP is asked what it did with the first attempt instead.
         for (PaymentTransaction payment : payments.findUnresolved(Instant.EPOCH, replayFrom, command.batchSize())) {
-            outcomes.add(new Outcome(payment.id(), operationOf(payment), Resolution.MANUAL_REVIEW, null));
+            outcomes.add(lookUp(payment));
         }
         return new ReconciliationReport(outcomes);
     }
@@ -60,7 +62,7 @@ public class ReconciliationService implements ReconcilePaymentsUseCase {
         // updated_at moves on each client retry; the PSP key retention counts from the FIRST attempt.
         Instant firstAttempt = authorization ? payment.createdAt() : payment.pendingOperation().startedAt();
         if (!firstAttempt.isAfter(replayFrom)) {
-            return outcome(payment, operation, Resolution.MANUAL_REVIEW, null);
+            return lookUp(payment);
         }
         try {
             PspResponse response = authorization
@@ -76,6 +78,32 @@ public class ReconciliationService implements ReconcilePaymentsUseCase {
             return outcome(payment, operation, Resolution.CONCURRENT_UPDATE, null);
         } catch (RuntimeException e) {
             // One broken payment must not stop the batch. Class name only: messages are not ours to log.
+            return outcome(payment, operation, Resolution.ERROR, e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * No replay past max-age (a second refund could be executed): a status lookup with the same PSP key. A found
+     * outcome is applied like a replayed one, NotFound gives the operation up (EXPIRED), Unsupported leaves it to a
+     * human (MANUAL_REVIEW, reported on every run), Unavailable writes nothing.
+     */
+    private Outcome lookUp(PaymentTransaction payment) {
+        OperationType operation = operationOf(payment);
+        try {
+            Resolution resolution = switch (pspCalls.lookUp(payment)) {
+                case PspLookup.Found found -> found.outcome() instanceof PspResponse.Approved
+                        ? Resolution.APPROVED : Resolution.DECLINED;
+                case PspLookup.NotFound ignored -> Resolution.EXPIRED;
+                case PspLookup.Unavailable ignored -> Resolution.UNAVAILABLE;
+                case PspLookup.Unsupported ignored -> Resolution.MANUAL_REVIEW;
+            };
+            if (resolution != Resolution.UNAVAILABLE && resolution != Resolution.MANUAL_REVIEW) {
+                payments.update(payment); // optimistic lock: version loaded before the lookup
+            }
+            return outcome(payment, operation, resolution, null);
+        } catch (ConcurrentPaymentUpdateException lost) {
+            return outcome(payment, operation, Resolution.CONCURRENT_UPDATE, null);
+        } catch (RuntimeException e) {
             return outcome(payment, operation, Resolution.ERROR, e.getClass().getSimpleName());
         }
     }

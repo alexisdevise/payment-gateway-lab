@@ -20,6 +20,9 @@ import java.util.Objects;
  */
 public final class PaymentTransaction {
 
+    /** Failure code of an operation the PSP confirmed it never processed, given up by reconciliation. */
+    public static final String RECONCILIATION_TIMEOUT = "reconciliation_timeout";
+
     private final PaymentId id;
     private final MerchantId merchantId;
     private final IdempotencyKey idempotencyKey;
@@ -102,6 +105,28 @@ public final class PaymentTransaction {
         transitionTo(PaymentStatus.FAILED, now);
         this.failureCode = reasonCode;
         journal(OperationType.AUTHORIZATION, amount, false, null, null, reasonCode, now);
+    }
+
+    /**
+     * Reconciliation: the PSP confirmed it never processed the authorization (no money held on the card), and it is
+     * too old to be sent again. The payment fails with {@link #RECONCILIATION_TIMEOUT}.
+     */
+    public void expireAuthorization(Instant now) {
+        markAuthorizationDeclined(RECONCILIATION_TIMEOUT, now);
+    }
+
+    /**
+     * Reconciliation: the PSP confirmed it never processed the pending capture / void / refund, and it is too old to
+     * be sent again. The claim is released and the attempt journaled as failed; the payment state is unchanged, so
+     * the merchant may send a new follow-up.
+     */
+    public void abandonPendingOperation(Instant now) {
+        if (pendingOperation == null) {
+            throw new IllegalStateException("No pending operation on payment " + id);
+        }
+        PendingOperation abandoned = pendingOperation;
+        recordDeclinedOperation(abandoned.type(), abandoned.amount(), RECONCILIATION_TIMEOUT,
+                abandoned.idempotencyKey(), now);
     }
 
     // ---------------------------------------------------------------- capture

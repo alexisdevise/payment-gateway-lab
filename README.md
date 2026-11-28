@@ -142,13 +142,13 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 
 | Test | What it proves |
 |---|---|
-| `PaymentTransactionTest` | state machine, amounts, partial capture/refund, one pending follow-up at a time, PAN guard |
+| `PaymentTransactionTest` | state machine, amounts, partial capture/refund, one pending follow-up at a time, reconciliation expiry, PAN guard |
 | `AesGcmPayloadCipherTest` | round trip, fresh IV, tamper detection, AAD binding, key rotation |
 | `PaymentServiceTest` | idempotent replay, key reuse conflict, PSP timeout + resumed retry, concurrent follow-up refused before the PSP, lost insert race, optimistic lock |
-| `ReconciliationServiceTest` | reconciliation job: approved / declined / still unavailable, concurrent update skipped, too recent ignored, too old left for manual review, batch order |
+| `ReconciliationServiceTest` | reconciliation job: approved / declined / still unavailable, concurrent update skipped, too recent ignored, batch order; too old: PSP status lookup (found, not found → expired, unavailable, unsupported → manual review) |
 | `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit) |
 | `MigrateOnlyApplicationTest`, `AzureEntraAuthenticationTest` | migrate-only mode used by the Helm migration Job; passwordless (Entra token) login to PostgreSQL |
-| `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, channel isolation, **raw DB row contains no customer data** |
+| `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, old never-processed authorization expired, channel isolation, **raw DB row contains no customer data** |
 
 ## Roadmap
 
@@ -164,7 +164,9 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 - [ ] SQL performance: 1M+ rows, merchant reporting queries, index + `EXPLAIN ANALYZE` before/after
 - [x] Reconciliation job for stale `INITIATED` payments and unresolved pending follow-ups (replay with the same PSP
   idempotency key, [ADR-0004](./docs/adr/0004-psp-call-outside-transaction.md))
-- [ ] Outbox for back-office operations; PSP status lookup for payments too old to replay
+- [x] PSP status lookup for payments too old to replay: found outcome applied, never-processed ones expired
+  (`reconciliation_timeout`), manual review only for PSPs without lookup
+- [ ] Outbox for back-office operations
 - [x] Helm chart ([`deploy/helm/payment-app`](./deploy/helm/payment-app)) and Terraform for Azure: AKS, PostgreSQL,
   Key Vault, ACR ([`deploy/terraform`](./deploy/terraform), [ADR-0006](./docs/adr/0006-azure-target-infrastructure.md))
 - [ ] ArgoCD

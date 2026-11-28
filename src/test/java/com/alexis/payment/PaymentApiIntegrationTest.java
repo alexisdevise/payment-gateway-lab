@@ -305,6 +305,27 @@ class PaymentApiIntegrationTest {
                 .as("payment.reconciliation.enabled=false: no scheduled trigger").isEmpty();
     }
 
+    @Test
+    void reconciliation_expires_an_old_authorization_the_psp_never_processed() {
+        String key = newKey();
+        // The sandbox PSP fails before processing anything: no authorization exists on its side.
+        assertThat(authorize(key, 10_00, SimulatedSandboxPspApi.UNAVAILABLE_TOKEN).getStatusCode())
+                .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        String id = jdbc.queryForObject("select id::text from payment_transaction where idempotency_key = ?",
+                String.class, key);
+        // Older than max-age: a replay is no longer safe, only a status lookup.
+        jdbc.update("update payment_transaction set created_at = created_at - interval '2 days', "
+                + "updated_at = updated_at - interval '2 days' where id = ?::uuid", id);
+
+        assertThat(reconcileOnce(id)).extracting(Outcome::resolution).containsExactly(Resolution.EXPIRED);
+        assertThat(jdbc.queryForMap("select status, failure_code from payment_transaction where id = ?::uuid", id))
+                .containsEntry("status", "FAILED").containsEntry("failure_code", "reconciliation_timeout");
+        assertThat(jdbc.queryForObject("select count(*) from payment_operation where payment_id = ?::uuid "
+                        + "and type = 'AUTHORIZATION' and not succeeded and failure_code = 'reconciliation_timeout'",
+                Long.class, id)).isEqualTo(1);
+        assertThat(reconcileOnce(id)).as("resolved for good").isEmpty();
+    }
+
     /** Moves updated_at back, as if the payment had been left alone for an hour. */
     private void ageUnresolvedPayment(String id) {
         jdbc.update("update payment_transaction set updated_at = updated_at - interval '1 hour' where id = ?::uuid", id);

@@ -343,9 +343,11 @@ class PaymentServiceTest {
         }
     }
 
-    /** Approves by default; individual responses can be scripted. */
+    /** Approves by default; individual responses can be scripted. Lookups answer Unsupported unless scripted. */
     static final class ScriptedPsp implements PspAdapterPort {
         final Queue<PspResponse> scripted = new LinkedList<>();
+        final Queue<PspLookup> scriptedLookups = new LinkedList<>();
+        final List<String> lookupKeys = new ArrayList<>();
         final List<String> pspIdempotencyKeys = new ArrayList<>();
         final List<String> refundKeys = new ArrayList<>();
         final List<String> captureKeys = new ArrayList<>();
@@ -357,6 +359,17 @@ class PaymentServiceTest {
 
         void next(PspResponse response) {
             scripted.add(response);
+        }
+
+        void nextLookup(PspLookup lookup) {
+            scriptedLookups.add(lookup);
+        }
+
+        @Override
+        public PspLookup lookup(PspContract c, String key) {
+            lookupKeys.add(key);
+            PspLookup next = scriptedLookups.poll();
+            return next != null ? next : new PspLookup.Unsupported();
         }
 
         @Override

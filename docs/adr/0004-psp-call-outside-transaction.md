@@ -1,7 +1,8 @@
 # ADR-0004 — No DB transaction during PSP calls, optimistic locking
 
 - Status: accepted
-- Date: 2026-11-19, revised 2026-11-28 (pending follow-up operation, then reconciliation job)
+- Date: 2026-11-19, revised 2026-11-28 (pending follow-up operation, then reconciliation job), 2026-11-29
+  (PSP status lookup)
 
 ## Context
 A PSP call takes 200 ms to several seconds. Holding a DB transaction (and a row lock) during that time exhausts
@@ -63,13 +64,30 @@ What is never replayed:
 - **`max-age`** (default 24 h), counted from the **first** PSP attempt (`created_at` for an authorization,
   `pending_op_started_at` for a follow-up; `updated_at` moves on every client retry): past the PSP's
   idempotency-key retention a replay could execute the operation a second time (a second refund). Such payments
-  are never sent to the PSP; each run reports their ids as `MANUAL_REVIEW` (WARN log) until a human resolves them
-  with the PSP back office. `max-age` must be set below the retention of every PSP in use.
+  are never sent to the PSP again: they get a **status lookup** instead (below). `max-age` must be set below the
+  retention of every PSP in use.
 - INITIATED authorizations are replayed like follow-ups (the encrypted payload is stored, the connector decrypts
-  it in memory as on the first call). An old one is **not** marked `FAILED` (`reconciliation_timeout`): without a
-  PSP status-lookup endpoint we cannot confirm that the PSP holds no authorization, and a wrong `FAILED` hides money
-  held on the customer's card. A late approval is acceptable: the consumer sees it with `GET`, the merchant voids
-  it if the order was abandoned, otherwise the authorization expires at the PSP.
+  it in memory as on the first call). A late approval is acceptable: the consumer sees it with `GET`, the merchant
+  voids it if the order was abandoned, otherwise the authorization expires at the PSP.
+
+Status lookup past `max-age` (revision 2026-11-29): `PspAdapterPort.lookup(contract, pspIdempotencyKey)` asks the PSP
+what it did with the key of the first attempt, without sending the request again. The answer is a sealed
+`PspLookup`:
+- `Found(Approved | Declined)`: applied through the same transitions as a replayed answer (`PspCalls` shares the
+  code), resolution `APPROVED` / `DECLINED`;
+- `NotFound`: the PSP states it never processed the request. An authorization becomes `FAILED` with
+  `reconciliation_timeout` (`PaymentTransaction.expireAuthorization`): no money can be held on the card. A
+  follow-up claim is released and journaled as failed with the same code (`abandonPendingOperation`), the payment
+  state is unchanged and the merchant can send a new capture / void / refund (a refund needs a new key: the old
+  one is journaled). Resolution `EXPIRED`;
+- `Unavailable`: nothing written, asked again on the next run (`UNAVAILABLE`);
+- `Unsupported`: the PSP has no lookup endpoint, the payment is reported as `MANUAL_REVIEW` (WARN log) on every
+  run until a human resolves it with the PSP back office, as before this revision.
+
+A connector may answer `NotFound` only when the PSP says so from a record it keeps for good (its payment search by
+merchant reference, set to the same key), never from its idempotency cache, which expires: a wrong `NotFound` on an
+authorization hides money held on the customer's card. The sandbox PSP answers from its records, kept forever.
+The lookup is saved with the version loaded before it, like a replay: a concurrent client retry or replica wins.
 
 Concurrency between replicas, and with client retries, relies on the existing optimistic lock only:
 - two replicas loading the same payment both replay the PSP call with the same key: the PSP gives both the same
@@ -91,9 +109,12 @@ operation types and outcomes only, never amounts, tokens, PSP references or payl
 - + No payment stays unresolved because a client gave up; a claimed follow-up no longer blocks a payment forever.
 - + Safe on any number of replicas without coordination.
 - + Proven by `ReconciliationServiceTest` (approved, declined, unavailable, concurrent update skipped, too recent,
-  too old, batch order) and by `PaymentApiIntegrationTest.reconciliation_completes_a_refund_whose_psp_answer_was_lost`:
-  the sandbox PSP refunds but its answer is lost, the job replays the call, and the amount refunded by the PSP
-  equals `refunded_minor` (the test fails with a double refund if the replay uses another PSP key).
+  batch order; past `max-age`: found approved / declined, not found, lookup unavailable or unsupported) and by
+  `PaymentApiIntegrationTest.reconciliation_completes_a_refund_whose_psp_answer_was_lost`: the sandbox PSP refunds
+  but its answer is lost, the job replays the call, and the amount refunded by the PSP equals `refunded_minor` (the
+  test fails with a double refund if the replay uses another PSP key).
+  `reconciliation_expires_an_old_authorization_the_psp_never_processed` covers `NotFound` end to end.
+- + Past `max-age`, a human is needed only for PSPs without a status lookup.
 - − Every replica replays the same batch: N replicas mean up to N identical PSP calls per unresolved payment and
   run. Acceptable while unresolved payments are rare; otherwise batch with `FOR UPDATE SKIP LOCKED` or move to a
   single scheduled Job.
@@ -103,11 +124,13 @@ operation types and outcomes only, never amounts, tokens, PSP references or payl
   (`invalid_consumer_payload`) without reaching the PSP, although the first attempt may have been authorized.
   Old keys must stay configured until no `INITIATED` payment uses them (same constraint as for client retries).
 - − `max-age` relies on the configured PSP retention; the sandbox PSP keeps its keys forever.
+- − The safety of `EXPIRED` rests on each connector's `NotFound` being a real statement of the PSP: to be checked
+  for every new connector against its PSP's documentation.
+- − Payments whose lookup stays `Unavailable` or `Unsupported` are looked up on every run: with more than
+  `batch-size` of them, newer old ones wait (same order as the replay batch).
 
 ### Next steps
-- PSP status-lookup port (query by idempotency key) to resolve `MANUAL_REVIEW` payments automatically and mark
-  never-authorized ones `FAILED` (`reconciliation_timeout`).
-- Metrics per resolution (`MANUAL_REVIEW` count as an alert) with the observability batch.
+- Metrics per resolution (`MANUAL_REVIEW` and `EXPIRED` counts as alerts) with the observability batch.
 
 ## Rejected
 - `SELECT ... FOR UPDATE` across the PSP call: simplest correctness, worst scalability.

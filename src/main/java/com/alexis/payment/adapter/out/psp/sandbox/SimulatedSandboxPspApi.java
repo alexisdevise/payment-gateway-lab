@@ -13,6 +13,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * </ul>
  * Like a real PSP it de-duplicates on the idempotency key: the same key always returns the first result.
  * {@link #loseResponses(boolean)} simulates a timeout AFTER the PSP processed the call (outcome unknown to us).
+ * {@link #findOperation} answers from the same records, kept forever (a real PSP keeps its payments, not its
+ * idempotency cache).
  */
 public class SimulatedSandboxPspApi implements SandboxPspApi {
 
@@ -52,6 +54,12 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
             refundedMinorByAuthorization.merge(authorizationId, amountMinor, Long::sum);
             return approved("ref");
         }));
+    }
+
+    @Override
+    public SandboxResult findOperation(String merchantAccount, String idempotencyKey) {
+        SandboxResult processed = responsesByIdempotencyKey.get(idempotencyKey);
+        return answer(processed != null ? processed : new SandboxResult("not_found", null, null));
     }
 
     /** What the PSP actually paid back on an authorization: lets tests compare it with what payment_db recorded. */

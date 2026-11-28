@@ -16,6 +16,12 @@ public interface SandboxPspApi {
     SandboxResult refund(String merchantAccount, String authorizationId, long amountMinor, String currency,
                          String idempotencyKey);
 
+    /**
+     * Status of the operation sent under {@code idempotencyKey}: "approved" / "refused" with the result it got,
+     * "not_found" if the PSP never processed it, "error" if the lookup itself failed.
+     */
+    SandboxResult findOperation(String merchantAccount, String idempotencyKey);
+
     /** PSP-specific request built from the decrypted consumer payload. */
     record AuthorizeCall(String merchantAccount, long amountMinor, String currency, String paymentMethodToken,
                          String shopperEmail, String shopperName, String billingCountry, String merchantOrderRef,
@@ -27,7 +33,7 @@ public interface SandboxPspApi {
         }
     }
 
-    /** @param status "approved", "refused" or "error" (as a real PSP would send it) */
+    /** @param status "approved", "refused", "not_found" (lookup only) or "error" (as a real PSP would send it) */
     record SandboxResult(String status, String pspReference, String refusalReason) {
     }
 }

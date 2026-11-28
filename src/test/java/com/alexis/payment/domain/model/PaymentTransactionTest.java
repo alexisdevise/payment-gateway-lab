@@ -168,6 +168,41 @@ class PaymentTransactionTest {
                 .isInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    void an_expired_authorization_fails_with_reconciliation_timeout_and_only_from_initiated() {
+        PaymentTransaction p = newPayment(10_00);
+        p.expireAuthorization(NOW);
+
+        assertThat(p.status()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(p.failureCode()).isEqualTo(PaymentTransaction.RECONCILIATION_TIMEOUT);
+        assertThat(p.pullNewOperations()).singleElement()
+                .satisfies(op -> assertThat(op.succeeded()).isFalse());
+
+        PaymentTransaction authorized = newPayment(10_00);
+        authorized.markAuthorized(REF, NOW);
+        assertThatThrownBy(() -> authorized.expireAuthorization(NOW))
+                .isInstanceOf(InvalidStateTransitionException.class);
+    }
+
+    @Test
+    void an_abandoned_refund_releases_the_claim_and_journals_its_key_as_failed() {
+        PaymentTransaction p = capturedPayment(10_00);
+        p.pullNewOperations();
+        p.beginRefund(eur(3_00), key("refund-0001"), NOW);
+
+        p.abandonPendingOperation(NOW.plusSeconds(1));
+
+        assertThat(p.status()).isEqualTo(PaymentStatus.CAPTURED);
+        assertThat(p.refundedAmount().amountMinor()).isZero();
+        assertThat(p.pendingOperation()).isNull();
+        assertThat(p.pullNewOperations()).singleElement().satisfies(op -> {
+            assertThat(op.succeeded()).isFalse();
+            assertThat(op.failureCode()).isEqualTo(PaymentTransaction.RECONCILIATION_TIMEOUT);
+            assertThat(op.idempotencyKey()).isEqualTo(key("refund-0001"));
+        });
+        assertThatThrownBy(() -> p.abandonPendingOperation(NOW)).isInstanceOf(IllegalStateException.class);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"4111111111111111", "4111 1111 1111 1111", "4111-1111-1111-1111"})
     void psp_token_rejects_anything_that_looks_like_a_card_number(String pan) {

@@ -8,6 +8,7 @@ import com.alexis.payment.domain.model.PendingOperation;
 import com.alexis.payment.domain.model.PspContract;
 import com.alexis.payment.domain.port.out.PspAdapterPort;
 import com.alexis.payment.domain.port.out.PspAdapterPort.AuthorizationRequest;
+import com.alexis.payment.domain.port.out.PspAdapterPort.PspLookup;
 import com.alexis.payment.domain.port.out.PspAdapterPort.PspResponse;
 import com.alexis.payment.domain.port.out.PspContractPort;
 
@@ -40,13 +41,7 @@ final class PspCalls {
         }
         PspResponse response = psp.authorize(new AuthorizationRequest(contract, payment.id(), payment.merchantId(),
                 payment.idempotencyKey(), payment.amount(), payment.pspToken(), payment.encryptedPayload()));
-        switch (response) {
-            case PspResponse.Approved approved -> payment.markAuthorized(approved.reference(), clock.instant());
-            case PspResponse.Declined declined -> payment.markAuthorizationDeclined(declined.reasonCode(), clock.instant());
-            case PspResponse.Unavailable ignored -> {
-                // Outcome unknown: the payment stays INITIATED.
-            }
-        }
+        applyAuthorization(payment, response);
         return response;
     }
 
@@ -64,6 +59,62 @@ final class PspCalls {
             case REFUND -> psp.refund(contract, payment.pspReference(), pending.amount(), key);
             case AUTHORIZATION -> throw new IllegalStateException("An authorization is never pending");
         };
+        applyPending(payment, pending, response);
+        return response;
+    }
+
+    /**
+     * Payment too old to be replayed: asks the PSP what it did with the PSP idempotency key of the first attempt and
+     * applies the answer. A final outcome goes through the same transitions as a replay; {@code NotFound} gives the
+     * operation up ({@link PaymentTransaction#expireAuthorization}, {@link PaymentTransaction#abandonPendingOperation});
+     * Unavailable / Unsupported change nothing. Not saved, like the other calls.
+     */
+    PspLookup lookUp(PaymentTransaction payment) {
+        boolean authorization = payment.status() == PaymentStatus.INITIATED;
+        PendingOperation pending = payment.pendingOperation();
+        if (!authorization && pending == null) {
+            throw new IllegalStateException("Payment " + payment.id() + " is not unresolved");
+        }
+        String key = authorization
+                ? AuthorizationRequest.pspIdempotencyKey(payment.id())
+                : pspIdempotencyKey(payment.id(), pending);
+        PspLookup lookup = psp.lookup(contractOf(payment), key);
+        switch (lookup) {
+            case PspLookup.Found found -> {
+                if (authorization) {
+                    applyAuthorization(payment, found.outcome());
+                } else {
+                    applyPending(payment, pending, found.outcome());
+                }
+            }
+            case PspLookup.NotFound ignored -> {
+                if (authorization) {
+                    payment.expireAuthorization(clock.instant());
+                } else {
+                    payment.abandonPendingOperation(clock.instant());
+                }
+            }
+            case PspLookup.Unavailable ignored -> {
+                // Nothing learned: asked again on the next run.
+            }
+            case PspLookup.Unsupported ignored -> {
+                // Left to a human.
+            }
+        }
+        return lookup;
+    }
+
+    private void applyAuthorization(PaymentTransaction payment, PspResponse response) {
+        switch (response) {
+            case PspResponse.Approved approved -> payment.markAuthorized(approved.reference(), clock.instant());
+            case PspResponse.Declined declined -> payment.markAuthorizationDeclined(declined.reasonCode(), clock.instant());
+            case PspResponse.Unavailable ignored -> {
+                // Outcome unknown: the payment stays INITIATED.
+            }
+        }
+    }
+
+    private void applyPending(PaymentTransaction payment, PendingOperation pending, PspResponse response) {
         switch (response) {
             case PspResponse.Approved approved -> {
                 switch (pending.type()) {
@@ -80,7 +131,6 @@ final class PspCalls {
                 // Outcome unknown: the claim stays, to be resumed by the same request or by reconciliation.
             }
         }
-        return response;
     }
 
     /** Contract a payment was authorized with: follow-ups must go to the same PSP. */

@@ -13,6 +13,7 @@ import com.alexis.payment.domain.model.PaymentOperation;
 import com.alexis.payment.domain.model.PaymentStatus;
 import com.alexis.payment.domain.model.PaymentTransaction;
 import com.alexis.payment.domain.model.PspContract;
+import com.alexis.payment.domain.model.PspReference;
 import com.alexis.payment.domain.model.PspToken;
 import com.alexis.payment.domain.port.in.AuthorizePaymentUseCase.AuthorizePaymentCommand;
 import com.alexis.payment.domain.port.in.CapturePaymentUseCase.CapturePaymentCommand;
@@ -22,6 +23,7 @@ import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.Reconciliation
 import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.Resolution;
 import com.alexis.payment.domain.port.in.RefundPaymentUseCase.RefundPaymentCommand;
 import com.alexis.payment.domain.port.in.VoidPaymentUseCase.VoidPaymentCommand;
+import com.alexis.payment.domain.port.out.PspAdapterPort.PspLookup;
 import com.alexis.payment.domain.port.out.PspAdapterPort.PspResponse;
 import com.alexis.payment.domain.port.out.PspContractPort;
 import org.junit.jupiter.api.Test;
@@ -210,17 +212,124 @@ class ReconciliationServiceTest {
     }
 
     @Test
-    void a_payment_too_old_to_replay_is_reported_for_manual_review_and_never_sent_to_the_psp() {
+    void a_payment_too_old_to_replay_without_psp_lookup_is_reported_for_manual_review_and_never_sent_again() {
         PaymentId id = capturedPayment("order-0001", 10_00);
         refundWithUnknownOutcome(id, 4_00, "refund-0001");
+        PaymentTransaction before = payments.rows.get(id);
         clock.advance(Duration.ofHours(25));
+        psp.nextLookup(new PspLookup.Unsupported());
 
         ReconciliationReport report = reconciliation.reconcile(COMMAND);
 
         assertThat(report.outcomes()).containsExactly(
                 new Outcome(id, OperationType.REFUND, Resolution.MANUAL_REVIEW, null));
         assertThat(psp.refundKeys).hasSize(1);
+        assertThat(psp.lookupKeys).containsExactly(id + ":refund:refund-0001");
+        assertThat(payments.rows.get(id).version()).as("no write").isEqualTo(before.version());
         assertThat(payments.rows.get(id).pendingOperation()).isNotNull();
+    }
+
+    @Test
+    void a_refund_too_old_to_replay_found_approved_by_the_psp_lookup_is_completed_without_a_new_refund() {
+        PaymentId id = capturedPayment("order-0001", 10_00);
+        refundWithUnknownOutcome(id, 4_00, "refund-0001");
+        clock.advance(Duration.ofHours(25));
+        psp.nextLookup(new PspLookup.Found(new PspResponse.Approved(new PspReference("ref_lost"))));
+
+        ReconciliationReport report = reconciliation.reconcile(COMMAND);
+
+        assertThat(report.outcomes()).containsExactly(
+                new Outcome(id, OperationType.REFUND, Resolution.APPROVED, null));
+        assertThat(psp.refundKeys).as("never sent again past max-age").hasSize(1);
+        PaymentTransaction stored = payments.rows.get(id);
+        assertThat(stored.refundedAmount().amountMinor()).isEqualTo(4_00);
+        assertThat(stored.pendingOperation()).isNull();
+        assertThat(payments.operations).last()
+                .extracting(PaymentOperation::type, PaymentOperation::succeeded, o -> o.pspReference().value())
+                .containsExactly(OperationType.REFUND, true, "ref_lost");
+    }
+
+    @Test
+    void an_authorization_the_psp_never_processed_expires_as_failed() {
+        PaymentId id = initiatedPayment("order-0001");
+        clock.advance(Duration.ofHours(25));
+        psp.nextLookup(new PspLookup.NotFound());
+        int authorizeCalls = psp.authorizeCalls;
+
+        ReconciliationReport report = reconciliation.reconcile(COMMAND);
+
+        assertThat(report.outcomes()).containsExactly(
+                new Outcome(id, OperationType.AUTHORIZATION, Resolution.EXPIRED, null));
+        assertThat(psp.authorizeCalls).isEqualTo(authorizeCalls);
+        assertThat(psp.lookupKeys).containsExactly(id + ":authorize");
+        PaymentTransaction stored = payments.rows.get(id);
+        assertThat(stored.status()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(stored.failureCode()).isEqualTo(PaymentTransaction.RECONCILIATION_TIMEOUT);
+        assertThat(reconciliation.reconcile(COMMAND).outcomes()).as("resolved for good").isEmpty();
+    }
+
+    @Test
+    void an_authorization_found_declined_by_the_psp_lookup_fails_with_the_psp_reason() {
+        PaymentId id = initiatedPayment("order-0001");
+        clock.advance(Duration.ofHours(25));
+        psp.nextLookup(new PspLookup.Found(new PspResponse.Declined("card_declined")));
+
+        assertThat(reconciliation.reconcile(COMMAND).outcomes()).containsExactly(
+                new Outcome(id, OperationType.AUTHORIZATION, Resolution.DECLINED, null));
+        assertThat(payments.rows.get(id).failureCode()).isEqualTo("card_declined");
+    }
+
+    @Test
+    void a_capture_the_psp_never_processed_releases_the_claim_and_a_new_capture_goes_through() {
+        PaymentId id = authorizedPayment("order-0001", 25_00);
+        psp.next(new PspResponse.Unavailable("timeout"));
+        assertThatThrownBy(() -> service.capture(new CapturePaymentCommand(MERCHANT, id, OptionalLong.of(20_00))))
+                .isInstanceOf(PspUnavailableException.class);
+        clock.advance(Duration.ofHours(25));
+        psp.nextLookup(new PspLookup.NotFound());
+
+        ReconciliationReport report = reconciliation.reconcile(COMMAND);
+
+        assertThat(report.outcomes()).containsExactly(
+                new Outcome(id, OperationType.CAPTURE, Resolution.EXPIRED, null));
+        PaymentTransaction stored = payments.rows.get(id);
+        assertThat(stored.status()).isEqualTo(PaymentStatus.AUTHORIZED);
+        assertThat(stored.pendingOperation()).isNull();
+        assertThat(payments.operations).last()
+                .extracting(PaymentOperation::type, PaymentOperation::succeeded, PaymentOperation::failureCode)
+                .containsExactly(OperationType.CAPTURE, false, PaymentTransaction.RECONCILIATION_TIMEOUT);
+
+        service.capture(new CapturePaymentCommand(MERCHANT, id, OptionalLong.of(20_00)));
+        assertThat(payments.rows.get(id).status()).isEqualTo(PaymentStatus.CAPTURED);
+    }
+
+    @Test
+    void an_unavailable_psp_lookup_writes_nothing_and_the_next_run_asks_again() {
+        PaymentId id = initiatedPayment("order-0001");
+        PaymentTransaction before = payments.rows.get(id);
+        clock.advance(Duration.ofHours(25));
+        psp.nextLookup(new PspLookup.Unavailable("timeout"));
+
+        assertThat(reconciliation.reconcile(COMMAND).outcomes()).extracting(Outcome::resolution)
+                .containsExactly(Resolution.UNAVAILABLE);
+        assertThat(payments.rows.get(id).version()).isEqualTo(before.version());
+        assertThat(payments.rows.get(id).updatedAt()).isEqualTo(before.updatedAt());
+
+        psp.nextLookup(new PspLookup.NotFound());
+        assertThat(reconciliation.reconcile(COMMAND).outcomes()).extracting(Outcome::resolution)
+                .containsExactly(Resolution.EXPIRED);
+    }
+
+    @Test
+    void a_concurrent_update_during_a_lookup_skips_the_payment() {
+        PaymentId id = initiatedPayment("order-0001");
+        clock.advance(Duration.ofHours(25));
+        psp.nextLookup(new PspLookup.NotFound());
+        payments.bumpVersionBeforeNextUpdate = true;
+
+        assertThat(reconciliation.reconcile(COMMAND).outcomes()).containsExactly(
+                new Outcome(id, OperationType.AUTHORIZATION, Resolution.CONCURRENT_UPDATE, null));
+        assertThat(payments.rows.get(id).status()).isEqualTo(PaymentStatus.INITIATED);
     }
 
     @Test

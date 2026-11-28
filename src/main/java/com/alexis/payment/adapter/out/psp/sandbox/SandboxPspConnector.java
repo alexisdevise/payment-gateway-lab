@@ -95,6 +95,18 @@ public class SandboxPspConnector implements PspConnector {
                 amount.currency().getCurrencyCode(), key));
     }
 
+    @Override
+    public PspLookup lookup(PspContract contract, String key) {
+        SandboxResult result = api.findOperation(contract.merchantAccountRef(), key);
+        if (result != null && "not_found".equals(result.status())) {
+            return new PspLookup.NotFound();
+        }
+        return switch (toResponse(result)) {
+            case PspResponse.Unavailable unavailable -> new PspLookup.Unavailable(unavailable.reason());
+            case PspResponse outcome -> new PspLookup.Found(outcome);
+        };
+    }
+
     private ConsumerPayload decrypt(AuthorizationRequest request) {
         byte[] plaintext = cipher.decrypt(request.encryptedPayload(),
                 AesGcmPayloadCipher.associatedData(request.merchantId(), request.idempotencyKey()));

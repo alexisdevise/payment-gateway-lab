@@ -40,6 +40,11 @@ public class RoutingPspAdapter implements PspAdapterPort {
         return connector(contract).refund(contract, authorization, amount, key);
     }
 
+    @Override
+    public PspLookup lookup(PspContract contract, String key) {
+        return connector(contract).lookup(contract, key);
+    }
+
     private PspConnector connector(PspContract contract) {
         PspConnector connector = connectors.get(contract.pspCode());
         if (connector == null) {

@@ -9,7 +9,8 @@ import java.util.Objects;
 
 /**
  * Background job: resolves payments whose PSP outcome stayed unknown because the client never retried (INITIATED
- * authorization, or a capture / void / refund still claimed). See docs/adr/0004.
+ * authorization, or a capture / void / refund still claimed): replays the PSP call, or asks the PSP for its status
+ * once the call is too old to be replayed. See docs/adr/0004.
  */
 public interface ReconcilePaymentsUseCase {
 
@@ -19,8 +20,9 @@ public interface ReconcilePaymentsUseCase {
     /**
      * @param minAge    a payment is only replayed once untouched for this long (lets in-flight requests finish)
      * @param maxAge    no replay once the first PSP attempt is older than this: it must stay below the PSP's
-     *                  idempotency-key retention, past which a replay could execute the operation a second time
-     * @param batchSize maximum number of payments replayed (and of payments reported for manual review) per run
+     *                  idempotency-key retention, past which a replay could execute the operation a second time;
+     *                  older payments get a PSP status lookup instead
+     * @param batchSize maximum number of payments replayed (and of older payments looked up) per run
      */
     record ReconcileCommand(Duration minAge, Duration maxAge, int batchSize) {
         public ReconcileCommand {
@@ -36,15 +38,21 @@ public interface ReconcilePaymentsUseCase {
     }
 
     enum Resolution {
-        /** PSP approved: the authorization / follow-up is completed and saved. */
+        /** PSP approved (on replay or status lookup): the authorization / follow-up is completed and saved. */
         APPROVED,
         /** PSP declined: FAILED authorization, or follow-up journaled as declined and released. */
         DECLINED,
-        /** PSP still unavailable: nothing written, retried by a later run. */
+        /** PSP (or its status lookup) still unavailable: nothing written, retried by a later run. */
         UNAVAILABLE,
         /** Someone else (client retry, another replica) changed the payment meanwhile: skipped. */
         CONCURRENT_UPDATE,
-        /** Too old to be replayed safely (see {@link ReconcileCommand#maxAge()}): left as is for a human. */
+        /**
+         * Too old to be replayed (see {@link ReconcileCommand#maxAge()}) and the PSP confirmed it never processed the
+         * first attempt: authorization FAILED ({@code reconciliation_timeout}), or follow-up journaled as failed and
+         * released.
+         */
+        EXPIRED,
+        /** Too old to be replayed and the PSP offers no status lookup: left as is for a human. */
         MANUAL_REVIEW,
         /** Unexpected error on this payment (no contract, bug...): skipped, the rest of the batch goes on. */
         ERROR

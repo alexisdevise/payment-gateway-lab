@@ -34,7 +34,9 @@ public class ReconciliationScheduler {
         ReconciliationReport report = reconciliation.reconcile(command);
         for (Outcome outcome : report.outcomes()) {
             switch (outcome.resolution()) {
-                case MANUAL_REVIEW -> log.warn("Reconciliation: payment {} {} needs manual review (too old to replay)",
+                case MANUAL_REVIEW -> log.warn("Reconciliation: payment {} {} needs manual review (too old to replay, "
+                        + "no PSP status lookup)", outcome.paymentId(), outcome.operation());
+                case EXPIRED -> log.warn("Reconciliation: payment {} {} given up, never processed by the PSP",
                         outcome.paymentId(), outcome.operation());
                 case ERROR -> log.warn("Reconciliation: payment {} {} failed: {}",
                         outcome.paymentId(), outcome.operation(), outcome.error());
@@ -43,9 +45,10 @@ public class ReconciliationScheduler {
             }
         }
         if (!report.outcomes().isEmpty()) {
-            log.info("Reconciliation run: {} approved, {} declined, {} unavailable, {} concurrent, {} manual review, "
-                            + "{} error", report.count(Resolution.APPROVED), report.count(Resolution.DECLINED),
-                    report.count(Resolution.UNAVAILABLE), report.count(Resolution.CONCURRENT_UPDATE),
+            log.info("Reconciliation run: {} approved, {} declined, {} unavailable, {} concurrent, {} expired, "
+                            + "{} manual review, {} error", report.count(Resolution.APPROVED),
+                    report.count(Resolution.DECLINED), report.count(Resolution.UNAVAILABLE),
+                    report.count(Resolution.CONCURRENT_UPDATE), report.count(Resolution.EXPIRED),
                     report.count(Resolution.MANUAL_REVIEW), report.count(Resolution.ERROR));
         }
     }
