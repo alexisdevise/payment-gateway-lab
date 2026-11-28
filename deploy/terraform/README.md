@@ -10,10 +10,11 @@ Seule l'appli tourne dans Kubernetes (AKS, stateless). Tout ce qui a un état es
 ┌──────────────── vnet-payment-dev-frc (10.20.0.0/16) ─────────────────────┐
 │ snet-aks /22      AKS : pool system (add-ons) + pool apps (payment-app)  │
 │                   CNI Overlay + Cilium, Workload Identity, Entra RBAC    │
-│                        │ token Entra de id-payment-dev-frc-app            │
-│                        ├──────────► Key Vault (PE) ──► External Secrets   │
-│                        │                               → Secret K8s       │
-│ snet-postgres /24 ◄────┘ PostgreSQL Flexible 16 (délégué, sans IP publique)│
+│     ESO : token Entra de id-payment-dev-frc-eso ──► Key Vault (PE)       │
+│     appli : token Entra de id-payment-dev-frc-app (aucun rôle Key Vault) │
+│                        │ (login.microsoftonline.com, 443)                 │
+│ snet-postgres /24 ◄────┘ PostgreSQL Flexible 16 : auth Entra (appli),     │
+│                          mot de passe (migrateur, pgadmin)                │
 │ snet-pe /24       Private Endpoints : Key Vault, ACR (Premium)            │
 └──────────────────────────────────────────────────────────────────────────┘
   ACR (AcrPull pour le kubelet)      Log Analytics (Container Insights)
@@ -90,7 +91,9 @@ ce secret de Terraform (auth Entra seule sur Postgres).
 
 - L'identité d'apply est aussi `key_vault_secrets_officer_principal_id` (une seule variable GitHub par
   environnement, `DEV_KV_OFFICER_PRINCIPAL_ID` / `PROD_KV_OFFICER_PRINCIPAL_ID`) : c'est elle qui écrit
-  `PG-ADMIN-PASSWORD` dans le coffre admin `kv-<env>-adm`, sur lequel l'identité de l'appli n'a **aucun** rôle.
+  `PG-ADMIN-PASSWORD` dans le coffre admin `kv-<env>-adm`, sur lequel ni ESO ni l'appli n'ont **aucun** rôle.
+- `postgres_entra_admin_group` (variables GitHub `DEV_PG_ENTRA_ADMIN_GROUP` / `PROD_PG_ENTRA_ADMIN_GROUP`, JSON
+  `{"display_name": "...", "object_id": "..."}`, pas un secret) : le groupe administrateur Entra de Postgres.
 - La stack crée son resource group : avec « Contributor sur le RG », le RG doit être créé avant (équipe
   plateforme) et importé (`import {}`), sinon Contributor sur une souscription dédiée à l'environnement.
 - Les droits sur les conteneurs du state se déclarent dans le bootstrap (`state_writers`, `state_readers`).
@@ -113,20 +116,52 @@ elles sont réellement configurées ; les commentaires du workflow ne protègent
 
 ## Rôles Postgres (une fois par environnement, hors Terraform)
 
-Terraform ne crée que l'admin du serveur (`pgadmin`, mot de passe sous `PG-ADMIN-PASSWORD` dans le coffre
-**admin** `kv-<env>-adm`, distinct du coffre lu par l'appli). L'appli utilise deux rôles de moindre privilège ([sql/001-app-roles.sql](sql/001-app-roles.sql)) :
+Terraform crée l'admin local du serveur (`pgadmin`, mot de passe sous `PG-ADMIN-PASSWORD` dans le coffre
+**admin** `kv-<env>-adm`, distinct du coffre lu par ESO) et l'**administrateur Entra** : le groupe
+`postgres_entra_admin_group` (équipe DBA / plateforme). L'appli et Flyway utilisent deux rôles de moindre privilège
+([sql/001-app-roles.sql](sql/001-app-roles.sql)), et l'appli s'y connecte **sans mot de passe**
+([sql/002-app-entra-principal.sql](sql/002-app-entra-principal.sql)) :
 
 1. Depuis le VNet (runner self-hosted : `runner_cidrs` ouvre aussi 5432 vers `snet-postgres` ; en dev,
-   `az aks command invoke`), avec `PG-ADMIN-PASSWORD` dans un `PGPASSFILE` temporaire :
-   `psql "host=<fqdn> dbname=payment_db user=pgadmin sslmode=require" -f sql/001-app-roles.sql`
-   (les deux mots de passe des rôles sont demandés par `\prompt`, jamais passés en ligne de commande).
-2. Ranger dans Key Vault : `DB-USER` = `payment_app`, `DB-PASSWORD`, `DB-MIGRATOR-USER` = `payment_migrator`,
-   `DB-MIGRATOR-PASSWORD` (`az keyvault secret set`). Autres secrets de l'appli : une entrée
-   `PAYMENT-CRYPTO-KEY-<keyId>` par clé AES (ex. `PAYMENT-CRYPTO-KEY-dev-2026-11`, fichier
-   `payment.crypto.keys.dev-2026-11` dans le pod) et `API-KEY-SHA256-<CONSOMMATEUR>`.
-3. L'ExternalSecret du chart les mappe : `payment_app` pour l'appli (DML), `payment_migrator` pour Flyway (DDL).
+   `az aks command invoke`), connecté **sous le nom du groupe admin Entra** avec son propre token
+   (`az account get-access-token --resource-type oss-rdbms`, dans `PGPASSWORD` le temps de la session) :
+   `psql "host=<fqdn> dbname=payment_db user=<groupe> sslmode=verify-full sslrootcert=<bundle CA>" -v passwordless=1 -f sql/001-app-roles.sql`
+   (TLS vérifié : le token est envoyé comme mot de passe ; bundle des CA Azure, celui de la ConfigMap `postgres-ca`).
+   Seul le mot de passe de `payment_migrator` est demandé (`\prompt`, jamais en ligne de commande) ; `payment_app` est
+   créé `NOLOGIN`. Le groupe doit être **propriétaire** de `payment_db` (ou membre du rôle propriétaire) : sinon le
+   `REVOKE` sur la base n'est qu'un WARNING, et 001 s'arrête en erreur. Le même groupe exécute 001 et 002 : sous
+   PostgreSQL 16, accorder un rôle exige l'option ADMIN, que seul son créateur reçoit.
+2. Ranger dans Key Vault : `DB-MIGRATOR-USER` = `payment_migrator`, `DB-MIGRATOR-PASSWORD` (`az keyvault secret set`).
+   **Plus de `DB-USER` / `DB-PASSWORD`** (supprimer ceux d'un environnement existant après l'étape 3). Autres
+   secrets de l'appli : une entrée `PAYMENT-CRYPTO-KEY-<keyId>` par clé AES (ex. `PAYMENT-CRYPTO-KEY-dev-2026-11`,
+   fichier `payment.crypto.keys.dev-2026-11` dans le pod) et `API-KEY-SHA256-<CONSOMMATEUR>`.
+3. Juste après l'apply, sur la base `postgres` (même `sslmode=verify-full`) :
+   `psql ... dbname=postgres ... -v principal_name=<output app_identity_name> -v principal_oid=<output app_identity_principal_id> -f sql/002-app-entra-principal.sql`
+   (`pgaadauth_create_principal_with_oid` : rôle lié à l'object id de l'identité, sauté s'il existe déjà ;
+   `GRANT payment_app TO ...`). Rejouable.
+4. Puis `helm upgrade` (`postgres.auth: entra`) : DB_USER = `app_identity_name`, token Entra en guise de mot de
+   passe ; l'ExternalSecret ne lit plus que `payment_migrator` (Job Flyway) et les secrets de l'appli.
+5. Environnement qui passe du mot de passe à Entra ID seulement (001 exécuté sans `passwordless`) : **une fois le
+   rollout terminé**, rejouer 002 avec `-v disable_app_password=1` (`payment_app` devient `NOLOGIN` sans mot de
+   passe), puis supprimer `DB-USER` / `DB-PASSWORD` de Key Vault. Avant le rollout, les pods encore en mode password
+   perdraient la base.
 
-Cible passwordless : `pgaadauth_create_principal` pour l'identité managée de l'appli (voir le script).
+L'historique Flyway est retiré à `payment_app` par le callback `afterMigrate` de l'appli
+(`src/main/resources/db/callback/afterMigrate.sql`, exécuté par le migrateur, propriétaire de la table, à chaque
+migration, Job migrate-only compris) : l'ordre 001 / premier déploiement ne compte plus ; les blocs de 001 et 002
+restent en secours.
+
+**Administrateurs Entra et groupes imbriqués** : les postconditions « une identité workload n'est pas
+administrateur » comparent les object id passés à Terraform ; elles ne voient pas une identité **membre** du
+groupe admin (directement ou par un groupe imbriqué). Au backlog : groupe role-assignable (seuls les
+administrateurs de rôles privilégiés en gèrent les membres), adhésion par PIM (just-in-time) et revues d'accès.
+
+Choix du rôle : le principal Entra est **membre** de `payment_app` (`WITH INHERIT TRUE, SET FALSE`) au lieu de
+recevoir des droits recopiés. `payment_app` reste l'unique définition des droits DML : les droits par défaut de
+001 (`ALTER DEFAULT PRIVILEGES FOR ROLE payment_migrator ... TO payment_app`) valent pour les tables que Flyway créera
+ensuite, et l'historique Flyway reste hors de portée (vérifié sur un Postgres 16 local, `pgaadauth` simulé).
+
+`db_passwordless = false` (non utilisé par les envs) : pas d'identité de l'appli, retour à `DB-USER` / `DB-PASSWORD`.
 
 ## Choix et points d'attention
 
@@ -136,10 +171,20 @@ Cible passwordless : `pgaadauth_create_principal` pour l'identité managée de l
   Terraform. Log Analytics sans clé partagée (`local_authentication_enabled = false`). Ce qui reste : le state
   contient les autres attributs des ressources (id, FQDN...), et l'artefact `tfplan` de la CI embarque une copie
   du state précédent (artefact privé au run, rétention 1 jour, supprimé du runner en fin de job).
-- **Secrets dans le cluster.** External Secrets Operator lit Key Vault avec l'identité workload et crée le Secret
-  `payment-secrets` (même nom qu'avec kind) : les manifests de l'appli ne changent pas.
-- **Cible passwordless.** Postgres accepte déjà l'auth Entra. Il reste à créer le rôle de l'identité dans Postgres
-  (`pgaadauth_create_principal`) et à ajouter `azure-identity-extensions` côté JDBC : le mot de passe disparaît.
+- **Secrets dans le cluster.** External Secrets Operator lit Key Vault avec **son** identité (`id-<env>-eso`,
+  « Key Vault Secrets User », fédérée avec les ServiceAccounts `payment-eso` et `payment-migrations-eso`, sur
+  lesquels aucun pod ne tourne) et crée le Secret `payment-secrets` (même nom qu'avec kind).
+- **Postgres sans mot de passe pour l'appli** (`db_passwordless`, défaut `true`). Identité dédiée `id-<env>-app`
+  (nom = rôle Postgres = DB_USER du chart), fédérée avec `system:serviceaccount:payment:payment-app` et l'OIDC
+  issuer d'AKS, **sans aucun rôle Key Vault** : un pod de l'appli compromis obtient un token Postgres (droits DML de
+  `payment_app`), pas les secrets du coffre. Les deux identités sont refusées comme administrateur Entra
+  (postconditions), et `db_passwordless` exige au moins un administrateur Entra (validation). Outputs :
+  `app_identity_client_id`, `app_identity_name`, `app_identity_principal_id`, `eso_identity_client_id` (aucun
+  secret ; `workload_identity_client_id` n'existe plus).
+- **Résiduel : l'auth par mot de passe reste active** sur le serveur (`password_auth_enabled = true`) : le migrateur
+  (`payment_migrator`, Job Flyway, `DB-MIGRATOR-PASSWORD`) et `pgadmin` (bootstrap, secours si Entra ID est
+  indisponible) en ont encore besoin. Au backlog : migrateur en Entra ID (identité dédiée au Job), puis
+  `password_auth_enabled = false`, ce qui sortirait aussi `PG-ADMIN-PASSWORD` du state et de la CI.
 - **Egress par NAT Gateway** (`outbound_type = userAssignedNATGateway`) : IP fixe pour les PSP, pas d'épuisement SNAT.
 - **Egress filtré par FQDN** (`aks_fqdn_filtering_enabled`, activé en dev et en prod) : Advanced Container
   Networking Services, volet sécurité (`network_profile.advanced_networking.security_enabled`, azurerm 4.81 du lock
@@ -174,13 +219,16 @@ Cible passwordless : `pgaadauth_create_principal` pour l'identité managée de l
   `snet-aks` et les runners), refus explicite ensuite ; NetworkPolicy du chart en entrée et en sortie.
 - **Tests sans Azure.** `mock_provider` simule azurerm : on teste le nommage, l'adressage, les validations
   croisées (HA interdite en burstable, Private Endpoint ACR seulement en Premium). Le test prod évalue le vrai module AKS
-  (`override_resource`) et vérifie l'output `posture` (SKU, cluster privé, filtrage FQDN, HA, rétention).
+  (`override_resource`) et vérifie l'output `posture` (SKU, cluster privé, filtrage FQDN, HA, rétention, auth
+  Postgres, rôles Key Vault). La stack vérifie les identités séparées (sujets fédérés, aucun rôle Key Vault pour
+  l'appli) et refuse une identité workload comme administrateur Entra.
 - **Terraform face à Helm.** Terraform pose le socle (change rarement), Helm/GitOps déploie l'appli (à chaque
   release). Les outputs d'`envs/<env>` (ACR, URL JDBC, URI Key Vault, client id) alimentent les values du chart
   [deploy/helm/payment-app](../helm/payment-app/values-azure-dev.yaml).
 
 - **Refactor sans `moved`.** dev n'a jamais été appliqué : le passage à `stacks/payment` n'a pas besoin de blocs
-  `moved`. Si un state existait d'avant ce refactor, il faudrait des `moved { from = azurerm_x.y, to = module.payment.azurerm_x.y }`.
+  `moved`, pas plus que la séparation des identités (`azurerm_user_assigned_identity.payment_app` devient
+  l'identité de l'appli, `.eso` celle d'External Secrets ; un changement de nom recrée l'identité de toute façon). Si un state existait d'avant ce refactor, il faudrait des `moved { from = azurerm_x.y, to = module.payment.azurerm_x.y }`.
 - **Ingress** : add-on AKS application routing (`web_app_routing`, NGINX managé dans `app-routing-system`),
   référencé par la NetworkPolicy du chart.
 

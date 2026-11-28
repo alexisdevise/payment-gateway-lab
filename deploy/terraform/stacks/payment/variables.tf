@@ -220,10 +220,36 @@ variable "postgres_password_version" {
   default     = 1
 }
 
+variable "db_passwordless" {
+  description = "true : l'appli se connecte à Postgres avec un token Entra (identité id-...-app), sans DB-PASSWORD."
+  type        = bool
+  default     = true
+}
+
 variable "postgres_entra_administrators" {
+  description = <<-EOT
+    Administrateurs Entra du serveur : nom affiché => { object_id, principal_type }. Les envs passent UN groupe
+    (équipe DBA / plateforme) : il exécute sql/002-app-entra-principal.sql. Jamais l'identité de l'appli ni celle
+    d'ESO (postconditions des identités).
+  EOT
   type = map(object({
     object_id      = string
     principal_type = string
   }))
   default = {}
+
+  validation {
+    condition = alltrue([
+      for a in values(var.postgres_entra_administrators) :
+      can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", a.object_id))
+      && contains(["User", "Group", "ServicePrincipal"], a.principal_type)
+    ])
+    error_message = "postgres_entra_administrators : object_id = UUID Entra, principal_type = User, Group ou ServicePrincipal."
+  }
+
+  # Sans administrateur Entra, personne ne peut créer le rôle Postgres de l'identité de l'appli.
+  validation {
+    condition     = !var.db_passwordless || length(var.postgres_entra_administrators) > 0
+    error_message = "db_passwordless exige au moins un administrateur Entra de Postgres (postgres_entra_administrators)."
+  }
 }

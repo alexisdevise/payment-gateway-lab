@@ -16,9 +16,15 @@ spec:
     metadata:
       labels:
         {{- include "payment-app.labels" . | nindent 8 }}
-        # Pas de label azure.workload.identity/use : l'appli n'appelle pas encore Entra ID (JDBC par mot de passe).
-        # Seul External Secrets Operator utilise l'identité, via serviceAccountRef : inutile d'injecter un token
-        # fédéré dans le pod. À ajouter quand le JDBC passera à l'auth Entra (azure-identity-extensions).
+        {{- if eq .Values.postgres.auth "entra" }}
+        # Webhook Workload Identity : injecte le token fédéré du ServiceAccount (volume projeté, audience
+        # api://AzureADTokenExchange) et AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_FEDERATED_TOKEN_FILE /
+        # AZURE_AUTHORITY_HOST, lus par le plugin JDBC (WorkloadIdentityCredential). Identité = celle de l'appli
+        # (annotation du ServiceAccount), jamais celle d'External Secrets. Indépendant d'automountServiceAccountToken.
+        azure.workload.identity/use: "true"
+        {{- else }}
+        # Pas de label azure.workload.identity/use : en mode password, l'appli n'appelle pas Entra ID.
+        {{- end }}
       annotations:
         # Un changement de ConfigMap redémarre les pods (un pod ne relit ses variables qu'au démarrage).
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}

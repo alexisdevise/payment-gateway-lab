@@ -22,9 +22,11 @@ their merchants call from. The target also has to be reproducible per environmen
 4. **No secrets in the Terraform state.** The Postgres admin password is an `ephemeral` value sent only to
    write-only attributes, and stored in a **separate admin Key Vault** on which the app identity has no role.
    Application secrets (AES key, API key hashes, least-privilege DB roles) are created out of band.
-5. **Workload Identity + External Secrets.** ESO reads Key Vault with a federated managed identity and recreates
-   the `payment-secrets` Secret with the same keys as the local `kind` setup, so the Deployment does not change
-   between environments. The app connects to Postgres with a `payment_app` DML-only role.
+5. **Workload Identity + External Secrets, two identities.** ESO reads Key Vault with its own federated managed
+   identity (`id-<env>-eso`, ServiceAccounts `payment-eso` and `payment-migrations-eso`, on which no pod runs) and
+   recreates the `payment-secrets` Secret with the same file names as the local `kind` setup. The app has a separate
+   identity (`id-<env>-app`, ServiceAccount `payment-app`) with **no Key Vault role**: it connects to Postgres with an
+   Entra ID token (passwordless), as a role that is a member of the DML-only `payment_app` role.
 6. **One stack, one folder and one state per environment.** `stacks/payment` composes the modules once;
    `envs/dev` and `envs/prod` only hold values, backend (one state container per env) and provider.
 7. **CI split between plan and apply, with OIDC.** PRs run static checks and a dev-only, read-only plan
@@ -43,13 +45,14 @@ their merchants call from. The target also has to be reproducible per environmen
   Testcontainers and on kind): the app pods start with Flyway disabled and never hold the DDL credentials.
 - + Secrets reach the app as read-only files (Spring config tree), not environment variables: nothing for Container
   Insights env collection to leak, even if the cluster-wide agent ConfigMap is missing.
-- − Residual risk: the app identity has **Key Vault Secrets User at vault scope** on the main vault, so it can read
-  every secret there, `DB-MIGRATOR-*` included, even in Job mode: the Job mode isolates the Kubernetes objects
-  (Secret, ServiceAccount), not the Azure permissions.
+- − Residual risk: the **ESO identity** has **Key Vault Secrets User at vault scope** on the main vault, so it can
+  read every secret there, `DB-MIGRATOR-*` included, even in Job mode: the Job mode isolates the Kubernetes objects
+  (Secret, ServiceAccount), not the Azure permissions. The app pods no longer hold that identity (see Done).
 - − Residual risk: the cluster-wide `container-azm-ms-agentconfig` ConfigMap (no env var collection) is a **manual
   step**; since secrets are files now, it is defense in depth only (with `AZMON_COLLECT_ENV=false` per container).
-- − Residual risk: the second federated subject (`payment-migrations-eso`, for the migrations SecretStore) is one
-  more Kubernetes ServiceAccount able to obtain tokens for the app identity.
+- − Residual risk: two Kubernetes ServiceAccounts (`payment-eso`, `payment-migrations-eso`) can obtain tokens for
+  the ESO identity. No pod runs with them, but anyone allowed to create pods or tokens in the `payment` namespace
+  can use them: namespace RBAC is part of the Key Vault boundary.
 - − Moving a database from profile `local` to `azure` is not supported: the applied repeatable seed migration is
   missing in `azure`, so Flyway validation fails. A fresh database is required (no `ignore-migration-patterns`).
 - − Secret rotation / revocation needs a pod restart (`kubectl rollout restart` after the External Secrets refresh,
@@ -74,8 +77,8 @@ their merchants call from. The target also has to be reproducible per environmen
 - − More moving parts than a single PaaS (Container Apps): justified here by Helm, network policies and fine-grained
   network control, at the cost of AKS operations.
 
-Key Vault secret naming for the app vault: `DB-USER` / `DB-PASSWORD` (role `payment_app`),
-`DB-MIGRATOR-USER` / `DB-MIGRATOR-PASSWORD`, one `PAYMENT-CRYPTO-KEY-<keyId>` per AES key (e.g.
+Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PASSWORD` (`DB-USER` /
+`DB-PASSWORD` of role `payment_app` only with `db_passwordless = false`, not used by the environments), one `PAYMENT-CRYPTO-KEY-<keyId>` per AES key (e.g.
 `PAYMENT-CRYPTO-KEY-dev-2026-11`, mapped to the Secret key / file `payment.crypto.keys.dev-2026-11`, so rotation is
 "add a secret"), `API-KEY-SHA256-<CONSUMER>`. Consumers (id, channel, merchant) are chart values, not secrets.
 
@@ -96,11 +99,72 @@ Key Vault secret naming for the app vault: `DB-USER` / `DB-PASSWORD` (role `paym
   connectors: today the only PSP (`SANDBOX`) is simulated in-process, so the app calls no external host, the dev list
   is empty and the prod list must be filled with the real PSP API hosts before deployment.
 
+- **Passwordless Postgres for the app** (`db_passwordless`, default `true`; chart `postgres.auth: entra`, required
+  by `strict`). Dedicated user-assigned identity `id-<env>-app`, federated with
+  `system:serviceaccount:payment:payment-app` and the AKS OIDC issuer, with no Key Vault role; ESO moved to its own
+  identity and ServiceAccount (the chart refuses equal client ids or ServiceAccounts). Entra administrator of the
+  server: **one group** per environment (`postgres_entra_admin_group`, DBA / platform team), not the CI apply
+  identity (it would then hold a standing DDL path to the payment data) and never a workload identity
+  (postconditions on both identities). `sql/002-app-entra-principal.sql`, run by that group:
+  `pgaadauth_create_principal_with_oid` (role bound to the identity object id), `GRANT payment_app ... WITH INHERIT
+  TRUE, SET FALSE` (membership rather than copied grants, so the default privileges on tables created later by
+  `payment_migrator` still apply), then `payment_app` becomes `NOLOGIN` without password; verified on a local
+  PostgreSQL 16 with a stubbed `pgaadauth`. The app JDBC URL names the pgjdbc plugin
+  `AzurePostgresqlAuthenticationPlugin` of `com.azure:azure-identity-extensions` (pinned, runtime scope; not the
+  Spring Cloud Azure starters), `DB_USER` is the principal name (ConfigMap), there is no `DB_PASSWORD` file nor
+  Key Vault entry, `AZURE_TOKEN_CREDENTIALS=WorkloadIdentityCredential` restricts `DefaultAzureCredential`, and
+  `login.microsoftonline.com` is added to the app's DNS and 443 FQDN rules (Workload Identity needs no IMDS). Tested
+  without Entra ID: a Testcontainers PostgreSQL with cleartext password auth and a test `TokenCredential` plugged in
+  through the plugin property `azure.tokenCredentialProviderClassName`.
+  - − Residual risk: **password authentication stays enabled** on the server (`password_auth_enabled = true`): the
+    migrator (`payment_migrator`, Flyway Job, `DB-MIGRATOR-PASSWORD`) and the local admin `pgadmin` (bootstrap,
+    break-glass when Entra ID is down) still need it, so `PG-ADMIN-PASSWORD` stays in Terraform and readable by the
+    plan identities.
+  - − **Token lifetime and the pool.** The token is only checked when a connection opens: open connections outlive
+    their token, new ones need a fresh token. The plugin caches the credential (static `CachingTokenCredentialProvider`)
+    and `azure-identity` reuses the MSAL-cached token until 5 minutes before expiry (`REFRESH_OFFSET`), then gets
+    a new one on the next connection; there is no background refresh. Hikari `maxLifetime` is set to 30 min in
+    the `azure` profile (Hikari's default, made explicit): it bounds how long a disabled or dropped principal keeps
+    access through pooled connections (the token lifetime itself is to be measured at the first deployment).
+  - − **Entra ID outage = database outage** for the app: open connections keep working until recycled (at most
+    30 min), new connections fail. No password fallback, by design.
+  - TLS: `postgres.auth: entra` requires `postgres.tls.caConfigMap` (`sslmode=verify-full`) in every environment:
+    the token is a cleartext password inside TLS, and without certificate checks a man in the middle in the VNet
+    would capture and replay it until its `exp`.
+  - The Flyway history is revoked from `payment_app` by an `afterMigrate` callback run by the migrator (table owner)
+    on every migration, so it no longer depends on the order of the SQL scripts and the first install.
+  - − Netty / Reactor Netty are managed by the Spring Boot BOM (4.1.x), not by the Azure SDK: the 4.2-only modules
+    (HTTP/3, QUIC, `netty-codec-base`), the BoringSSL native library and the MSAL cache persistence (JNA) are
+    excluded, so the classpath has a single Netty line and Netty uses the JDK SSL engine.
+    `AzureIdentityHttpStackTest` checks that the HTTP stack works, not every code path. The local test hook
+    (`TokenCredentialProvider`) is an internal API of the library and may change on upgrade.
+  - − Token replay window: a captured token stays valid until its own `exp` (Workload Identity tokens may last up to
+    about 24 h; to be measured, `exp - iat`, at the first deployment), whatever Hikari `maxLifetime` is.
+  - − `login.microsoftonline.com` is multi-tenant: an app pod can obtain tokens from, and send data to, **any**
+    Entra tenant through it (exfiltration channel the FQDN filter cannot see). Mitigation: Tenant Restrictions v2
+    (backlog).
+  - − Anyone who can create a pod, a token or an `ExternalSecret` in namespace `payment` can use the ESO
+    ServiceAccounts and read the whole app vault: the real Key Vault boundary is Kubernetes RBAC on that namespace.
+  - − The "workload identity is not an Entra admin" postconditions compare object ids: they do not see an identity
+    that is a (nested) member of the admin group.
+  - − Unverified without a real cluster: the exact Entra ID host set used by MSAL (only `login.microsoftonline.com`
+    is allowed; another alias would get `REFUSED`), the webhook injection, and the `pgaadauth` call itself.
+
 ## Next steps (not done yet)
-- Passwordless Postgres: Entra ID principal for the app identity (`pgaadauth_create_principal`) + JDBC
-  `azure-identity-extensions`, then drop `DB-PASSWORD`. The app pods would then call Entra ID for tokens:
-  `login.microsoftonline.com` has to be added to the FQDN egress list.
-- Provision the Azure Postgres CA bundle ConfigMap and turn `postgres.tls.caConfigMap` on by default.
+- ValidatingAdmissionPolicy (or Kyverno) refusing any pod that runs with the ESO ServiceAccounts (`payment-eso`,
+  `payment-migrations-eso`); Kubernetes RBAC on namespace `payment` (pods, tokens, ExternalSecrets) limited to the CI
+  deployer identity.
+- Tenant Restrictions v2 for the cluster egress to `login.microsoftonline.com`.
+- Entra admin group: role-assignable group, membership through PIM (just-in-time), access reviews.
+- Separate vault for the migrator password (`DB-MIGRATOR-*`), so that the ESO identity of the app no longer reads it.
+- `azure-core-http-jdk-httpclient` instead of Netty for azure-identity (one less HTTP stack; new artifact).
+- Migrator in Entra ID too (identity dedicated to the migrations Job, same pattern), then
+  `password_auth_enabled = false` on the server: removes the last application password and lets
+  `PG-ADMIN-PASSWORD` leave Terraform. `pgadmin` then stays only as a break-glass account (password auth turned
+  back on for an incident).
+- `azurerm_federated_identity_credential.parent_id` is deprecated in azurerm 4.x (renamed
+  `user_assigned_identity_id`, removed in 5.0): switch once the minimum provider version is checked.
+- Provision the Azure Postgres CA bundle ConfigMap `postgres-ca` (now required by the dev and prod values).
 - **Azure Firewall in the hub for prod** (PCI-DSS 1.3.2 / 1.4: outbound traffic from the cardholder data
   environment restricted to what is needed, at a controlled boundary). AKS with `outbound_type =
   userDefinedRouting` (UDR to the firewall instead of the NAT Gateway) and an application-rule allowlist limited to

@@ -16,3 +16,8 @@ output "public_network_access_enabled" {
 output "network_default_action" {
   value = azurerm_key_vault.this.network_acls[0].default_action
 }
+
+output "role_assignment_keys" {
+  description = "Clés des rôles donnés sur le coffre (ex. deployer, eso) : vérifiables au plan, contrairement aux principal_id."
+  value       = sort(keys(var.role_assignments))
+}

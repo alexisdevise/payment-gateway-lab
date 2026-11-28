@@ -6,7 +6,8 @@
 # Sur Azure : surcharger avec values-azure-dev.yaml / values-azure-prod.yaml (valeurs issues des outputs Terraform).
 
 # true = PROD : active tous les garde-fous de prod d'un coup (digest, pas de profil local, pas de placeholder, TLS
-# Postgres vérifié, default deny, egress FQDN) et exige image.requireDigest. Activé dans values-azure-prod.yaml.
+# Postgres vérifié, default deny, egress FQDN, Postgres en Entra ID) et exige image.requireDigest. Activé dans
+# values-azure-prod.yaml.
 strict: false
 
 image:
@@ -34,11 +35,12 @@ waitForPostgres:
 
 serviceAccount:
   name: payment-app # = sujet de l'identité fédérée Terraform : system:serviceaccount:payment:payment-app
-  # Workload Identity : le pod reçoit un token Entra de l'identité managée, sans secret.
+  # Workload Identity de l'APPLI (identité id-...-app, sans aucun rôle Key Vault) : le pod reçoit un token Entra
+  # pour se connecter à Postgres (postgres.auth: entra). Jamais l'identité d'External Secrets (garde-fou).
   workloadIdentity:
     enabled: false
-    clientId: "" # output Terraform workload_identity_client_id
-    tenantId: ""
+    clientId: "" # output Terraform app_identity_client_id
+    tenantId: "" # output Terraform tenant_id
 
 # Secret "payment-secrets" lu par le Deployment, monté en FICHIERS sous /run/secrets/payment et lu par Spring
 # (configtree : nom du fichier = nom de la propriété), jamais en variables d'environnement.
@@ -68,6 +70,13 @@ secrets:
     enabled: false
     vaultUrl: "" # output Terraform key_vault_uri
     refreshInterval: 1h
+    # ServiceAccount dédié au SecretStore de l'appli (aucun pod ne tourne avec) et identité ESO (id-...-eso, rôle
+    # "Key Vault Secrets User"). Distincts du ServiceAccount et de l'identité de l'appli : un pod de l'appli ne peut
+    # pas obtenir de token Key Vault. Nom = sujet de l'identité fédérée Terraform (k8s_eso_service_account).
+    serviceAccountName: payment-eso
+    workloadIdentity:
+      clientId: "" # output Terraform eso_identity_client_id
+      tenantId: "" # vide = serviceAccount.workloadIdentity.tenantId
     # clé du Secret Kubernetes (= nom du fichier) => nom du secret dans Key Vault. Voir values-azure-dev.yaml.
     data: {}
 
@@ -110,15 +119,27 @@ consumers: []
 management:
   port: 8081
 
-# TLS Postgres vérifié (sslmode=verify-full) : nom d'une ConfigMap (créée par l'équipe plateforme) qui contient
-# root.crt. Vide = URL JDBC inchangée (sslmode=require de Terraform : chiffré, certificat non vérifié).
 postgres:
+  # Authentification de l'APPLI à Postgres (le Job de migration garde le mot de passe de payment_migrator) :
+  # - password : fichiers DB_USER / DB_PASSWORD (local : .env ; Azure : Key Vault) ;
+  # - entra    : token Entra de l'identité de l'appli (Workload Identity), AUCUN mot de passe. L'URL JDBC reçoit le
+  #   plugin pgjdbc d'azure-identity-extensions, DB_USER = postgres.entra.principalName (ConfigMap, pas un secret),
+  #   le pod porte le label azure.workload.identity/use et l'egress FQDN ajoute login.microsoftonline.com.
+  #   Obligatoire en prod (strict). Rôle Postgres : deploy/terraform/sql/002-app-entra-principal.sql.
+  auth: password
+  entra:
+    principalName: "" # output Terraform app_identity_name (= nom du rôle Postgres créé par 002)
+  # TLS Postgres vérifié (sslmode=verify-full) : nom d'une ConfigMap (créée par l'équipe plateforme) qui contient
+  # root.crt. Vide = URL JDBC inchangée (sslmode=require de Terraform : chiffré, certificat non vérifié).
   tls:
     caConfigMap: ""
     # true : refus de rendre le chart sans caConfigMap (prod : TLS vérifié obligatoire).
     required: false
     # Ajouté à l'URL verify-full : SCRAM avec channel binding (pgjdbc >= 42.7.4, version du pom), contre un
     # intermédiaire TLS. "" = paramètre absent. Exige l'authentification SCRAM-SHA-256 côté serveur (Azure : défaut).
+    # Mot de passe seulement : avec postgres.auth=entra, l'URL de l'APPLI ne le porte pas (le token Entra est envoyé
+    # en clair dans TLS, pas en SCRAM : rien à lier ; libpq refuse même channel_binding=require hors SCRAM). Le Job
+    # de migration (SCRAM, payment_migrator) le garde.
     channelBinding: require
 
 service:
@@ -199,9 +220,8 @@ networkPolicy:
       allowPunycode: false
       # Le DNS passe par le proxy DNS de Cilium et seuls ces noms se résolvent : fqdns, patterns, extraDnsNames,
       # l'hôte de config.dbUrl (Postgres, une seule URL à un seul hôte) et clusterDnsNames. Le reste : REFUSED.
-      # Noms exacts supplémentaires à résoudre sans HTTPS, pour l'appli seulement (pas le Job de migration), ex.
-      # login.microsoftonline.com le jour où l'appli s'authentifiera auprès d'Entra ID (à ajouter aussi à fqdns :
-      # le DNS seul n'ouvre pas 443).
+      # Noms exacts supplémentaires à résoudre sans HTTPS, pour l'appli seulement (pas le Job de migration).
+      # login.microsoftonline.com n'est PAS à mettre ici : postgres.auth=entra l'ajoute seul (DNS et 443).
       extraDnsNames: []
       # Noms du cluster autorisés (appli ET Job) : noms exacts sous .cluster.local, ou "*.<ns>.svc.cluster.local".
       # Vide par défaut : sur Azure, l'appli ne résout aucun nom du cluster, et un Service ExternalName ferait

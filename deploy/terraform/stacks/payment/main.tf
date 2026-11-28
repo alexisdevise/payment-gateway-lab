@@ -15,9 +15,10 @@ locals {
     managed_by  = "terraform"
   })
 
-  # Identité de l'appli dans Kubernetes : namespace et ServiceAccount du chart deploy/helm/payment-app.
-  k8s_namespace       = "payment"
-  k8s_service_account = "payment-app"
+  # Identités dans Kubernetes : namespace et ServiceAccounts du chart deploy/helm/payment-app.
+  k8s_namespace           = "payment"
+  k8s_service_account     = "payment-app" # pods de l'appli (serviceAccount.name)
+  k8s_eso_service_account = "payment-eso" # SecretStore de l'appli (secrets.externalSecrets.serviceAccountName)
 
   # Plan d'adressage, calculé (cidrsubnet(base, bits ajoutés, index)) plutôt que recopié à la main.
   cidr_aks      = cidrsubnet(var.vnet_cidr, 6, 0) # /22 : nodes seulement (pods en overlay)
@@ -173,38 +174,79 @@ module "acr" {
   tags = local.tags
 }
 
-# --- Identité workload de l'appli -------------------------------------------------------------------------------
-# Le pod (ServiceAccount payment/payment-app) obtient un token Entra de cette identité, sans aucun secret :
-# AKS signe le token du ServiceAccount, Entra ID vérifie la signature via l'OIDC issuer et la règle ci-dessous.
-# Aujourd'hui, seul External Secrets Operator s'en sert (serviceAccountRef) pour lire Key Vault.
+# --- Identités workload ------------------------------------------------------------------------------------------
+# Un pod obtient un token Entra d'une identité managée sans aucun secret : AKS signe le token du ServiceAccount,
+# Entra ID vérifie la signature via l'OIDC issuer et l'identité fédérée (sujet = namespace + ServiceAccount).
+# DEUX identités distinctes, jamais partagées :
+# - ESO (id-...-eso) : lecture de Key Vault par External Secrets Operator, via des ServiceAccounts sur lesquels
+#   aucun pod ne tourne (payment-eso, payment-migrations-eso) ;
+# - appli (id-...-app) : connexion à Postgres avec un token Entra (db_passwordless), AUCUN rôle Key Vault. Un pod
+#   compromis obtient un token Postgres (droits DML de payment_app), pas les secrets du coffre.
 
-resource "azurerm_user_assigned_identity" "payment_app" {
-  name                = "id-${local.name}-app"
+resource "azurerm_user_assigned_identity" "eso" {
+  name                = "id-${local.name}-eso"
   resource_group_name = azurerm_resource_group.this.name
   location            = azurerm_resource_group.this.location
   tags                = local.tags
+
+  lifecycle {
+    postcondition {
+      condition     = !contains([for a in values(var.postgres_entra_administrators) : a.object_id], self.principal_id)
+      error_message = "L'identité ESO ne doit pas être administrateur Entra de Postgres."
+    }
+  }
 }
 
-resource "azurerm_federated_identity_credential" "payment_app" {
-  name      = "fic-${local.k8s_namespace}-${local.k8s_service_account}"
-  parent_id = azurerm_user_assigned_identity.payment_app.id # resource_group_name : déprécié en 4.x, déduit du parent
+# ServiceAccount du SecretStore de l'appli (payment-keyvault) : aucun pod ne tourne avec.
+resource "azurerm_federated_identity_credential" "eso" {
+  name      = "fic-${local.k8s_namespace}-${local.k8s_eso_service_account}"
+  parent_id = azurerm_user_assigned_identity.eso.id # resource_group_name : déprécié en 4.x, déduit du parent
   audience  = ["api://AzureADTokenExchange"]
   issuer    = module.aks.oidc_issuer_url
-  subject   = "system:serviceaccount:${local.k8s_namespace}:${local.k8s_service_account}"
+  subject   = "system:serviceaccount:${local.k8s_namespace}:${local.k8s_eso_service_account}"
 }
 
-# Même identité, ServiceAccount du SecretStore des migrations (créé en hook Helm pre-install, avant le ServiceAccount
-# de l'appli) : External Secrets peut lire Key Vault avant même le premier démarrage de l'appli.
+# Même identité ESO, ServiceAccount du SecretStore des migrations (créé en hook Helm pre-install, avant les objets
+# ordinaires de la release) : External Secrets peut lire Key Vault avant même le premier démarrage de l'appli.
 resource "azurerm_federated_identity_credential" "payment_migrations_eso" {
   name      = "fic-${local.k8s_namespace}-payment-migrations-eso"
-  parent_id = azurerm_user_assigned_identity.payment_app.id
+  parent_id = azurerm_user_assigned_identity.eso.id
   audience  = ["api://AzureADTokenExchange"]
   issuer    = module.aks.oidc_issuer_url
   subject   = "system:serviceaccount:${local.k8s_namespace}:payment-migrations-eso"
 
   # Azure refuse les écritures concurrentes d'identités fédérées sur une même identité (409 Conflict) :
   # Terraform les crée donc l'une après l'autre.
-  depends_on = [azurerm_federated_identity_credential.payment_app]
+  depends_on = [azurerm_federated_identity_credential.eso]
+}
+
+# Identité de l'APPLI : son nom est aussi celui du rôle Postgres (../../sql/002-app-entra-principal.sql) et le
+# DB_USER du chart (postgres.entra.principalName). Créée seulement en mode passwordless.
+resource "azurerm_user_assigned_identity" "payment_app" {
+  count = var.db_passwordless ? 1 : 0
+
+  name                = "id-${local.name}-app"
+  resource_group_name = azurerm_resource_group.this.name
+  location            = azurerm_resource_group.this.location
+  tags                = local.tags
+
+  lifecycle {
+    # L'appli ne doit jamais pouvoir administrer le serveur (créer des rôles, lire toutes les bases).
+    postcondition {
+      condition     = !contains([for a in values(var.postgres_entra_administrators) : a.object_id], self.principal_id)
+      error_message = "L'identité de l'appli ne doit pas être administrateur Entra de Postgres."
+    }
+  }
+}
+
+resource "azurerm_federated_identity_credential" "payment_app" {
+  count = var.db_passwordless ? 1 : 0
+
+  name      = "fic-${local.k8s_namespace}-${local.k8s_service_account}"
+  parent_id = azurerm_user_assigned_identity.payment_app[0].id
+  audience  = ["api://AzureADTokenExchange"]
+  issuer    = module.aks.oidc_issuer_url
+  subject   = "system:serviceaccount:${local.k8s_namespace}:${local.k8s_service_account}"
 }
 
 # --- Key Vault --------------------------------------------------------------------------------------------------
@@ -229,9 +271,10 @@ module "keyvault" {
       role         = "Key Vault Secrets Officer" # secrets applicatifs créés à la main (rôles Postgres, clé AES...)
       principal_id = var.key_vault_secrets_officer_principal_id
     }
-    payment_app = {
-      role         = "Key Vault Secrets User" # lecture seule, via External Secrets Operator
-      principal_id = azurerm_user_assigned_identity.payment_app.principal_id
+    # Lecture seule, par External Secrets Operator uniquement. L'identité de l'appli n'a AUCUN rôle ici.
+    eso = {
+      role         = "Key Vault Secrets User"
+      principal_id = azurerm_user_assigned_identity.eso.principal_id
     }
   }
 
@@ -243,8 +286,9 @@ module "keyvault" {
   tags = local.tags
 }
 
-# Coffre ADMIN : uniquement les secrets d'administration (PG-ADMIN-PASSWORD). L'identité de l'appli n'y a aucun
-# rôle : même en cas de compromission du pod (ou d'ESO), le mot de passe admin du serveur reste hors d'atteinte.
+# Coffre ADMIN : uniquement les secrets d'administration (PG-ADMIN-PASSWORD). Ni l'identité ESO ni celle de l'appli
+# n'y ont de rôle : même en cas de compromission du pod (ou d'ESO), le mot de passe admin du serveur reste hors
+# d'atteinte.
 # Un seul coffre ne suffit pas : un rôle par secret n'est possible que pour des secrets créés par Terraform.
 module "keyvault_admin" {
   source = "../../modules/keyvault"
@@ -311,8 +355,8 @@ module "postgres" {
 }
 
 # Mot de passe ADMIN du serveur : réservé à l'administration (création des rôles, voir ../../sql/001-app-roles.sql).
-# Il n'est PAS exposé à l'appli : l'ExternalSecret lit DB-USER / DB-PASSWORD, ceux du rôle de moindre privilège
-# payment_app, créés et rangés dans Key Vault hors Terraform (procédure dans le README).
+# Il n'est PAS exposé à l'appli. db_passwordless (défaut) : l'appli n'a plus de mot de passe du tout (token Entra de
+# son identité) ; sinon, l'ExternalSecret lit DB-USER / DB-PASSWORD (rôle payment_app), créés hors Terraform.
 resource "azurerm_key_vault_secret" "pg_admin_password" {
   name             = "PG-ADMIN-PASSWORD"
   key_vault_id     = module.keyvault_admin.id # coffre admin ; attend la propagation RBAC (time_sleep du module)

@@ -46,3 +46,11 @@ variable "key_vault_secrets_officer_principal_id" {
   description = "Object id de l'identité d'apply de cet environnement (CI : TF_VAR_key_vault_secrets_officer_principal_id)."
   type        = string
 }
+
+variable "postgres_entra_admin_group" {
+  description = "Groupe Entra administrateur de Postgres : { display_name, object_id } (CI : TF_VAR_postgres_entra_admin_group, JSON)."
+  type = object({
+    display_name = string
+    object_id    = string
+  })
+}

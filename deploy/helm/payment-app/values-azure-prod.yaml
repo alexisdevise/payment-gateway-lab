@@ -4,7 +4,8 @@
 # Depuis un runner du VNet : le cluster prod est privé. Valeurs "<...>" : terraform -chdir=deploy/terraform/envs/prod output
 # Sans --set image.digest=..., le rendu échoue volontairement (strict, image.requireDigest).
 
-# Prod : tous les garde-fous (digest, profil, placeholders, TLS vérifié, default deny, egress FQDN). Voir values.yaml.
+# Prod : tous les garde-fous (digest, profil, placeholders, TLS vérifié, default deny, egress FQDN, Postgres en
+# Entra ID). Voir values.yaml.
 strict: true
 
 image:
@@ -21,12 +22,14 @@ config:
 
 serviceAccount:
   workloadIdentity:
-    clientId: <workload_identity_client_id>
+    clientId: <app_identity_client_id>
     tenantId: <tenant_id>
 
 secrets:
   externalSecrets:
     vaultUrl: <key_vault_uri>
+    workloadIdentity:
+      clientId: <eso_identity_client_id>
     # Les maps des values se fusionnent : null retire la clé de dev héritée de values-azure-dev.yaml.
     data:
       payment.crypto.keys.dev-2026-11: null
@@ -67,6 +70,10 @@ networkPolicy:
 # PostgreSQL Flexible Server (DigiCert Global Root G2 + Microsoft RSA Root CA 2017). Le chart remplace alors le
 # sslmode=require de l'URL Terraform par sslmode=verify-full&sslrootcert=/etc/postgres-ca/root.crt.
 postgres:
+  # Obligatoire en prod (strict) : token Entra de l'identité de l'appli, aucun mot de passe applicatif.
+  auth: entra
+  entra:
+    principalName: <app_identity_name>
   tls:
     # Obligatoire en prod (garde-fou postgres.tls.required) : fournir le nom de la ConfigMap au déploiement,
     # ex. --set postgres.tls.caConfigMap=postgres-ca.

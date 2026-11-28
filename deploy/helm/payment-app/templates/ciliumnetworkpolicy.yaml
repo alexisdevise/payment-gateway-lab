@@ -23,7 +23,8 @@ spec:
       {{- include "payment-app.selectorLabels" . | nindent 6 }}
   egress:
     # DNS vers CoreDNS, par le proxy DNS de Cilium : c'est lui qui apprend les IP des noms autorisés ci-dessous.
-    # Seuls ces noms peuvent être résolus (PSP, extraDnsNames, hôte Postgres de config.dbUrl, clusterDnsNames) ;
+    # Seuls ces noms peuvent être résolus (PSP, extraDnsNames, Entra ID en mode entra, hôte Postgres de config.dbUrl,
+    # clusterDnsNames) ;
     # le reste reçoit REFUSED (pas d'exfiltration par DNS ; d'où ndots "1" obligatoire, voir deployment.yaml).
     # La NetworkPolicy n'autorise plus le port 53 dans ce mode.
     - toEndpoints:
@@ -39,10 +40,17 @@ spec:
           rules:
             dns:
               {{- include "payment-app.dnsRulesBlock" (dict "root" . "psp" true) | nindent 14 }}
-    {{- if or $fqdn.fqdns $fqdn.patterns }}
+    {{- $entra := eq .Values.postgres.auth "entra" }}
+    {{- if or $fqdn.fqdns $fqdn.patterns $entra }}
     # PSP : HTTPS uniquement, vers les IP résolues pour ces noms exacts (matchName), et vers les motifs
     # explicitement autorisés (matchPattern, liste à part et vérifiée par les garde-fous).
+    # postgres.auth=entra : plus Entra ID (login.microsoftonline.com, nom exact), où le plugin JDBC échange le token
+    # du ServiceAccount contre un token Postgres. Workload Identity n'utilise PAS l'IMDS (169.254.169.254, celui des
+    # identités managées du node, qui reste bloqué) : seul ce nom est nécessaire.
     - toFQDNs:
+        {{- if $entra }}
+        - matchName: {{ include "payment-app.entraAuthorityHost" . | quote }}
+        {{- end }}
         {{- range $fqdn.fqdns }}
         - matchName: {{ . | quote }}
         {{- end }}

@@ -110,6 +110,8 @@ jobs:
       ARM_SUBSCRIPTION_ID: ${{ vars.DEV_SUBSCRIPTION_ID }}
       TF_VAR_key_vault_secrets_officer_principal_id: ${{ vars.DEV_KV_OFFICER_PRINCIPAL_ID }}
       TF_VAR_aks_api_server_authorized_ip_ranges: ${{ vars.DEV_AKS_AUTHORIZED_IP_RANGES }} # JSON, obligatoire
+      # Groupe administrateur Entra de Postgres, JSON {"display_name": "...", "object_id": "..."} (pas un secret).
+      TF_VAR_postgres_entra_admin_group: ${{ vars.DEV_PG_ENTRA_ADMIN_GROUP }}
     defaults:
       run:
         working-directory: deploy/terraform/envs/dev
@@ -198,6 +200,8 @@ jobs:
       ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       TF_VAR_key_vault_secrets_officer_principal_id: ${{ vars.DEV_KV_OFFICER_PRINCIPAL_ID }}
       TF_VAR_aks_api_server_authorized_ip_ranges: ${{ vars.DEV_AKS_AUTHORIZED_IP_RANGES }} # JSON, obligatoire
+      # Groupe administrateur Entra de Postgres, JSON {"display_name": "...", "object_id": "..."} (pas un secret).
+      TF_VAR_postgres_entra_admin_group: ${{ vars.DEV_PG_ENTRA_ADMIN_GROUP }}
     defaults:
       run:
         working-directory: deploy/terraform/envs/dev
@@ -291,6 +295,7 @@ jobs:
       ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       TF_VAR_key_vault_secrets_officer_principal_id: ${{ vars.PROD_KV_OFFICER_PRINCIPAL_ID }}
       TF_VAR_runner_cidrs: ${{ vars.PROD_RUNNER_CIDRS }}
+      TF_VAR_postgres_entra_admin_group: ${{ vars.PROD_PG_ENTRA_ADMIN_GROUP }} # JSON, voir dev
     defaults:
       run:
         working-directory: deploy/terraform/envs/prod

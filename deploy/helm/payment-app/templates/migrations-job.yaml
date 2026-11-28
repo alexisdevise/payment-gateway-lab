@@ -12,7 +12,7 @@ label app.kubernetes.io/component=migrations.
 */}}
 {{- $hookPre := "pre-install,pre-upgrade" }}
 # ServiceAccount utilisé par External Secrets pour lire Key Vault au nom des migrations (Workload Identity :
-# identité fédérée "payment-migrations-eso" créée par Terraform). Aucun pod ne tourne avec.
+# identité ESO, identité fédérée "payment-migrations-eso" créée par Terraform). Aucun pod ne tourne avec.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -25,8 +25,8 @@ metadata:
     helm.sh/hook: {{ $hookPre }}
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
-    azure.workload.identity/client-id: {{ required "serviceAccount.workloadIdentity.clientId est requis" .Values.serviceAccount.workloadIdentity.clientId | quote }}
-    {{- with .Values.serviceAccount.workloadIdentity.tenantId }}
+    azure.workload.identity/client-id: {{ required "secrets.externalSecrets.workloadIdentity.clientId est requis" .Values.secrets.externalSecrets.workloadIdentity.clientId | quote }}
+    {{- with (.Values.secrets.externalSecrets.workloadIdentity.tenantId | default .Values.serviceAccount.workloadIdentity.tenantId) }}
     azure.workload.identity/tenant-id: {{ . | quote }}
     {{- end }}
 automountServiceAccountToken: false
@@ -249,7 +249,7 @@ spec:
             - name: SPRING_PROFILES_ACTIVE
               value: {{ .Values.config.springProfilesActive | quote }}
             - name: DB_URL
-              value: {{ include "payment-app.dbUrl" . | quote }}
+              value: {{ include "payment-app.dbUrl" (dict "root" . "app" false) | quote }}
             - name: AZMON_COLLECT_ENV
               value: "false"
             # Mode migrate-only de l'appli (MigrateOnlyApplication) : DataSource + Flyway seulement, sans serveur

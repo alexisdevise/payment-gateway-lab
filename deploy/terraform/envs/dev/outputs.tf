@@ -20,8 +20,20 @@ output "db_url" {
   value = module.payment.db_url
 }
 
-output "workload_identity_client_id" {
-  value = module.payment.workload_identity_client_id
+output "app_identity_client_id" {
+  value = module.payment.app_identity_client_id
+}
+
+output "app_identity_name" {
+  value = module.payment.app_identity_name
+}
+
+output "app_identity_principal_id" {
+  value = module.payment.app_identity_principal_id
+}
+
+output "eso_identity_client_id" {
+  value = module.payment.eso_identity_client_id
 }
 
 output "egress_public_ip" {

@@ -41,6 +41,17 @@ module "payment" {
   postgres_geo_redundant_backup  = true # sauvegardes copiées dans la région appairée
   postgres_password_version      = var.postgres_password_version
 
+  # Passwordless : l'appli se connecte avec un token Entra de son identité (id-payment-<env>-frc-app), sans
+  # DB-PASSWORD. Administrateur Entra du serveur : un GROUPE (équipe DBA / plateforme), pas l'identité d'apply de la
+  # CI ni une identité workload : il exécute sql/002-app-entra-principal.sql une fois par environnement.
+  db_passwordless = true
+  postgres_entra_administrators = {
+    (var.postgres_entra_admin_group.display_name) = {
+      object_id      = var.postgres_entra_admin_group.object_id
+      principal_type = "Group"
+    }
+  }
+
   log_retention_days       = 90
   log_total_retention_days = 365 # un an d'audit (exigence courante PCI-DSS : 12 mois, dont 3 consultables)
 }

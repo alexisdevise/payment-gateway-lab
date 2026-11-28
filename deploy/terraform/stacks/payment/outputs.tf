@@ -34,9 +34,24 @@ output "db_url" {
   value = module.postgres.jdbc_url
 }
 
-output "workload_identity_client_id" {
-  description = "Annotation azure.workload.identity/client-id du ServiceAccount payment/payment-app."
-  value       = azurerm_user_assigned_identity.payment_app.client_id
+output "app_identity_client_id" {
+  description = "Annotation azure.workload.identity/client-id du ServiceAccount payment/payment-app (auth Entra à Postgres). null sans db_passwordless."
+  value       = one(azurerm_user_assigned_identity.payment_app[*].client_id)
+}
+
+output "app_identity_name" {
+  description = "Nom du rôle Postgres de l'appli (sql/002-app-entra-principal.sql) et DB_USER du chart (postgres.entra.principalName)."
+  value       = one(azurerm_user_assigned_identity.payment_app[*].name)
+}
+
+output "app_identity_principal_id" {
+  description = "Object id Entra de l'identité de l'appli : argument de pgaadauth_create_principal_with_oid (pas un secret)."
+  value       = one(azurerm_user_assigned_identity.payment_app[*].principal_id)
+}
+
+output "eso_identity_client_id" {
+  description = "Annotation azure.workload.identity/client-id des ServiceAccounts payment-eso et payment-migrations-eso (External Secrets)."
+  value       = azurerm_user_assigned_identity.eso.client_id
 }
 
 output "egress_public_ip" {
@@ -45,7 +60,7 @@ output "egress_public_ip" {
 }
 
 output "tenant_id" {
-  description = "Annotation azure.workload.identity/tenant-id du ServiceAccount."
+  description = "Annotation azure.workload.identity/tenant-id des ServiceAccounts."
   value       = data.azurerm_client_config.current.tenant_id
 }
 
@@ -62,6 +77,11 @@ output "posture" {
     key_vault_public_access       = module.keyvault.public_network_access_enabled
     key_vault_default_action      = module.keyvault.network_default_action
     key_vault_admin_public_access = module.keyvault_admin.public_network_access_enabled
+    key_vault_role_keys           = module.keyvault.role_assignment_keys # qui a un rôle sur le coffre de l'appli
+    key_vault_admin_role_keys     = module.keyvault_admin.role_assignment_keys
+    db_passwordless               = var.db_passwordless
+    postgres_entra_auth           = module.postgres.active_directory_auth_enabled
+    postgres_password_auth        = module.postgres.password_auth_enabled
     log_total_retention_days      = min(azurerm_log_analytics_workspace_table.audit["AzureDiagnostics"].total_retention_in_days, azurerm_log_analytics_workspace_table.audit["ContainerLogV2"].total_retention_in_days)
   }
 }

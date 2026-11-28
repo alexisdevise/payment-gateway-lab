@@ -8,4 +8,12 @@ metadata:
     {{- include "payment-app.labels" . | nindent 4 }}
 data:
   SPRING_PROFILES_ACTIVE: {{ .Values.config.springProfilesActive | quote }}
-  DB_URL: {{ include "payment-app.dbUrl" . | quote }}
+  DB_URL: {{ include "payment-app.dbUrl" (dict "root" . "app" true) | quote }}
+  {{- if eq .Values.postgres.auth "entra" }}
+  # Nom du rôle Postgres de l'identité de l'appli (pas un secret) : le mot de passe est le token Entra fourni par le
+  # plugin de l'URL ci-dessus. Aucun fichier DB_USER / DB_PASSWORD n'est monté dans ce mode (garde-fous).
+  DB_USER: {{ .Values.postgres.entra.principalName | quote }}
+  # DefaultAzureCredential limité à Workload Identity : pas de repli silencieux vers l'IMDS du node
+  # (ManagedIdentityCredential, bloqué par la NetworkPolicy de toute façon) ni vers une CLI.
+  AZURE_TOKEN_CREDENTIALS: WorkloadIdentityCredential
+  {{- end }}

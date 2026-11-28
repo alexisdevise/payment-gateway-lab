@@ -8,7 +8,8 @@ ConfigMap, NetworkPolicy et, sur Azure, `SecretStore` + `ExternalSecret` (Key Va
   `/run/secrets/payment` (mode `0440`, groupe `fsGroup` 10001) et lu par Spring
   (`SPRING_CONFIG_IMPORT=optional:configtree:/run/secrets/payment/`, nom du fichier = nom de la propriété).
   `secrets.files` renomme les clés du Secret local (`POSTGRES_USER` → `DB_USER`...) ; sur Azure, les clés produites
-  par l'ExternalSecret sont déjà les noms de fichiers (`DB_USER`, `payment.crypto.keys.<keyId>`, `API_KEY_SHA256_*`).
+  par l'ExternalSecret sont déjà les noms de fichiers (`payment.crypto.keys.<keyId>`, `API_KEY_SHA256_*`) et l'appli
+  n'a plus de mot de passe Postgres (`postgres.auth: entra`, voir plus bas).
   Mode `0440` et non `0400` : les fichiers appartiennent à root, l'appli (uid 10001) les lit par le groupe.
 - **Actuator sur le port 8081** (`management.port`) : probes sur ce port, Service limité à 8080 (port 8081 optionnel
   `service.metricsPort.enabled`), NetworkPolicy n'ouvrant 8081 qu'aux `networkPolicy.ingress.monitoringNamespaces`.
@@ -65,9 +66,64 @@ Nettoyage : `helm uninstall payment-app -n payment-helm` puis `kubectl delete na
 ## Sur Azure
 
 `values-azure-dev.yaml` (et `values-azure-prod.yaml` en plus pour la prod) : chaque valeur vient d'un output
-Terraform. Prérequis : External Secrets Operator dans le cluster, et
-`kubectl apply -f deploy/k8s/addons/azure-monitor-agentconfig.yml` (pas de collecte des variables
-d'environnement par Container Insights).
+Terraform. Prérequis : la ConfigMap `postgres-ca` (bundle des CA Azure, créée par la plateforme, dev et prod),
+External Secrets Operator dans le cluster, le webhook Workload Identity (activé par
+`workload_identity_enabled` du module AKS), et `kubectl apply -f deploy/k8s/addons/azure-monitor-agentconfig.yml`
+(pas de collecte des variables d'environnement par Container Insights).
+
+## Postgres sans mot de passe (Entra ID)
+
+`postgres.auth: entra` (`values-azure-*.yaml`, obligatoire en prod) ; `password` par défaut (kind local).
+
+| | Appli (`payment-app`) | External Secrets (`payment-eso`, `payment-migrations-eso`) |
+|---|---|---|
+| Identité Azure | `id-<env>-app` : `serviceAccount.workloadIdentity.clientId` (output `app_identity_client_id`) | `id-<env>-eso` : `secrets.externalSecrets.workloadIdentity.clientId` (output `eso_identity_client_id`) |
+| Droits | rôle Postgres membre de `payment_app` (DML), **aucun** rôle Key Vault | « Key Vault Secrets User » sur le coffre de l'appli |
+| Pods | ceux de l'appli (label `azure.workload.identity/use: "true"`) | aucun : ESO demande le token du ServiceAccount (`serviceAccountRef`) |
+
+Le chart refuse deux identités égales et un ServiceAccount ESO égal à celui de l'appli : sinon un pod de l'appli
+pourrait lire tout Key Vault. Avant cette version, ESO utilisait le ServiceAccount de l'appli.
+
+En mode `entra` :
+- l'URL JDBC de l'**appli** reçoit
+  `authenticationPluginClassName=com.azure.identity.extensions.jdbc.postgresql.AzurePostgresqlAuthenticationPlugin`
+  (`com.azure:azure-identity-extensions`, version épinglée dans le pom) : à chaque **ouverture** de connexion, le
+  plugin demande un token Entra (portée `https://ossrdbms-aad.database.windows.net/.default`) et l'envoie comme mot
+  de passe. Pas de `channelBinding` dans cette URL : le token est envoyé en clair dans TLS (pas de SCRAM, rien à
+  lier). L'URL du **Job de migration** ne change pas : `payment_migrator` garde son mot de passe (SCRAM,
+  `channelBinding`) ;
+- `DB_USER` = `postgres.entra.principalName` (output `app_identity_name`) dans la ConfigMap : un nom de rôle, pas un
+  secret. Aucun `DB_PASSWORD` : refus de `DB_PASSWORD` / `DB_USER` dans `secrets.externalSecrets.data` et dans
+  `secrets.files` ;
+- `AZURE_TOKEN_CREDENTIALS=WorkloadIdentityCredential` : `DefaultAzureCredential` n'essaie que Workload Identity
+  (pas de repli vers l'identité du node par l'IMDS, ni vers une CLI) ;
+- egress FQDN : `login.microsoftonline.com` (nom exact) est ajouté seul aux règles DNS et 443 de la
+  CiliumNetworkPolicy de l'appli, jamais à celle du Job. C'est le seul nom nécessaire : Workload Identity échange le
+  token du ServiceAccount (fichier projeté par le webhook) auprès de `AZURE_AUTHORITY_HOST`
+  (`https://login.microsoftonline.com/`) ; l'IMDS (`169.254.169.254`) ne sert qu'aux identités managées du node et
+  reste bloqué. Non vérifié sur un vrai cluster : si MSAL appelait un autre alias (`login.microsoft.com`,
+  `login.windows.net`) pour la découverte d'instance, il recevrait `REFUSED` (à contrôler dans les journaux du
+  proxy DNS de Cilium au premier déploiement).
+
+**Durée de vie du token et pool de connexions.** Postgres ne vérifie le token qu'à l'**ouverture** de la connexion :
+une connexion ouverte survit à l'expiration de son token ; seules les nouvelles connexions ont besoin d'un token
+frais. Le plugin garde l'objet credential en cache (`CachingTokenCredentialProvider`, statique) et `azure-identity`
+garde le token dans le cache MSAL : il est réutilisé tant qu'il expire dans plus de 5 minutes (`REFRESH_OFFSET`),
+puis un nouveau est demandé à Entra ID à la connexion suivante. Pas de rafraîchissement en tâche de fond : le
+renouvellement a lieu quand le pool ouvre une connexion. Le profil `azure` fixe Hikari `maxLifetime` à 30 min
+(défaut de Hikari, rendu explicite) : chaque connexion est remplacée au plus tard après 30 min, ce qui borne la
+durée pendant laquelle un principal désactivé ou supprimé garde l'accès par une connexion ouverte. Un token capturé
+reste rejouable jusqu'à son `exp`, quel que soit `maxLifetime` : un token Workload Identity peut durer jusqu'à
+environ 24 h, durée à mesurer (`exp - iat`) au premier déploiement. **Panne d'Entra ID = panne de la base pour l'appli** : les connexions
+ouvertes continuent jusqu'à leur recyclage, les nouvelles échouent.
+
+Vérifié hors Azure par `AzureEntraAuthenticationTest` (Testcontainers) : un Postgres local en auth par mot de passe
+en clair (comme Azure pour les tokens Entra), un rôle dont le mot de passe est un faux token, et un `TokenCredential`
+de test branché par la propriété du plugin `azure.tokenCredentialProviderClassName` (interface d'un paquet
+`implementation`, donc interne à la bibliothèque) : le plugin envoie bien le token comme mot de passe, avec la portée
+Postgres d'Azure, un autre token est refusé, et le profil `azure` démarre sans aucun `DB_PASSWORD`.
+`AzureIdentityHttpStackTest` vérifie que la pile HTTP d'`azure-identity` (Netty) fonctionne avec les versions
+imposées par le BOM Spring Boot. Rôle Postgres : `deploy/terraform/sql/002-app-entra-principal.sql`.
 
 ## Migrations Flyway
 
@@ -121,7 +177,8 @@ puis démarrée en `azure` échoue à la validation Flyway (migration appliquée
 ## Garde-fous du rendu
 
 - **`strict: true`** (`values-azure-prod.yaml`) : un seul drapeau pour la prod, qui active tous les garde-fous
-  ci-dessous (digest, profil, placeholders, TLS vérifié, default deny, egress FQDN) quelles que soient les autres
+  ci-dessous (digest, profil, placeholders, TLS vérifié, default deny, egress FQDN, `postgres.auth: entra`)
+  quelles que soient les autres
   valeurs, et exige `image.requireDigest: true` : `--set image.requireDigest=false` ne fait plus tomber les
   garde-fous de prod, il est refusé.
 - `image.requireDigest: true` (ou `strict`) : refus sans `image.digest` au format `sha256:<64 hex>`. Rendre les
@@ -137,6 +194,11 @@ puis démarrée en `azure` échoue à la validation Flyway (migration appliquée
   Le contrôle côté cluster (label du namespace lu par `lookup`, ou admission Kyverno / Azure Policy) est au
   backlog (ADR-0006).
 - `secrets.flywayUser.enabled` exige `secrets.externalSecrets.enabled` ; exclusif avec `migrations.job.enabled`.
+- `postgres.auth` : `password` ou `entra`. `entra` exige `serviceAccount.workloadIdentity.enabled` + `clientId`,
+  `postgres.entra.principalName` et `postgres.tls.caConfigMap` (dev compris : le token Entra est un mot de passe en
+  clair dans TLS, `sslmode=require` sans vérification du certificat le laisserait capturer et rejouer), et refuse `DB_PASSWORD` / `DB_USER` dans `secrets.externalSecrets.data` ou
+  `secrets.files`. `secrets.externalSecrets.enabled` exige `secrets.externalSecrets.workloadIdentity.clientId`,
+  différent de celui de l'appli, et un `serviceAccountName` qui n'est ni celui de l'appli ni ceux des migrations.
 - `consumers[].apiKeyFile` doit être de la forme `API_KEY_SHA256_<NOM>` (un nom de fichier, jamais une valeur).
 - `networkPolicy.egress.fqdn` : `fqdns` et `extraDnsNames` n'acceptent que des noms exacts en minuscules (pas de
   joker) ; `patterns` n'accepte que `*.<domaine>.<tld>` (`*`, `*.com`, `api.*.com`, `**.x.com` refusés) ;

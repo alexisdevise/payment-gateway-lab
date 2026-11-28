@@ -31,8 +31,10 @@ resource "azurerm_postgresql_flexible_server" "this" {
   backup_retention_days        = var.backup_retention_days
   geo_redundant_backup_enabled = var.geo_redundant_backup_enabled
 
-  # Les deux modes : Entra ID (cible : l'appli s'authentifie avec son identité workload, sans mot de passe)
-  # et mot de passe (en attendant que l'appli intègre le plugin JDBC azure-identity-extensions).
+  # Les deux modes. Entra ID : l'appli s'authentifie avec un token de son identité workload (plugin JDBC
+  # azure-identity-extensions), sans mot de passe. Mot de passe : RÉSIDUEL, encore exigé par le migrateur
+  # (payment_migrator, Job Flyway) et l'admin local pgadmin (bootstrap des rôles, secours si Entra ID est indisponible).
+  # À couper (password_auth_enabled = false) quand le migrateur passera lui aussi en Entra ID.
   authentication {
     active_directory_auth_enabled = true
     password_auth_enabled         = true
@@ -94,8 +96,9 @@ resource "azurerm_monitor_diagnostic_setting" "this" {
   }
 }
 
-# Administrateur Entra ID du serveur (ex. un groupe d'équipe) : il crée ensuite le rôle Postgres de l'identité
-# workload de l'appli (pgaadauth_create_principal), étape SQL hors Terraform.
+# Administrateurs Entra ID du serveur (les envs passent UN groupe d'équipe, jamais une identité workload) : ils
+# créent le rôle Postgres de l'identité de l'appli (../../sql/002-app-entra-principal.sql), étape SQL hors
+# Terraform. Un admin Entra est membre d'azure_pg_admin : il a les droits de pgadmin, pas ceux d'un superuser.
 resource "azurerm_postgresql_flexible_server_active_directory_administrator" "this" {
   for_each = var.entra_administrators
 

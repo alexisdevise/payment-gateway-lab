@@ -31,6 +31,10 @@ mock_provider "time" {}
 
 variables {
   key_vault_secrets_officer_principal_id = "00000000-0000-0000-0000-000000000007"
+  postgres_entra_admin_group = {
+    display_name = "grp-payment-dba-prod"
+    object_id    = "00000000-0000-0000-0000-000000000008"
+  }
 }
 
 # Run 1 : vrai module AKS. Le rôle AcrPull attend l'identité kubelet, qu'un mock ne sait pas produire (bloc
@@ -99,5 +103,40 @@ run "la_prod_a_un_acr_premium" {
   assert {
     condition     = output.posture.acr_sku == "Premium"
     error_message = "Prod : ACR Premium attendu (Private Endpoint, accès public coupé)."
+  }
+}
+
+# Passwordless : identité dédiée de l'appli (sans rôle Key Vault), admin Entra = groupe, mot de passe résiduel.
+run "prod_est_passwordless" {
+  command = plan
+
+  override_module {
+    target = module.payment.module.acr
+    outputs = {
+      id           = "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-payment-prod-frc/providers/Microsoft.ContainerRegistry/registries/acrpaymentprodfrc"
+      name         = "acrpaymentprodfrc"
+      login_server = "acrpaymentprodfrc.azurecr.io"
+      sku          = "non-testé-dans-ce-run"
+    }
+  }
+
+  assert {
+    condition     = output.posture.db_passwordless && output.posture.postgres_entra_auth
+    error_message = "prod : l'appli doit se connecter à Postgres avec un token Entra (db_passwordless)."
+  }
+
+  assert {
+    condition     = output.app_identity_name == "id-payment-prod-frc-app"
+    error_message = "prod : identité de l'appli id-payment-prod-frc-app attendue (= rôle Postgres et DB_USER du chart)."
+  }
+
+  assert {
+    condition     = output.posture.key_vault_role_keys == tolist(["deployer", "eso"])
+    error_message = "prod : l'identité de l'appli ne doit avoir aucun rôle sur Key Vault (seuls deployer et eso)."
+  }
+
+  assert {
+    condition     = output.posture.postgres_password_auth
+    error_message = "prod : résiduel attendu, auth par mot de passe encore active (migrateur, pgadmin)."
   }
 }

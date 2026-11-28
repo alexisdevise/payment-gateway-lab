@@ -48,6 +48,13 @@ variables {
     min_count = 1
     max_count = 3
   }
+  # db_passwordless (défaut true) exige un administrateur Entra : le groupe passé par envs/<env>.
+  postgres_entra_administrators = {
+    "grp-payment-dba-dev" = {
+      object_id      = "00000000-0000-0000-0000-000000000008"
+      principal_type = "Group"
+    }
+  }
 }
 
 run "nommage_caf" {
@@ -139,4 +146,121 @@ run "refuse_des_runners_ouverts_a_tous" {
   }
 
   expect_failures = [var.private_endpoint_allowed_cidrs]
+}
+
+# --- Passwordless : identités de l'appli et d'ESO séparées ----------------------------------------------------
+
+run "identites_appli_et_eso_separees" {
+  command = plan
+
+  assert {
+    condition     = azurerm_user_assigned_identity.payment_app[0].name == "id-payment-dev-frc-app" && azurerm_user_assigned_identity.eso.name == "id-payment-dev-frc-eso"
+    error_message = "Identités attendues : id-payment-dev-frc-app (appli) et id-payment-dev-frc-eso (External Secrets)."
+  }
+
+  assert {
+    condition     = azurerm_federated_identity_credential.payment_app[0].subject == "system:serviceaccount:payment:payment-app"
+    error_message = "L'identité de l'appli doit être fédérée avec le ServiceAccount payment/payment-app (pods de l'appli)."
+  }
+
+  assert {
+    condition     = azurerm_federated_identity_credential.payment_app[0].issuer == "https://francecentral.oic.prod-aks.azure.com/00000000-0000-0000-0000-000000000001/test/"
+    error_message = "L'identité fédérée de l'appli doit faire confiance à l'OIDC issuer d'AKS."
+  }
+
+  assert {
+    condition = (
+      azurerm_federated_identity_credential.eso.subject == "system:serviceaccount:payment:payment-eso"
+      && azurerm_federated_identity_credential.payment_migrations_eso.subject == "system:serviceaccount:payment:payment-migrations-eso"
+    )
+    error_message = "L'identité ESO ne doit être fédérée qu'avec les ServiceAccounts d'External Secrets (payment-eso, payment-migrations-eso)."
+  }
+
+  assert {
+    condition     = output.posture.key_vault_role_keys == tolist(["deployer", "eso"]) && output.posture.key_vault_admin_role_keys == tolist(["deployer"])
+    error_message = "Key Vault : seuls deployer et eso ont un rôle sur le coffre de l'appli (l'identité de l'appli n'en a AUCUN), seul deployer sur le coffre admin."
+  }
+
+  assert {
+    condition     = output.posture.db_passwordless && output.posture.postgres_entra_auth
+    error_message = "Passwordless : l'auth Entra ID doit être active sur le serveur."
+  }
+
+  assert {
+    condition     = output.posture.postgres_password_auth
+    error_message = "Résiduel attendu : l'auth par mot de passe reste active (migrateur, pgadmin) tant que le migrateur n'est pas en Entra ID."
+  }
+}
+
+run "mode_mot_de_passe_sans_identite_appli" {
+  command = plan
+
+  variables {
+    db_passwordless               = false
+    postgres_entra_administrators = {}
+  }
+
+  assert {
+    condition     = length(azurerm_user_assigned_identity.payment_app) == 0 && length(azurerm_federated_identity_credential.payment_app) == 0
+    error_message = "Sans db_passwordless, pas d'identité de l'appli (ni d'identité fédérée) : rien ne l'utiliserait."
+  }
+
+  assert {
+    condition     = output.app_identity_client_id == null && output.app_identity_name == null
+    error_message = "Sans db_passwordless, les outputs de l'identité de l'appli doivent être null."
+  }
+}
+
+run "refuse_passwordless_sans_admin_entra" {
+  command = plan
+
+  variables {
+    postgres_entra_administrators = {}
+  }
+
+  expect_failures = [var.postgres_entra_administrators]
+}
+
+run "refuse_un_admin_entra_mal_forme" {
+  command = plan
+
+  variables {
+    postgres_entra_administrators = {
+      "grp-payment-dba-dev" = {
+        object_id      = "00000000-0000-0000-0000-000000000008"
+        principal_type = "Team"
+      }
+    }
+  }
+
+  expect_failures = [var.postgres_entra_administrators]
+}
+
+# L'identité de l'appli (ou d'ESO) passée comme administrateur Entra : refusée par la postcondition de l'identité.
+run "refuse_l_identite_de_l_appli_comme_admin_entra" {
+  command = plan
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.payment_app
+    override_during = plan
+    values = {
+      principal_id = "00000000-0000-0000-0000-000000000008"
+    }
+  }
+
+  expect_failures = [azurerm_user_assigned_identity.payment_app]
+}
+
+run "refuse_l_identite_eso_comme_admin_entra" {
+  command = plan
+
+  override_resource {
+    target          = azurerm_user_assigned_identity.eso
+    override_during = plan
+    values = {
+      principal_id = "00000000-0000-0000-0000-000000000008"
+    }
+  }
+
+  expect_failures = [azurerm_user_assigned_identity.eso]
 }

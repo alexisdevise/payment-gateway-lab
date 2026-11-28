@@ -109,6 +109,15 @@ variable "entra_administrators" {
     principal_type = string
   }))
   default = {}
+
+  validation {
+    condition = alltrue([
+      for a in values(var.entra_administrators) :
+      can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", a.object_id))
+      && contains(["User", "Group", "ServicePrincipal"], a.principal_type)
+    ])
+    error_message = "entra_administrators : object_id = UUID Entra, principal_type = User, Group ou ServicePrincipal."
+  }
 }
 
 variable "tags" {

@@ -20,14 +20,16 @@ env:
   CHART: deploy/helm/payment-app
   # Digest factice valide : values-azure-prod.yaml exige un digest (strict, image.requireDigest).
   DUMMY_DIGEST: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  # Rendu prod : la prod refuse les placeholders "<...>", exige le TLS vérifié et au moins un FQDN de PSP ; valeurs
-  # factices du CI.
+  # Rendu prod : la prod refuse les placeholders "<...>", exige le TLS vérifié, au moins un FQDN de PSP et Postgres en
+  # Entra ID (identités de l'appli ...0001 et d'ESO ...0003 distinctes) ; valeurs factices du CI.
   PROD_SET: >-
     --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000
     --set image.repository=acrpaymentprodfrc.azurecr.io/payment-gateway-lab
     --set config.dbUrl=jdbc:postgresql://psql-payment-prod-frc.postgres.database.azure.com:5432/payment_db?sslmode=require
     --set serviceAccount.workloadIdentity.clientId=00000000-0000-0000-0000-000000000001
     --set serviceAccount.workloadIdentity.tenantId=00000000-0000-0000-0000-000000000002
+    --set secrets.externalSecrets.workloadIdentity.clientId=00000000-0000-0000-0000-000000000003
+    --set postgres.entra.principalName=id-payment-prod-frc-app
     --set secrets.externalSecrets.vaultUrl=https://kv-payment-prod-frc.vault.azure.net/
     --set consumers[0].merchantId=merchant-prod --set consumers[1].merchantId=merchant-prod
     --set postgres.tls.caConfigMap=postgres-ca
@@ -116,6 +118,19 @@ jobs:
           refuse "un hôte Postgres avec point final devrait être refusé" "hôte de config.dbUrl" "${dev[@]}" --set 'config.dbUrl=jdbc:postgresql://psql.postgres.database.azure.com.:5432/payment_db'
           refuse "une URL Postgres multi-hôtes devrait être refusée" "à plusieurs hôtes" "${dev[@]}" --set 'config.dbUrl=jdbc:postgresql://h1.payment-lab.dev:5432\,h2.payment-lab.dev:5432/payment_db'
           refuse "les placeholders avec requireDigest (hors strict) devraient être refusés" "valeurs non renseignées" "${dev[@]}" --set image.requireDigest=true --set image.digest=$DUMMY_DIGEST
+          # Postgres passwordless (postgres.auth=entra) et séparation des identités appli / External Secrets.
+          refuse "la prod avec Postgres par mot de passe devrait être refusée" "postgres.auth doit valoir entra" "${prod[@]}" $PROD_SET --set postgres.auth=password
+          refuse "un mode d'auth Postgres inconnu devrait être refusé" 'postgres.auth : "token" refusé' "${dev[@]}" --set postgres.auth=token
+          refuse "entra sans Workload Identity de l'appli devrait être refusé" "postgres.auth=entra exige serviceAccount.workloadIdentity" "${dev[@]}" --set serviceAccount.workloadIdentity.enabled=false
+          refuse "entra sans client id de l'appli devrait être refusé" "postgres.auth=entra exige serviceAccount.workloadIdentity" "${dev[@]}" --set serviceAccount.workloadIdentity.clientId=
+          refuse "entra sans TLS vérifié devrait être refusé (token rejouable)" "postgres.auth=entra exige postgres.tls.caConfigMap" "${dev[@]}" --set postgres.tls.caConfigMap=
+          refuse "entra sans principal Postgres devrait être refusé" "exige postgres.entra.principalName" "${dev[@]}" --set postgres.entra.principalName=
+          refuse "entra avec DB-PASSWORD dans Key Vault devrait être refusé" "externalSecrets.data.DB_PASSWORD doit être retiré" "${prod[@]}" $PROD_SET --set secrets.externalSecrets.data.DB_PASSWORD=DB-PASSWORD
+          refuse "entra avec DB-USER dans Key Vault devrait être refusé" "externalSecrets.data.DB_USER doit être retiré" "${dev[@]}" --set secrets.externalSecrets.data.DB_USER=DB-USER
+          refuse "entra avec un fichier DB_PASSWORD devrait être refusé" "secrets.files monte DB_PASSWORD" "${dev[@]}" --set 'secrets.files[0].key=POSTGRES_PASSWORD' --set 'secrets.files[0].path=DB_PASSWORD'
+          refuse "l'appli avec l'identité d'External Secrets devrait être refusée" "doivent être distincts" "${prod[@]}" $PROD_SET --set secrets.externalSecrets.workloadIdentity.clientId=00000000-0000-0000-0000-000000000001
+          refuse "External Secrets sans identité devrait être refusé" "exige secrets.externalSecrets.workloadIdentity.clientId" "${dev[@]}" --set secrets.externalSecrets.workloadIdentity.clientId=
+          refuse "External Secrets sur le ServiceAccount de l'appli devrait être refusé" "ServiceAccount dédié à External Secrets" "${prod[@]}" $PROD_SET --set secrets.externalSecrets.serviceAccountName=payment-app
 
       - name: non-régression du rendu prod (aucun secret en variable, pas d'identifiants DDL dans l'appli, egress FQDN)
         run: |
@@ -133,6 +148,30 @@ jobs:
           if grep -qE 'matchPattern: "\*"$' <<<"$out"; then echo "::error::rules.dns matchPattern \"*\" dans le rendu prod"; exit 1; fi
           # Local (kind, sans CRD Cilium) : pas de CiliumNetworkPolicy par défaut.
           if helm template payment-app "$CHART" -n payment | grep -q '^kind: CiliumNetworkPolicy'; then echo "::error::CiliumNetworkPolicy rendue avec les valeurs par défaut"; exit 1; fi
+          # Postgres passwordless (postgres.auth=entra). doc NOM : documents du rendu prod dont metadata.name vaut NOM.
+          doc() { awk -v n="$1" '/^---/ { if (m) printf "%s", b; b = ""; m = 0; next } { b = b $0 "\n" } $0 == "  name: " n { m = 1 } END { if (m) printf "%s", b }' <<<"$out"; }
+          # Aucun identifiant applicatif hors des objets des migrations (label component=migrations : le Job garde le
+          # mot de passe de payment_migrator, DB-MIGRATOR-*). Commentaires YAML ignorés.
+          app_docs=$(awk '/^---/ { if (!m) printf "%s", b; b = ""; m = 0; next } { b = b $0 "\n" } /app\.kubernetes\.io\/component: migrations/ { m = 1 } END { if (!m) printf "%s", b }' <<<"$out")
+          if grep -vE '^[[:space:]]*#' <<<"$app_docs" | grep -qE 'DB_PASSWORD|DB-PASSWORD|DB-USER'; then echo "::error::DB_PASSWORD / DB-PASSWORD / DB-USER dans les objets de l'appli du rendu prod (attendu : auth Entra)"; exit 1; fi
+          if ! grep -q 'azure.workload.identity/use: "true"' <<<"$(doc payment-app | awk '/^kind: Deployment/{f=1} f')"; then echo "::error::label azure.workload.identity/use absent du pod de l'appli"; exit 1; fi
+          cm=$(doc payment-app-config)
+          if ! grep -q 'DB_URL: ".*[?&]authenticationPluginClassName=com.azure.identity.extensions.jdbc.postgresql.AzurePostgresqlAuthenticationPlugin' <<<"$cm"; then echo "::error::plugin Entra absent de l'URL JDBC de l'appli"; exit 1; fi
+          if grep -q 'DB_URL: ".*channelBinding' <<<"$cm"; then echo "::error::channelBinding dans l'URL de l'appli en mode entra (SCRAM seulement)"; exit 1; fi
+          if ! grep -q 'DB_USER: "id-payment-prod-frc-app"' <<<"$cm"; then echo "::error::DB_USER de l'appli différent du principal Entra"; exit 1; fi
+          job=$(doc payment-migrations | awk '/^kind: Job/{f=1} f')
+          if grep -q 'authenticationPluginClassName' <<<"$job" || ! grep -q 'channelBinding=require' <<<"$job"; then echo "::error::le Job de migration doit garder l'auth par mot de passe (sans plugin, avec channelBinding)"; exit 1; fi
+          # Identités : appli (...0001) sur payment-app, ESO (...0003) sur payment-eso et payment-migrations-eso.
+          if ! grep -q 'client-id: "00000000-0000-0000-0000-000000000001"' <<<"$(doc payment-app | awk '/^kind: ServiceAccount/{f=1} /^kind: [^S]/{f=0} f')"; then echo "::error::ServiceAccount payment-app sans l'identité de l'appli"; exit 1; fi
+          for sa in payment-eso payment-migrations-eso; do
+            if ! grep -q 'client-id: "00000000-0000-0000-0000-000000000003"' <<<"$(doc "$sa")"; then echo "::error::ServiceAccount $sa sans l'identité ESO"; exit 1; fi
+          done
+          if ! grep -qE '^        name: payment-eso$' <<<"$(doc payment-keyvault)"; then echo "::error::SecretStore payment-keyvault hors du ServiceAccount payment-eso"; exit 1; fi
+          # Entra ID joignable par l'appli seule (DNS et 443), jamais par le Job de migration.
+          if [ "$(grep -c 'matchName: "login.microsoftonline.com"' <<<"$(doc payment-app-egress-fqdn)")" -ne 2 ]; then echo "::error::login.microsoftonline.com attendu dans rules.dns ET toFQDNs de la CiliumNetworkPolicy de l'appli"; exit 1; fi
+          if grep -q 'login.microsoftonline.com' <<<"$(doc payment-migrations-dns)"; then echo "::error::Entra ID autorisé pour le Job de migration"; exit 1; fi
+          # Local (postgres.auth=password par défaut) : ni label Workload Identity, ni plugin.
+          if helm template payment-app "$CHART" -n payment | grep -vE '^[[:space:]]*#' | grep -qE 'azure.workload.identity/use|authenticationPluginClassName|login.microsoftonline.com'; then echo "::error::mode entra rendu avec les valeurs par défaut"; exit 1; fi
 
       - name: egress (formes des CiliumNetworkPolicy, pas de DNS L4, ndots)
         run: |

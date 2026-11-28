@@ -5,7 +5,9 @@
 #
 # Secrets are files, never environment variables: the chart mounts the Secret "payment-secrets" (filled by External
 # Secrets from Key Vault) under /run/secrets/payment and imports it as a config tree (file name = property name):
-#   DB_USER, DB_PASSWORD                       -> ${DB_USER} / ${DB_PASSWORD} of application.yml
+#   DB_USER, DB_PASSWORD                       -> ${DB_USER} / ${DB_PASSWORD} of application.yml (password auth
+#                                                 only: with Entra ID auth DB_USER comes from the chart ConfigMap and
+#                                                 there is no DB_PASSWORD, see spring.datasource below)
 #   payment.crypto.keys.<keyId>                -> payment.crypto.keys[<keyId>]  (one file per key: rotation = add a file)
 #   API_KEY_SHA256_<CONSUMER>                  -> ${API_KEY_SHA256_<CONSUMER>} of the consumers file below
 # Consumers (id, channel, merchant: not secret) are rendered by the chart from its values into
@@ -13,4 +15,22 @@
 # Missing keys or consumers make the app fail at startup (AesGcmPayloadCipher, ApiKeyAuthenticationFilter).
 spring:
   flyway:
-    locations: classpath:db/migration
+    locations: classpath:db/migration,classpath:db/callback   # callback: afterMigrate.sql
+  datasource:
+    # Optional here: with Entra ID auth (chart postgres.auth=entra) there is NO password at all. The JDBC URL names the
+    # pgjdbc plugin AzurePostgresqlAuthenticationPlugin (azure-identity-extensions), which sends a fresh Entra access
+    # token as the password and makes pgjdbc ignore this property. The migrations Job (payment_migrator) and
+    # postgres.auth=password still get DB_PASSWORD from the config tree; a missing file then fails at the first
+    # connection (startup), not at binding.
+    password: ${DB_PASSWORD:}
+    hikari:
+      # The Entra token is only checked when a connection OPENS: an open connection outlives its token. So:
+      # - every pooled connection is replaced after 30 min, which bounds how long a disabled or dropped principal
+      #   keeps working through an OPEN connection. A captured token stays replayable until its own exp, whatever
+      #   maxLifetime is: Workload Identity tokens may last up to about 24 h, to be measured (exp - iat) at the
+      #   first deployment;
+      # - each replacement needs a token, taken from the credential cache (azure-identity renews it 5 min before
+      #   expiry, at most a few Entra calls per hour and per pod);
+      # - an Entra ID outage leaves the open connections working until they are recycled, new ones fail.
+      # Same value as the Hikari default (30 min), made explicit so that nobody raises it without reading this.
+      max-lifetime: 1800000 # milliseconds (30 min): a plain long for Hikari, not a Duration

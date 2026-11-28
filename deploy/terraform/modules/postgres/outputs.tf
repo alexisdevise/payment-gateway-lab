@@ -18,3 +18,11 @@ output "high_availability_enabled" {
 output "geo_redundant_backup_enabled" {
   value = azurerm_postgresql_flexible_server.this.geo_redundant_backup_enabled
 }
+
+output "active_directory_auth_enabled" {
+  value = azurerm_postgresql_flexible_server.this.authentication[0].active_directory_auth_enabled
+}
+
+output "password_auth_enabled" {
+  value = azurerm_postgresql_flexible_server.this.authentication[0].password_auth_enabled
+}

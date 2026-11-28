@@ -52,6 +52,28 @@ class MigrateOnlyApplicationTest {
     }
 
     @Test
+    void after_migrate_callback_revokes_the_flyway_history_from_payment_app() throws SQLException {
+        assertThat(MigrateOnlyApplication.run(datasource(POSTGRES.getPassword()))).isZero(); // history table exists
+        try (var admin = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var st = admin.createStatement()) {
+            st.execute("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'payment_app') THEN "
+                    + "CREATE ROLE payment_app NOLOGIN; END IF; END $$");
+            // What the default privileges of 001-app-roles.sql do when the migrator creates the table.
+            st.execute("GRANT ALL ON flyway_schema_history TO payment_app");
+        }
+
+        // Nothing pending: afterMigrate still runs and removes every privilege of payment_app on the history.
+        assertThat(MigrateOnlyApplication.run(datasource(POSTGRES.getPassword()))).isZero();
+        try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var rs = connection.createStatement().executeQuery(
+                     "select count(*) from information_schema.role_table_grants "
+                             + "where grantee = 'payment_app' and table_name = 'flyway_schema_history'")) {
+            rs.next();
+            assertThat(rs.getInt(1)).isZero();
+        }
+    }
+
+    @Test
     void migrate_only_exits_non_zero_when_the_database_refuses_the_connection() {
         assertThat(MigrateOnlyApplication.run(datasource("wrong-password"))).isEqualTo(1);
     }
