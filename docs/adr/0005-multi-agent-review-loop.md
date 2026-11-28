@@ -28,8 +28,12 @@ Loop:
 Exit: an iteration with no blocking finding, or **3 iterations maximum**. Blocking findings left after the third
 round go to the human instead of looping. Remaining minor findings are listed in the final summary.
 
+The three roles are defined as Claude Code subagents in [`.claude/agents/`](../../.claude/agents/)
+(`worker`, `reviewer`, `security-architect`): scope, read-only rules, checks to run and report format.
+
 Guardrails for all agents: no commit, no branch switch, no tool installation; the worker stays within the batch
-scope (no `src/`, no `deploy/k8s/`). The orchestrator re-runs the tests and reads the diff before reporting.
+scope. Since batch 3 it may change `src/` when the batch needs it (the `domain` package stays framework-free,
+`./mvnw test` must pass); `deploy/k8s/` and the running `payment` namespace stay out of scope. The orchestrator re-runs the tests and reads the diff before reporting.
 The human reviews and commits.
 
 ## Consequences

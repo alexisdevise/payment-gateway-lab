@@ -19,7 +19,7 @@ metadata:
   name: payment-migrations-eso
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "payment-app.labels" . | nindent 4 }}
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
     app.kubernetes.io/component: migrations
   annotations:
     helm.sh/hook: {{ $hookPre }}
@@ -37,7 +37,7 @@ metadata:
   name: payment-keyvault-migrations
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "payment-app.labels" . | nindent 4 }}
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
     app.kubernetes.io/component: migrations
   annotations:
     helm.sh/hook: {{ $hookPre }}
@@ -58,7 +58,7 @@ metadata:
   name: payment-migrator-secrets
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "payment-app.labels" . | nindent 4 }}
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
     app.kubernetes.io/component: migrations
   annotations:
     helm.sh/hook: {{ $hookPre }}
@@ -87,7 +87,7 @@ metadata:
   name: payment-migrations
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "payment-app.labels" . | nindent 4 }}
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
     app.kubernetes.io/component: migrations
   annotations:
     helm.sh/hook: {{ $hookPre }}
@@ -104,7 +104,7 @@ metadata:
   name: payment-migrations
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "payment-app.labels" . | nindent 4 }}
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
     app.kubernetes.io/component: migrations
   annotations:
     helm.sh/hook: {{ $hookPre }}
@@ -154,7 +154,7 @@ metadata:
   name: payment-migrations
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "payment-app.labels" . | nindent 4 }}
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
     app.kubernetes.io/component: migrations
   annotations:
     helm.sh/hook: {{ $hookPre }}
@@ -177,6 +177,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
+        fsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
       {{- with .Values.nodeSelector }}
@@ -198,32 +199,50 @@ spec:
             - name: SPRING_PROFILES_ACTIVE
               value: {{ .Values.config.springProfilesActive | quote }}
             - name: DB_URL
-              value: {{ required "config.dbUrl est requis" .Values.config.dbUrl | quote }}
+              value: {{ include "payment-app.dbUrl" . | quote }}
             - name: AZMON_COLLECT_ENV
               value: "false"
-            # Pas de serveur web : le contexte Spring démarre, Flyway migre, puis le processus doit s'arrêter
-            # (voir l'avertissement NON VÉRIFIÉ de values.yaml).
-            - name: SPRING_MAIN_WEB_APPLICATION_TYPE
-              value: none
+            # Mode migrate-only de l'appli (MigrateOnlyApplication) : DataSource + Flyway seulement, sans serveur
+            # web, ni clés, ni consommateurs ; le processus sort avec 0 (schéma à jour) ou 1 (échec).
+            - name: PAYMENT_MIGRATE_ONLY
+              value: "true"
             - name: SPRING_FLYWAY_ENABLED
               value: "true"
-            - name: DB_USER
-              valueFrom:
-                secretKeyRef:
-                  name: payment-migrator-secrets
-                  key: DB_MIGRATOR_USER
-            - name: DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: payment-migrator-secrets
-                  key: DB_MIGRATOR_PASSWORD
+            # Identifiants du migrateur en fichiers (DB_USER / DB_PASSWORD), comme pour l'appli.
+            - name: SPRING_CONFIG_IMPORT
+              value: optional:configtree:/run/secrets/payment/
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: secrets
+              mountPath: /run/secrets/payment
+              readOnly: true
+            {{- if .Values.postgres.tls.caConfigMap }}
+            - name: postgres-ca
+              mountPath: /etc/postgres-ca
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.migrations.job.resources | nindent 12 }}
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 128Mi
+        - name: secrets
+          secret:
+            secretName: payment-migrator-secrets
+            defaultMode: {{ .Values.secrets.fileMode }}
+            items:
+              - key: DB_MIGRATOR_USER
+                path: DB_USER
+              - key: DB_MIGRATOR_PASSWORD
+                path: DB_PASSWORD
+        {{- with .Values.postgres.tls.caConfigMap }}
+        - name: postgres-ca
+          configMap:
+            name: {{ . }}
+            items:
+              - key: root.crt
+                path: root.crt
+        {{- end }}
 {{- end }}

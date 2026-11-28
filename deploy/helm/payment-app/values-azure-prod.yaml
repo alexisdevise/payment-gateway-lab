@@ -1,6 +1,6 @@
 # Surcharge pour l'environnement Azure prod (deploy/terraform/envs/prod), à combiner avec values-azure-dev.yaml :
 #   helm upgrade --install payment-app deploy/helm/payment-app -n payment \
-#     -f values-azure-dev.yaml -f values-azure-prod.yaml --set image.digest=sha256:<64 hex>
+#     -f values-azure-dev.yaml -f values-azure-prod.yaml --set image.digest=sha256:<64 hex> --timeout 20m
 # Depuis un runner du VNet : le cluster prod est privé. Valeurs "<...>" : terraform -chdir=deploy/terraform/envs/prod output
 # Sans --set image.digest=..., le rendu échoue volontairement (image.requireDigest).
 
@@ -10,10 +10,9 @@ image:
   requireDigest: true
 
 config:
-  # Pas de profil "local" en prod (seed de démo, CORS de dev) : le chart le refuse (allowLocalProfile: false).
-  # L'appli n'a pas encore de profil "azure" (hors périmètre) : sans profil, elle ne trouve ni clés ni
-  # consommateurs et s'arrête au démarrage. C'est le comportement voulu : échouer plutôt que démarrer mal configurée.
-  springProfilesActive: ""
+  # Profil "azure" hérité de values-azure-dev.yaml. Le chart refuse tout profil contenant "local" (seed de démo,
+  # CORS de dev). Sans clé ou sans consommateur, l'appli s'arrête au démarrage : échouer plutôt que démarrer mal.
+  springProfilesActive: azure
   allowLocalProfile: false
   dbUrl: <db_url>
 
@@ -23,10 +22,23 @@ serviceAccount:
     tenantId: <tenant_id>
 
 secrets:
-  # RISQUE ACCEPTÉ : flywayUser.enabled (hérité de values-azure-dev.yaml) met les identifiants DDL de payment_migrator
-  # dans chaque pod de l'appli. Cible : migrations.job.enabled, à activer une fois le Job validé (voir README du chart).
   externalSecrets:
     vaultUrl: <key_vault_uri>
+    # Les maps des values se fusionnent : null retire la clé de dev héritée de values-azure-dev.yaml.
+    data:
+      payment.crypto.keys.dev-2026-11: null
+      payment.crypto.keys.prod-2026-11: PAYMENT-CRYPTO-KEY-prod-2026-11
+
+# Consommateurs de prod : à remplacer par les vrais (mêmes champs que dans values-azure-dev.yaml).
+consumers:
+  - id: checkout-web
+    channel: ECOMMERCE
+    merchantId: <merchant_id>
+    apiKeyFile: API_KEY_SHA256_CHECKOUT_WEB
+  - id: merchant-backoffice
+    channel: MERCHANT_BO
+    merchantId: <merchant_id>
+    apiKeyFile: API_KEY_SHA256_MERCHANT_BACKOFFICE
 
 autoscaling:
   minReplicas: 3
@@ -39,3 +51,13 @@ networkPolicy:
   egress:
     postgres:
       cidr: 10.21.4.0/24 # snet-postgres de prod
+
+# TLS Postgres vérifié : ConfigMap (créée par la plateforme) avec root.crt = bundle des CA d'Azure Database for
+# PostgreSQL Flexible Server (DigiCert Global Root G2 + Microsoft RSA Root CA 2017). Le chart remplace alors le
+# sslmode=require de l'URL Terraform par sslmode=verify-full&sslrootcert=/etc/postgres-ca/root.crt.
+postgres:
+  tls:
+    # Obligatoire en prod (garde-fou postgres.tls.required) : fournir le nom de la ConfigMap au déploiement,
+    # ex. --set postgres.tls.caConfigMap=postgres-ca.
+    caConfigMap: ""
+    required: true

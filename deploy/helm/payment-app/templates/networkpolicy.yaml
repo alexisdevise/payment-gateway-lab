@@ -43,6 +43,18 @@ spec:
               kubernetes.io/metadata.name: {{ . }}
         {{- end }}
       {{- end }}
+    {{- with $np.ingress.monitoringNamespaces }}
+    # Actuator : uniquement depuis le monitoring (les probes du kubelet ne passent pas par les NetworkPolicy).
+    - ports:
+        - protocol: TCP
+          port: {{ $.Values.management.port }}
+      from:
+        {{- range . }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+    {{- end }}
   # Sortie : DNS, Postgres, HTTPS vers Internet (PSP). Pas besoin de Key Vault : c'est External Secrets qui le lit.
   egress:
     - to:

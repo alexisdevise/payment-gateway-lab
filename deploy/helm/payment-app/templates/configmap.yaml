@@ -8,4 +8,4 @@ metadata:
     {{- include "payment-app.labels" . | nindent 4 }}
 data:
   SPRING_PROFILES_ACTIVE: {{ .Values.config.springProfilesActive | quote }}
-  DB_URL: {{ required "config.dbUrl est requis" .Values.config.dbUrl | quote }}
+  DB_URL: {{ include "payment-app.dbUrl" . | quote }}

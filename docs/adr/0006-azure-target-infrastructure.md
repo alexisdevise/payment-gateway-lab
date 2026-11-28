@@ -39,16 +39,21 @@ their merchants call from. The target also has to be reproducible per environmen
   offline, including mutation-tested assertions on the prod settings.
 - − Residual risk: the **prod-plan** identity can read the prod Key Vaults (refresh needs it), so it can read the
   Postgres admin password; it is restricted to `main` through the `prod-plan` environment.
-- − Residual risk: until the Helm migration Job is validated app-side, **migrator credentials live in the app pods**
-  (Flyway runs at app startup with `payment_migrator`).
+- + Migrations run in a Helm hook Job (`payment.migrate-only`: DataSource + Flyway only, exit 0/1, tested with
+  Testcontainers and on kind): the app pods start with Flyway disabled and never hold the DDL credentials.
+- + Secrets reach the app as read-only files (Spring config tree), not environment variables: nothing for Container
+  Insights env collection to leak, even if the cluster-wide agent ConfigMap is missing.
 - − Residual risk: the app identity has **Key Vault Secrets User at vault scope** on the main vault, so it can read
   every secret there, `DB-MIGRATOR-*` included, even in Job mode: the Job mode isolates the Kubernetes objects
   (Secret, ServiceAccount), not the Azure permissions.
-- − Residual risk: Container Insights env var collection is blocked **per container** by the chart
-  (`AZMON_COLLECT_ENV=false`); the cluster-wide `container-azm-ms-agentconfig` ConfigMap is a **manual step**
-  (`deploy/k8s/addons/azure-monitor-agentconfig.yml`), not applied by Terraform or Helm.
+- − Residual risk: the cluster-wide `container-azm-ms-agentconfig` ConfigMap (no env var collection) is a **manual
+  step**; since secrets are files now, it is defense in depth only (with `AZMON_COLLECT_ENV=false` per container).
 - − Residual risk: the second federated subject (`payment-migrations-eso`, for the migrations SecretStore) is one
   more Kubernetes ServiceAccount able to obtain tokens for the app identity.
+- − Moving a database from profile `local` to `azure` is not supported: the applied repeatable seed migration is
+  missing in `azure`, so Flyway validation fails. A fresh database is required (no `ignore-migration-patterns`).
+- − Secret rotation / revocation needs a pod restart (`kubectl rollout restart` after the External Secrets refresh,
+  or Reloader): the app reads its secret files at startup.
 - − Residual risk: the **dev Key Vault firewall is `Allow`** (GitHub-hosted runners have changing IPs); protection
   relies on Entra ID + RBAC only.
 - − Residual risk: dev uses **GitHub-hosted runners**; prod requires **ephemeral (JIT) self-hosted runners** in a
@@ -57,11 +62,21 @@ their merchants call from. The target also has to be reproducible per environmen
 - − More moving parts than a single PaaS (Container Apps): justified here by Helm, network policies and fine-grained
   network control, at the cost of AKS operations.
 
-## Next steps (not done yet)
-- Spring `azure` profile (keys and consumers declared outside `local`), so prod no longer starts without profile.
+Key Vault secret naming for the app vault: `DB-USER` / `DB-PASSWORD` (role `payment_app`),
+`DB-MIGRATOR-USER` / `DB-MIGRATOR-PASSWORD`, one `PAYMENT-CRYPTO-KEY-<keyId>` per AES key (e.g.
+`PAYMENT-CRYPTO-KEY-dev-2026-11`, mapped to the Secret key / file `payment.crypto.keys.dev-2026-11`, so rotation is
+"add a secret"), `API-KEY-SHA256-<CONSUMER>`. Consumers (id, channel, merchant) are chart values, not secrets.
+
+## Done since the first version
+- Spring profile `azure` (no seed, no dev CORS); keys and consumers come from the config tree and chart values.
 - Secrets mounted as files and read with Spring `configtree:` instead of environment variables.
+- Actuator on a separate port (8081), reachable only by the kubelet probes and the monitoring namespaces.
+- `sslmode=verify-full` supported by the chart (`postgres.tls.caConfigMap`, CA bundle provided by the platform).
+- Migrate-only mode and Helm migrations Job, verified.
+
+## Next steps (not done yet)
 - Passwordless Postgres: Entra ID principal for the app identity (`pgaadauth_create_principal`) + JDBC
   `azure-identity-extensions`, then drop `DB-PASSWORD`.
-- `sslmode=verify-full` with the Azure root CA shipped in the image.
+- Provision the Azure Postgres CA bundle ConfigMap and turn `postgres.tls.caConfigMap` on by default.
 - FQDN-based egress to the PSPs only (Cilium `toFQDNs` or Azure Firewall in the hub).
 - Image signing (Notation) and verification at admission (Ratify + Azure Policy).

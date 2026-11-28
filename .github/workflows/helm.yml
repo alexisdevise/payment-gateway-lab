@@ -20,6 +20,16 @@ env:
   CHART: deploy/helm/payment-app
   # Digest factice valide : values-azure-prod.yaml exige un digest (image.requireDigest).
   DUMMY_DIGEST: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  # Rendu prod : la prod refuse les placeholders "<...>" et exige le TLS vérifié ; valeurs factices du CI.
+  PROD_SET: >-
+    --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000
+    --set image.repository=acrpaymentprodfrc.azurecr.io/payment-gateway-lab
+    --set config.dbUrl=jdbc:postgresql://psql-payment-prod-frc.postgres.database.azure.com:5432/payment_db?sslmode=require
+    --set serviceAccount.workloadIdentity.clientId=00000000-0000-0000-0000-000000000001
+    --set serviceAccount.workloadIdentity.tenantId=00000000-0000-0000-0000-000000000002
+    --set secrets.externalSecrets.vaultUrl=https://kv-payment-prod-frc.vault.azure.net/
+    --set consumers[0].merchantId=merchant-prod --set consumers[1].merchantId=merchant-prod
+    --set postgres.tls.caConfigMap=postgres-ca
   KUBECONFORM_VERSION: v0.6.7
   # sha256 de kubeconform-linux-amd64.tar.gz, fichier CHECKSUMS de la release v0.6.7.
   KUBECONFORM_SHA256: 95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73
@@ -29,6 +39,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false # pas de jeton GitHub laissé dans .git/config
 
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
         with:
@@ -48,7 +60,7 @@ jobs:
         run: |
           helm lint "$CHART"
           helm lint "$CHART" -f "$CHART/values-azure-dev.yaml"
-          helm lint "$CHART" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" --set image.digest=$DUMMY_DIGEST
+          helm lint "$CHART" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET
 
       - name: helm template | kubeconform
         run: |
@@ -57,19 +69,31 @@ jobs:
           kc="kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0"
           helm template payment-app "$CHART" -n payment | $kc
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" | $kc
-          helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" --set image.digest=$DUMMY_DIGEST | $kc
+          helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET | $kc
 
       - name: garde-fous (doivent échouer)
         run: |
-          if helm template x "$CHART" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" >/dev/null 2>&1; then
-            echo "::error::la prod sans digest devrait être refusée"; exit 1; fi
-          if helm template x "$CHART" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" --set image.digest=$DUMMY_DIGEST --set config.springProfilesActive=local >/dev/null 2>&1; then
-            echo "::error::le profil local en prod devrait être refusé"; exit 1; fi
-          if helm template x "$CHART" -f "$CHART/values-azure-dev.yaml" --set migrations.job.enabled=true >/dev/null 2>&1; then
-            echo "::error::les deux modes de migration à la fois devraient être refusés"; exit 1; fi
+          refuse() { # $1 = message, reste = arguments de helm template : le rendu doit échouer
+            msg="$1"; shift
+            if helm template x "$CHART" "$@" >/dev/null 2>&1; then echo "::error::$msg"; exit 1; fi
+          }
+          refuse "la prod sans digest devrait être refusée" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml"
+          refuse "le profil local en prod devrait être refusé" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET --set config.springProfilesActive=local
+          refuse "les deux modes de migration à la fois devraient être refusés" -f "$CHART/values-azure-dev.yaml" --set secrets.flywayUser.enabled=true
+          refuse "la prod sans CA Postgres devrait être refusée" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET --set postgres.tls.caConfigMap=
+          refuse "la prod avec des placeholders <...> devrait être refusée" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" --set image.digest=$DUMMY_DIGEST --set postgres.tls.caConfigMap=postgres-ca
 
-      - name: helm template (mode Job de migration)
+      - name: non-régression du rendu prod (aucun secret en variable, pas d'identifiants DDL dans l'appli)
+        run: |
+          set -euo pipefail
+          out=$(helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET)
+          if grep -q secretKeyRef <<<"$out"; then echo "::error::secretKeyRef dans le rendu prod (secrets attendus en fichiers)"; exit 1; fi
+          # ExternalSecret de l'appli (payment-secrets) : aucune clé spring.flyway.* en mode Job.
+          app_es=$(awk '/^kind: ExternalSecret/{f=1} f&&/^---/{f=0} f' <<<"$out" | awk '/name: payment-secrets/{f=1} f')
+          if grep -q 'spring.flyway' <<<"$app_es"; then echo "::error::identifiants Flyway dans l'ExternalSecret de l'appli"; exit 1; fi
+
+      - name: helm template (mode 1 : Flyway dans le pod de l'appli)
         run: |
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" \
-            --set migrations.job.enabled=true --set secrets.flywayUser.enabled=false \
+            --set migrations.job.enabled=false --set secrets.flywayUser.enabled=true \
             | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0

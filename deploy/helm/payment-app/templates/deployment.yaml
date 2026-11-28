@@ -22,6 +22,8 @@ spec:
       annotations:
         # Un changement de ConfigMap redémarre les pods (un pod ne relit ses variables qu'au démarrage).
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/consumers: {{ include (print $.Template.BasePath "/consumers-configmap.yaml") . | sha256sum }}
+        checksum/secrets: {{ include "payment-app.secretsChecksum" . }}
     spec:
       serviceAccountName: {{ .Values.serviceAccount.name }}
       automountServiceAccountToken: false
@@ -29,6 +31,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 10001 # = USER 10001 du Dockerfile
         runAsGroup: 10001
+        fsGroup: 10001 # les fichiers de secrets (volume) appartiennent à ce groupe : lisibles par l'appli
         seccompProfile:
           type: RuntimeDefault
       # Jamais plus d'1 pod d'écart entre deux nodes (et entre deux zones si zoneSpread) : la perte d'un node
@@ -85,6 +88,9 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            # Actuator sur un port à part : jamais exposé par le Service ni par l'ingress, filtré par NetworkPolicy.
+            - name: management
+              containerPort: {{ .Values.management.port }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true # Tomcat / JVM n'écrivent que dans /tmp (emptyDir ci-dessous)
@@ -93,87 +99,90 @@ spec:
           envFrom:
             - configMapRef:
                 name: payment-app-config
-          # Clé par clé (pas envFrom du Secret) : variable vue par Spring <- clé du Secret.
-          # Mêmes clés qu'en local, que le Secret vienne de .env (launchK8s.cmd) ou de Key Vault (ExternalSecret).
+          # Aucun secret en variable d'environnement : ils sont lus en fichiers (volume "secrets" ci-dessous).
           env:
-            # Container Insights collecte par défaut les variables d'environnement des conteneurs vers Log
-            # Analytics : ici, ce seraient les secrets. Désactivé pour ce conteneur (et pour tout le cluster via
-            # deploy/k8s/addons/azure-monitor-agentconfig.yml).
+            # Défense en profondeur : Container Insights ne collecte pas les variables de ce conteneur (il n'y a plus
+            # de secret dedans, mais une variable ajoutée plus tard pourrait en contenir).
             - name: AZMON_COLLECT_ENV
               value: "false"
-            - name: DB_USER
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.name }}
-                  key: POSTGRES_USER
-            - name: DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.name }}
-                  key: POSTGRES_PASSWORD
-            - name: PAYMENT_CRYPTO_KEY_DEV
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.name }}
-                  key: PAYMENT_CRYPTO_KEY_DEV
-            - name: API_KEY_SHA256_CHECKOUT_WEB
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.name }}
-                  key: API_KEY_SHA256_CHECKOUT_WEB
-            - name: API_KEY_SHA256_MERCHANT_BACKOFFICE
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.name }}
-                  key: API_KEY_SHA256_MERCHANT_BACKOFFICE
-            - name: API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.name }}
-                  key: API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE
+            # Spring lit chaque fichier du dossier comme une propriété (nom du fichier = nom de la propriété) :
+            # les ${DB_PASSWORD}, ${PAYMENT_CRYPTO_KEY_DEV}... des application*.yml se résolvent sans changer src/.
+            - name: SPRING_CONFIG_IMPORT
+              value: {{ include "payment-app.configImport" . | quote }}
+            - name: MANAGEMENT_SERVER_PORT
+              value: {{ .Values.management.port | quote }}
             {{- if .Values.migrations.job.enabled }}
             # Schéma migré par le Job payment-migrations (hook Helm) : l'appli ne lance pas Flyway.
             - name: SPRING_FLYWAY_ENABLED
               value: "false"
-            {{- else if .Values.secrets.flywayUser.enabled }}
-            # Flyway (DDL) se connecte avec le rôle payment_migrator ; le reste de l'appli avec payment_app (DML).
-            - name: SPRING_FLYWAY_USER
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.name }}
-                  key: FLYWAY_USER
-            - name: SPRING_FLYWAY_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.name }}
-                  key: FLYWAY_PASSWORD
             {{- end }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: secrets
+              mountPath: /run/secrets/payment
+              readOnly: true
+            {{- if .Values.consumers }}
+            - name: consumers
+              mountPath: /etc/payment/config
+              readOnly: true
+            {{- end }}
+            {{- if .Values.postgres.tls.caConfigMap }}
+            - name: postgres-ca
+              mountPath: /etc/postgres-ca
+              readOnly: true
+            {{- end }}
           # Exploitée par JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75" du Dockerfile. Le HPA se base sur requests.cpu.
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+          # Probes sur le port management. Les probes du kubelet ne sont pas soumises aux NetworkPolicy.
           # startup : jusqu'à 150 s pour démarrer (Flyway...). Readiness et liveness attendent qu'elle réussisse.
           startupProbe:
             httpGet:
               path: /actuator/health/liveness
-              port: http
+              port: management
             periodSeconds: 5
             failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
-              port: http
+              port: management
             periodSeconds: 10
           # Le groupe liveness de Spring ne vérifie pas la DB : une panne Postgres ne redémarre pas les pods.
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
-              port: http
+              port: management
             periodSeconds: 15
             failureThreshold: 3
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
+        # Secrets en fichiers, en lecture seule : un fichier par propriété Spring. "items" renomme les clés du Secret
+        # (mêmes clés qu'en local : POSTGRES_USER...) en noms de propriétés (DB_USER...) et n'expose que celles-ci.
+        - name: secrets
+          secret:
+            secretName: {{ .Values.secrets.name }}
+            defaultMode: {{ .Values.secrets.fileMode }}
+            {{- with .Values.secrets.files }}
+            # Seules ces clés sont montées, renommées en noms de propriétés (ex. POSTGRES_USER -> DB_USER).
+            items:
+              {{- range . }}
+              - key: {{ .key }}
+                path: {{ .path }}
+              {{- end }}
+            {{- end }}
+        {{- if .Values.consumers }}
+        - name: consumers
+          configMap:
+            name: payment-app-consumers
+        {{- end }}
+        {{- with .Values.postgres.tls.caConfigMap }}
+        - name: postgres-ca
+          configMap:
+            name: {{ . }}
+            items:
+              - key: root.crt
+                path: root.crt
+        {{- end }}

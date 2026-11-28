@@ -181,3 +181,15 @@ run "accepte_un_slash_32_et_un_slash_24" {
     error_message = "Les trois plages valides doivent être appliquées à l'API server."
   }
 }
+
+run "refuse_un_cidr_illisible" {
+  command = plan
+
+  variables {
+    api_server_authorized_ip_ranges = ["abc/xyz"]
+  }
+
+  # Prouve le REFUS, pas le message : avec Terraform 1.17, expect_failures est satisfait même si la condition
+  # échoue sur une erreur de fonction. Le try() de la validation garantit, lui, l'affichage du message prévu.
+  expect_failures = [var.api_server_authorized_ip_ranges]
+}

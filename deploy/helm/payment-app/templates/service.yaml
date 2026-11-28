@@ -17,3 +17,8 @@ spec:
     - name: http
       port: {{ .Values.service.port }}
       targetPort: http
+    {{- if .Values.service.metricsPort.enabled }}
+    - name: management
+      port: {{ .Values.management.port }}
+      targetPort: management
+    {{- end }}

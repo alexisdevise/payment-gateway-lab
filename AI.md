@@ -35,3 +35,6 @@ During the initial generation pass, the following issues surfaced and were resol
 - Next batch (tests, Helm chart, CI, `envs/prod`) delivered through a worker / reviewer / security architect
   subagent loop, up to 3 iterations: see [ADR-0005](./docs/adr/0005-multi-agent-review-loop.md).
 - Target Azure infrastructure, trade-offs and residual risks: [ADR-0006](./docs/adr/0006-azure-target-infrastructure.md).
+- Batch 3 (app side, `src/` opened): Spring profile `azure`, migrate-only mode for the Helm Job
+  (`MigrateOnlyApplication` + Testcontainers tests), consumers fail fast; chart reads secrets as files (configtree),
+  actuator on 8081, optional Postgres verify-full; verified end to end on kind (namespace `payment-helm`).

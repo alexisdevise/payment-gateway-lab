@@ -61,6 +61,6 @@ output "posture" {
     key_vault_public_access       = module.keyvault.public_network_access_enabled
     key_vault_default_action      = module.keyvault.network_default_action
     key_vault_admin_public_access = module.keyvault_admin.public_network_access_enabled
-    log_total_retention_days      = azurerm_log_analytics_workspace_table.audit["AzureDiagnostics"].total_retention_in_days
+    log_total_retention_days      = min(azurerm_log_analytics_workspace_table.audit["AzureDiagnostics"].total_retention_in_days, azurerm_log_analytics_workspace_table.audit["ContainerLogV2"].total_retention_in_days)
   }
 }

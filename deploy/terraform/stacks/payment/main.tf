@@ -44,15 +44,19 @@ resource "azurerm_log_analytics_workspace" "this" {
   tags                         = local.tags
 }
 
-# Les journaux d'audit (Key Vault, AKS, Postgres, ACR) arrivent dans la table AzureDiagnostics. Rétention totale
-# plus longue que la rétention interactive : au-delà, les données sont archivées (restaurables, peu coûteuses).
+# Journaux d'audit (Key Vault, AKS, Postgres, ACR) dans AzureDiagnostics, logs de l'appli (stdout JSON ECS) dans
+# ContainerLogV2 (Container Insights, via la DCR de modules/aks). Rétention totale plus longue que la rétention
+# interactive : au-delà, les données sont archivées (restaurables, peu coûteuses).
+# ContainerLogV2 n'existe dans le workspace qu'une fois Container Insights activé : le cluster passe avant.
 resource "azurerm_log_analytics_workspace_table" "audit" {
-  for_each = toset(["AzureDiagnostics"])
+  for_each = toset(["AzureDiagnostics", "ContainerLogV2"])
 
   name                    = each.key
   workspace_id            = azurerm_log_analytics_workspace.this.id
   retention_in_days       = var.log_retention_days
   total_retention_in_days = var.log_total_retention_days
+
+  depends_on = [module.aks]
 }
 
 # --- Réseau -----------------------------------------------------------------------------------------------------

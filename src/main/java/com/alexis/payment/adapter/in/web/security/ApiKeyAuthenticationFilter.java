@@ -31,6 +31,10 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
     private final ObjectMapper objectMapper;
 
     public ApiKeyAuthenticationFilter(ConsumerProperties properties, ObjectMapper objectMapper) {
+        // Fail fast: without any registered consumer every call would be rejected, which looks like an outage.
+        if (properties.consumers().isEmpty()) {
+            throw new IllegalStateException("payment.consumers must define at least one consumer");
+        }
         this.consumers = properties.consumers().stream()
                 .map(c -> new RegisteredConsumer(HexFormat.of().parseHex(c.apiKeySha256()),
                         new ConsumerPrincipal(c.id(), c.channel(), new MerchantId(c.merchantId()))))

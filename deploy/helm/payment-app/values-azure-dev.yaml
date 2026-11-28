@@ -3,10 +3,10 @@
 #   terraform -chdir=deploy/terraform/envs/dev output
 # Déploiement :
 #   helm upgrade --install payment-app deploy/helm/payment-app -n payment --create-namespace \
-#     -f deploy/helm/payment-app/values-azure-dev.yaml --set image.digest=sha256:... (etc.)
+#     -f deploy/helm/payment-app/values-azure-dev.yaml --set image.digest=sha256:... --timeout 20m
 # Prérequis dans le cluster : External Secrets Operator, Container Insights configuré par
 # deploy/k8s/addons/azure-monitor-agentconfig.yml. Prérequis dans Key Vault : les secrets listés sous
-# secrets.externalSecrets.data, créés à la main (rôles Postgres : deploy/terraform/sql/001-app-roles.sql).
+# secrets.externalSecrets.data et migratorKeys, créés à la main (rôles Postgres : deploy/terraform/sql/001-app-roles.sql).
 
 image:
   repository: <acr_login_server>/payment-gateway-lab # output acr_login_server
@@ -17,9 +17,9 @@ image:
   pullPolicy: IfNotPresent
 
 config:
-  # Pas encore de profil Spring "azure" dans l'appli : le profil local reste le seul à déclarer clés et consommateurs.
-  springProfilesActive: local
-  allowLocalProfile: true # dev seulement : en prod, le chart refuse "local"
+  # Profil "azure" (src/main/resources/application-azure.yml) : schéma Flyway sans seed, pas de CORS de dev.
+  springProfilesActive: azure
+  allowLocalProfile: false
   dbUrl: <db_url> # output db_url (sslmode=require)
 
 waitForPostgres:
@@ -32,12 +32,37 @@ serviceAccount:
     tenantId: <tenant_id> # output tenant_id
 
 secrets:
+  # Le Secret produit par l'ExternalSecret a déjà pour clés les noms de fichiers : tout est monté tel quel.
+  files: []
   flywayUser:
-    enabled: true
+    enabled: false # migrations par le Job (mode 2) : l'appli ne détient pas les identifiants DDL
   externalSecrets:
     enabled: true
     vaultUrl: <key_vault_uri> # output key_vault_uri
-    # DB-USER / DB-PASSWORD (values.yaml) = rôle payment_app, jamais l'admin du serveur (coffre kv-...-adm).
+    # Clé du Secret = nom du fichier = propriété Spring  =>  nom du secret dans Key Vault (tirets, pas de "_" ni de ".").
+    data:
+      DB_USER: DB-USER # rôle payment_app (DML), jamais l'admin du serveur (coffre kv-...-adm)
+      DB_PASSWORD: DB-PASSWORD
+      # Trousseau AES : une entrée par identifiant de clé (payload_key_id). Rotation : ajouter la nouvelle clé,
+      # la garder tant que des payloads chiffrés avec l'ancienne existent.
+      payment.crypto.keys.dev-2026-11: PAYMENT-CRYPTO-KEY-dev-2026-11
+      API_KEY_SHA256_CHECKOUT_WEB: API-KEY-SHA256-CHECKOUT-WEB
+      API_KEY_SHA256_MERCHANT_BACKOFFICE: API-KEY-SHA256-MERCHANT-BACKOFFICE
+
+# Consommateurs de cet environnement (non secrets) ; apiKeyFile = fichier qui contient le SHA-256 de leur clé.
+consumers:
+  - id: checkout-web
+    channel: ECOMMERCE
+    merchantId: merchant-demo
+    apiKeyFile: API_KEY_SHA256_CHECKOUT_WEB
+  - id: merchant-backoffice
+    channel: MERCHANT_BO
+    merchantId: merchant-demo
+    apiKeyFile: API_KEY_SHA256_MERCHANT_BACKOFFICE
+
+migrations:
+  job:
+    enabled: true # Job migrate-only (vérifié : MigrateOnlyApplicationTest + kind)
 
 service:
   # Pas d'IP publique directe : l'entrée passe par un ingress / Application Gateway avec WAF.
@@ -57,3 +82,10 @@ networkPolicy:
   egress:
     postgres:
       cidr: 10.20.4.0/24 # snet-postgres de dev (output subnet_address_prefixes de la stack)
+
+# TLS Postgres vérifié : ConfigMap (créée par la plateforme) avec root.crt = bundle des CA d'Azure Database for
+# PostgreSQL Flexible Server (DigiCert Global Root G2 + Microsoft RSA Root CA 2017). Le chart remplace alors le
+# sslmode=require de l'URL Terraform par sslmode=verify-full&sslrootcert=/etc/postgres-ca/root.crt.
+postgres:
+  tls:
+    caConfigMap: "" # ex. postgres-ca

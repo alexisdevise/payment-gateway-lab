@@ -121,7 +121,9 @@ Terraform ne crée que l'admin du serveur (`pgadmin`, mot de passe sous `PG-ADMI
    `psql "host=<fqdn> dbname=payment_db user=pgadmin sslmode=require" -f sql/001-app-roles.sql`
    (les deux mots de passe des rôles sont demandés par `\prompt`, jamais passés en ligne de commande).
 2. Ranger dans Key Vault : `DB-USER` = `payment_app`, `DB-PASSWORD`, `DB-MIGRATOR-USER` = `payment_migrator`,
-   `DB-MIGRATOR-PASSWORD` (`az keyvault secret set`).
+   `DB-MIGRATOR-PASSWORD` (`az keyvault secret set`). Autres secrets de l'appli : une entrée
+   `PAYMENT-CRYPTO-KEY-<keyId>` par clé AES (ex. `PAYMENT-CRYPTO-KEY-dev-2026-11`, fichier
+   `payment.crypto.keys.dev-2026-11` dans le pod) et `API-KEY-SHA256-<CONSOMMATEUR>`.
 3. L'ExternalSecret du chart les mappe : `payment_app` pour l'appli (DML), `payment_migrator` pour Flyway (DDL).
 
 Cible passwordless : `pgaadauth_create_principal` pour l'identité managée de l'appli (voir le script).

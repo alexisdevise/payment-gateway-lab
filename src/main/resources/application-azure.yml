@@ -1,0 +1,16 @@
+# Profile "azure": AKS (deploy/helm/payment-app with values-azure-*.yaml). No dev convenience at all:
+# - no db/seed (demo PSP contracts): Flyway applies the schema only (classpath:db/migration, from application.yml);
+# - no dev CORS (LocalDevCorsConfiguration is @Profile("local")), no .env import;
+# - JSON logs (ECS), as in application.yml.
+#
+# Secrets are files, never environment variables: the chart mounts the Secret "payment-secrets" (filled by External
+# Secrets from Key Vault) under /run/secrets/payment and imports it as a config tree (file name = property name):
+#   DB_USER, DB_PASSWORD                       -> ${DB_USER} / ${DB_PASSWORD} of application.yml
+#   payment.crypto.keys.<keyId>                -> payment.crypto.keys[<keyId>]  (one file per key: rotation = add a file)
+#   API_KEY_SHA256_<CONSUMER>                  -> ${API_KEY_SHA256_<CONSUMER>} of the consumers file below
+# Consumers (id, channel, merchant: not secret) are rendered by the chart from its values into
+# /etc/payment/config/consumers.yml, imported by the chart (SPRING_CONFIG_IMPORT).
+# Missing keys or consumers make the app fail at startup (AesGcmPayloadCipher, ApiKeyAuthenticationFilter).
+spring:
+  flyway:
+    locations: classpath:db/migration

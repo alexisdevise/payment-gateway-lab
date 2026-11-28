@@ -72,7 +72,7 @@ variable "private_endpoint_allowed_cidrs" {
   validation {
     condition = alltrue([
       for c in var.private_endpoint_allowed_cidrs : strcontains(c, "/")
-      ? can(cidrhost(c, 0)) && tonumber(split("/", c)[1]) >= (strcontains(c, ":") ? 32 : 8)
+      ? can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]), -1) >= (strcontains(c, ":") ? 32 : 8)
       : can(cidrhost("${c}/${strcontains(c, ":") ? 128 : 32}", 0))
     ])
     error_message = "Plage IP refusée : CIDR mal formé, ou préfixe trop large (IPv4 < /8, IPv6 < /32)."
@@ -88,7 +88,7 @@ variable "deployer_ip_ranges" {
   validation {
     condition = alltrue([
       for c in var.deployer_ip_ranges : strcontains(c, "/")
-      ? can(cidrhost(c, 0)) && tonumber(split("/", c)[1]) >= (strcontains(c, ":") ? 32 : 8)
+      ? can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]), -1) >= (strcontains(c, ":") ? 32 : 8)
       : can(cidrhost("${c}/${strcontains(c, ":") ? 128 : 32}", 0))
     ])
     error_message = "Plage IP refusée : CIDR mal formé, ou préfixe trop large (IPv4 < /8, IPv6 < /32)."
@@ -121,7 +121,7 @@ variable "aks_api_server_authorized_ip_ranges" {
   validation {
     condition = alltrue([
       for c in var.aks_api_server_authorized_ip_ranges : strcontains(c, "/")
-      ? can(cidrhost(c, 0)) && tonumber(split("/", c)[1]) >= (strcontains(c, ":") ? 32 : 8)
+      ? can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]), -1) >= (strcontains(c, ":") ? 32 : 8)
       : can(cidrhost("${c}/${strcontains(c, ":") ? 128 : 32}", 0))
     ])
     error_message = "Plage IP refusée : CIDR mal formé, ou préfixe trop large (IPv4 < /8, IPv6 < /32)."

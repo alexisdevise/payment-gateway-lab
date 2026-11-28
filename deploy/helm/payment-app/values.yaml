@@ -36,40 +36,53 @@ serviceAccount:
     clientId: "" # output Terraform workload_identity_client_id
     tenantId: ""
 
-# Secret "payment-secrets" lu par le Deployment. Mêmes clés qu'en local (.env) dans tous les cas.
+# Secret "payment-secrets" lu par le Deployment, monté en FICHIERS sous /run/secrets/payment et lu par Spring
+# (configtree : nom du fichier = nom de la propriété), jamais en variables d'environnement.
 secrets:
   name: payment-secrets
+  # Mode des fichiers : lecture pour le propriétaire (root) et le groupe fsGroup 10001 de l'appli, rien pour les autres.
+  fileMode: 0440
+  # Clé du Secret -> nom du fichier (= propriété Spring), et seules ces clés sont montées. Vide = toutes les clés.
+  # En local, le Secret vient de .env (clés POSTGRES_*, celles du conteneur Postgres) : on renomme.
+  # Sur Azure (ExternalSecret), les clés du Secret sont déjà les noms de fichiers : liste vide.
+  files:
+    - key: POSTGRES_USER
+      path: DB_USER
+    - key: POSTGRES_PASSWORD
+      path: DB_PASSWORD
+    - key: PAYMENT_CRYPTO_KEY_DEV
+      path: PAYMENT_CRYPTO_KEY_DEV
+    - key: API_KEY_SHA256_CHECKOUT_WEB
+      path: API_KEY_SHA256_CHECKOUT_WEB
+    - key: API_KEY_SHA256_MERCHANT_BACKOFFICE
+      path: API_KEY_SHA256_MERCHANT_BACKOFFICE
+    - key: API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE
+      path: API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE
   # false : le Secret est créé à part (launchK8s.cmd depuis .env).
   # true  : External Secrets Operator le crée à partir de Key Vault (nécessite ESO installé dans le cluster).
   externalSecrets:
     enabled: false
     vaultUrl: "" # output Terraform key_vault_uri
     refreshInterval: 1h
-    # clé du Secret Kubernetes => nom du secret dans Key Vault (les "_" y sont interdits, d'où les tirets)
-    data:
-      POSTGRES_USER: DB-USER
-      POSTGRES_PASSWORD: DB-PASSWORD
-      PAYMENT_CRYPTO_KEY_DEV: PAYMENT-CRYPTO-KEY-DEV
-      API_KEY_SHA256_CHECKOUT_WEB: API-KEY-SHA256-CHECKOUT-WEB
-      API_KEY_SHA256_MERCHANT_BACKOFFICE: API-KEY-SHA256-MERCHANT-BACKOFFICE
-      API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE: API-KEY-SHA256-OTHER-MERCHANT-BACKOFFICE
+    # clé du Secret Kubernetes (= nom du fichier) => nom du secret dans Key Vault. Voir values-azure-dev.yaml.
+    data: {}
 
     # Secrets du rôle de migration (payment_migrator), dans Key Vault.
     migratorKeys:
       user: DB-MIGRATOR-USER
       password: DB-MIGRATOR-PASSWORD
 
-  # Mode 1 (simple) : Flyway tourne dans le pod de l'appli avec le rôle payment_migrator (SPRING_FLYWAY_USER).
+  # Mode 1 (simple) : Flyway tourne dans le pod de l'appli avec le rôle payment_migrator : l'ExternalSecret ajoute les
+  # fichiers spring.flyway.user / spring.flyway.password (configtree). Exige externalSecrets.enabled (garde-fou).
   # Inconvénient : les identifiants DDL sont dans chaque pod de l'appli. false en local (.env ne les contient pas).
   flywayUser:
     enabled: false
 
 # Mode 2 (cible) : Flyway dans un Job à part (hook Helm), seul détenteur des identifiants du migrateur ; l'appli
 # démarre avec SPRING_FLYWAY_ENABLED=false et ne voit jamais ces identifiants. Exclusif avec secrets.flywayUser.
-# NON VÉRIFIÉ : le Job lance l'image de l'appli en mode non web (spring.main.web-application-type=none) pour
-# qu'elle s'arrête après la migration. Sans modification de src/, rien ne garantit que le contexte démarre sans
-# les secrets métier, ni qu'aucun thread non-daemon ne le garde en vie : à valider (ou ajouter un mode
-# "migrate-only" côté appli). Désactivé par défaut pour cette raison.
+# Le Job lance l'image de l'appli en mode "migrate-only" (PAYMENT_MIGRATE_ONLY=true) : contexte Spring minimal
+# (DataSource + Flyway), sans serveur web, ni clés, ni consommateurs ; code de sortie 0 / 1. Vérifié par
+# MigrateOnlyApplicationTest et sur kind. Désactivé ici (exige External Secrets), activé dans values-azure-*.yaml.
 migrations:
   job:
     enabled: false
@@ -84,11 +97,34 @@ migrations:
       limits:
         memory: 768Mi
 
+# Consommateurs (id, canal, marchand : non secrets), rendus dans /etc/payment/config/consumers.yml (ConfigMap).
+# apiKeyFile = nom du fichier de secrets qui contient le SHA-256 de leur clé API.
+# Vide = déclarés par le profil Spring (local : application-local.yml).
+consumers: []
+
+# Actuator (health, prometheus) sur un port à part : jamais sur 8080 (l'API exposée).
+management:
+  port: 8081
+
+# TLS Postgres vérifié (sslmode=verify-full) : nom d'une ConfigMap (créée par l'équipe plateforme) qui contient
+# root.crt. Vide = URL JDBC inchangée (sslmode=require de Terraform : chiffré, certificat non vérifié).
+postgres:
+  tls:
+    caConfigMap: ""
+    # true : refus de rendre le chart sans caConfigMap (prod : TLS vérifié obligatoire).
+    required: false
+    # Ajouté à l'URL verify-full : SCRAM avec channel binding (pgjdbc >= 42.7.4, version du pom), contre un
+    # intermédiaire TLS. "" = paramètre absent. Exige l'authentification SCRAM-SHA-256 côté serveur (Azure : défaut).
+    channelBinding: require
+
 service:
   # LoadBalancer en local : Docker Desktop publie le port sur localhost:8080.
   type: LoadBalancer
   port: 8080
   annotations: {}
+  # Port 8081 (actuator/prometheus) sur le Service : seulement pour un scrape par Service (sinon par pod).
+  metricsPort:
+    enabled: false
 
 # Le HPA calcule son % de CPU par rapport à requests.cpu.
 resources:
@@ -124,6 +160,8 @@ networkPolicy:
     # Namespaces autorisés à joindre l'API sur 8080 (ex. celui de l'ingress controller).
     # Vide = de partout (local : le LoadBalancer de Docker Desktop n'a pas de namespace source).
     fromNamespaces: []
+    # Namespaces autorisés sur le port management (8081), ex. celui de Prometheus. Vide = personne.
+    monitoringNamespaces: []
   egress:
     postgres:
       # CIDR du sous-réseau Postgres (Azure). Vide = pod Postgres local (label app.kubernetes.io/name=postgres).
