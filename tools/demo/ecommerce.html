@@ -1,73 +1,73 @@
 <!doctype html>
-<html lang="fr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Checkout démo · canal ECOMMERCE</title>
+  <title>Demo checkout · ECOMMERCE channel</title>
   <link rel="stylesheet" href="demo.css">
 </head>
 <body>
 <main>
   <header class="top">
-    <h1>Checkout e-commerce</h1>
-    <nav><a href="index.html">Accueil</a><a href="backoffice.html">Back-office →</a></nav>
+    <h1>E-commerce checkout</h1>
+    <nav><a href="index.html">Home</a><a href="backoffice.html">Back office →</a></nav>
   </header>
-  <p class="lead">Canal <code>ECOMMERCE</code> : le navigateur chiffre les données client (AES-256-GCM, WebCrypto)
-    puis demande une autorisation avec un token PSP. L'API ne voit jamais les données en clair.</p>
+  <p class="lead"><code>ECOMMERCE</code> channel: the browser encrypts the customer data (AES-256-GCM, WebCrypto),
+    then requests an authorization with a PSP token. The API never sees the data in plaintext.</p>
 
   <details class="card" id="settings">
-    <summary>Réglages</summary>
+    <summary>Settings</summary>
     <div class="grid">
-      <div class="full"><label for="s-base">URL de l'API</label>
+      <div class="full"><label for="s-base">API URL</label>
         <input id="s-base" data-setting="baseUrl" inputmode="url" autocomplete="off"></div>
-      <div><label for="s-key">Clé API <span class="hint">(X-Api-Key, ECOMMERCE)</span></label>
+      <div><label for="s-key">API key <span class="hint">(X-Api-Key, ECOMMERCE)</span></label>
         <input id="s-key" data-setting="ecommerceApiKey" autocomplete="off" spellcheck="false"></div>
-      <div><label for="s-merchant">Marchand <span class="hint">(AAD, doit correspondre à la clé)</span></label>
+      <div><label for="s-merchant">Merchant <span class="hint">(AAD, must match the key)</span></label>
         <input id="s-merchant" data-setting="merchantId" autocomplete="off" spellcheck="false"></div>
-      <div><label for="s-aes">Clé AES-256 <span class="hint">(base64)</span></label>
+      <div><label for="s-aes">AES-256 key <span class="hint">(base64)</span></label>
         <input id="s-aes" data-setting="aesKeyBase64" autocomplete="off" spellcheck="false"></div>
       <div><label for="s-kid">payload_key_id</label>
         <input id="s-kid" data-setting="payloadKeyId" autocomplete="off" spellcheck="false"></div>
     </div>
-    <p class="small muted">Valeurs de démo publiques (README / <code>.env.example</code>), mémorisées dans ce
-      navigateur uniquement. N'y saisissez jamais un vrai secret.</p>
-    <div class="actions"><button type="button" class="secondary" data-reset-settings>Valeurs de démo</button></div>
+    <p class="small muted">Public demo values (README / <code>.env.example</code>), stored in this
+      browser only. Never enter a real secret here.</p>
+    <div class="actions"><button type="button" class="secondary" data-reset-settings>Demo values</button></div>
   </details>
 
   <form class="card" id="checkout" novalidate>
-    <h2>Paiement</h2>
+    <h2>Payment</h2>
     <div class="grid">
-      <div><label for="amount">Montant <span class="hint">(unités mineures, entier)</span></label>
+      <div><label for="amount">Amount <span class="hint">(minor units, integer)</span></label>
         <input id="amount" inputmode="numeric" pattern="[0-9]*" value="4990" required>
         <div class="small muted" id="amount-preview"></div></div>
-      <div><label for="currency">Devise <span class="hint">(ISO-4217)</span></label>
+      <div><label for="currency">Currency <span class="hint">(ISO-4217)</span></label>
         <select id="currency"><option>EUR</option><option>USD</option><option>GBP</option><option>CHF</option>
           <option>JPY</option></select></div>
-      <div class="full"><label for="token">Token PSP <span class="hint">(jamais de numéro de carte)</span></label>
+      <div class="full"><label for="token">PSP token <span class="hint">(never a card number)</span></label>
         <select id="token">
-          <option value="tok_visa_4242">tok_visa_4242 — accepté</option>
-          <option value="tok_sandbox_decline">tok_sandbox_decline — refusé (FAILED)</option>
-          <option value="tok_sandbox_unavailable">tok_sandbox_unavailable — PSP indisponible (503)</option>
+          <option value="tok_visa_4242">tok_visa_4242 — approved</option>
+          <option value="tok_sandbox_decline">tok_sandbox_decline — declined (FAILED)</option>
+          <option value="tok_sandbox_unavailable">tok_sandbox_unavailable — PSP unavailable (503)</option>
         </select></div>
-      <div class="full"><label for="idem">Idempotency-Key <span class="hint">(rejouer la même clé = même résultat)</span></label>
+      <div class="full"><label for="idem">Idempotency-Key <span class="hint">(same key replayed = same result)</span></label>
         <div class="row"><input id="idem" autocomplete="off" spellcheck="false">
-          <button type="button" class="secondary" id="idem-new" title="Nouvelle clé">Nouvelle</button></div></div>
+          <button type="button" class="secondary" id="idem-new" title="New key">New</button></div></div>
     </div>
 
-    <h2 style="margin-top:18px">Données client <span class="small muted">(chiffrées avant envoi)</span></h2>
+    <h2 style="margin-top:18px">Customer data <span class="small muted">(encrypted before sending)</span></h2>
     <div class="grid">
-      <div><label for="order">Référence commande</label><input id="order" value="ORD-42"></div>
-      <div><label for="email">E-mail</label><input id="email" type="email" value="jane.doe@example.com"></div>
-      <div><label for="first">Prénom</label><input id="first" value="Jane" autocomplete="off"></div>
-      <div><label for="last">Nom</label><input id="last" value="Doe" autocomplete="off"></div>
-      <div class="full"><label for="line1">Adresse</label><input id="line1" value="1 rue de la Paix" autocomplete="off"></div>
-      <div><label for="postal">Code postal</label><input id="postal" value="75002" autocomplete="off"></div>
-      <div><label for="city">Ville</label><input id="city" value="Paris" autocomplete="off"></div>
-      <div><label for="country">Pays <span class="hint">(ISO 3166)</span></label><input id="country" value="FR" maxlength="2"></div>
+      <div><label for="order">Order reference</label><input id="order" value="ORD-42"></div>
+      <div><label for="email">Email</label><input id="email" type="email" value="jane.doe@example.com"></div>
+      <div><label for="first">First name</label><input id="first" value="Jane" autocomplete="off"></div>
+      <div><label for="last">Last name</label><input id="last" value="Doe" autocomplete="off"></div>
+      <div class="full"><label for="line1">Address</label><input id="line1" value="1 rue de la Paix" autocomplete="off"></div>
+      <div><label for="postal">Postcode</label><input id="postal" value="75002" autocomplete="off"></div>
+      <div><label for="city">City</label><input id="city" value="Paris" autocomplete="off"></div>
+      <div><label for="country">Country <span class="hint">(ISO 3166)</span></label><input id="country" value="FR" maxlength="2"></div>
     </div>
 
     <div class="actions">
-      <button type="submit" id="pay">Autoriser le paiement</button>
+      <button type="submit" id="pay">Authorize payment</button>
     </div>
     <p class="small muted" id="form-error" role="alert"></p>
   </form>
@@ -75,7 +75,7 @@
   <section class="card result" id="summary" hidden aria-live="polite"></section>
 
   <section class="card" hidden>
-    <h2>Journal des échanges</h2>
+    <h2>Exchange log</h2>
     <div id="log"></div>
   </section>
 </main>
@@ -94,7 +94,7 @@
 
   const updatePreview = () => {
     const minor = Demo.parseMinor($("amount").value);
-    $("amount-preview").textContent = minor === null ? "Entier positif attendu (ex. 4990 = 49,90 €)"
+    $("amount-preview").textContent = minor === null ? "Positive integer expected (e.g. 4990 = €49.90)"
       : "= " + Demo.formatMinor(minor, $("currency").value);
   };
   $("amount").addEventListener("input", updatePreview);
@@ -106,10 +106,10 @@
     $("form-error").textContent = "";
     const s = Demo.settings.get();
     const amount = Demo.parseMinor($("amount").value);
-    if (amount === null) { $("form-error").textContent = "Montant invalide : entier positif en unités mineures."; return; }
+    if (amount === null) { $("form-error").textContent = "Invalid amount: positive integer in minor units."; return; }
     const key = idem.value.trim();
     if (!/^[A-Za-z0-9._:-]{8,128}$/.test(key)) {
-      $("form-error").textContent = "Idempotency-Key : 8 à 128 caractères parmi A-Z a-z 0-9 . _ : -";
+      $("form-error").textContent = "Idempotency-Key: 8 to 128 characters from A-Z a-z 0-9 . _ : -";
       return;
     }
 
@@ -134,7 +134,7 @@
         body: { amount_minor: amount, currency: $("currency").value, psp_token: $("token").value,
           encrypted_consumer_payload: encrypted, payload_key_id: s.payloadKeyId },
       });
-      Demo.renderExchange($("log"), "Autorisation", r);
+      Demo.renderExchange($("log"), "Authorization", r);
       renderSummary(r);
       if (r.ok && r.body && r.body.payment_id) {
         Demo.payments.upsert(r.body);
@@ -149,23 +149,23 @@
     box.replaceChildren();
     box.className = "card result " + (r.ok ? "ok" : "err");
     if (!r.ok || !r.body || !r.body.payment_id) {
-      box.append(el("h2", { text: r.networkError ? "Erreur réseau" : "Erreur " + r.status }),
-        el("p", { text: r.networkError || (r.body && (r.body.detail || r.body.title)) || "Réponse inattendue." }),
-        el("p", { class: "small muted", text: "Détail complet dans le journal ci-dessous." }));
+      box.append(el("h2", { text: r.networkError ? "Network error" : "Error " + r.status }),
+        el("p", { text: r.networkError || (r.body && (r.body.detail || r.body.title)) || "Unexpected response." }),
+        el("p", { class: "small muted", text: "Full details in the log below." }));
       return;
     }
     const p = r.body;
     const replayed = r.headers["Idempotent-Replayed"] === "true";
     box.append(
-      el("h2", {}, "Paiement ", el("span", { class: "badge " + p.status, text: p.status }),
-        replayed ? el("span", { class: "small muted", text: "  (rejeu idempotent, HTTP 200)" }) : null),
+      el("h2", {}, "Payment ", el("span", { class: "badge " + p.status, text: p.status }),
+        replayed ? el("span", { class: "small muted", text: "  (idempotent replay, HTTP 200)" }) : null),
       el("dl", { class: "kv" },
         el("dt", { text: "payment_id" }), el("dd", {}, el("code", { text: p.payment_id })),
-        el("dt", { text: "Montant" }), el("dd", { text: Demo.formatMinor(p.amount_minor, p.currency) }),
+        el("dt", { text: "Amount" }), el("dd", { text: Demo.formatMinor(p.amount_minor, p.currency) }),
         el("dt", { text: "PSP" }), el("dd", { text: (p.psp_code || "—") + " · " + (p.psp_reference || "—") }),
         p.failure_code ? [el("dt", { text: "failure_code" }), el("dd", { text: p.failure_code })] : null),
       el("div", { class: "actions" },
-        el("a", { class: "btn", href: "backoffice.html#" + p.payment_id, text: "Ouvrir dans le back-office →" })));
+        el("a", { class: "btn", href: "backoffice.html#" + p.payment_id, text: "Open in the back office →" })));
   }
 })();
 </script>

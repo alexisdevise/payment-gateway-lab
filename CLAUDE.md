@@ -1,7 +1,7 @@
 # CLAUDE.md - Architecture & Security Guardrails
 
 ## Context
-This repository (`payment-gateway-lab`) is a lab for try transitioning from .NET/Azure to Java 21 / Spring Boot / Kubernetes / Helm / Terraform).
+This repository (`payment-gateway-lab`) is a lab for moving from .NET / Azure to Java 21, Spring Boot, Kubernetes, Helm and Terraform.
 
 ## Strict Architectural Rules
 - **Hexagonal Architecture (Ports & Adapters):**

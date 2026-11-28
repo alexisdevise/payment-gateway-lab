@@ -1,12 +1,12 @@
 # payment-gateway-lab
 
 Zero-trust **Payment Proxy API** in **Java 21 / Spring Boot 3.4**, **hexagonal architecture**, PostgreSQL + Flyway,
-designed to run on **Kubernetes** (`kind`).
+running on **Kubernetes**: `kind` locally, AKS on Azure (Helm chart + Terraform).
 
-> **Why this repo.** After 8 years designing payment and SaaS backends on .NET / Azure, I am putting the
-> Java / Spring / cloud-native stack back into practice on a domain I know well: multi-PSP orchestration,
-> idempotency, state machines and PII/PCI data isolation. It is a learning project, built in the open: the
-> history (small PRs, ADRs, [AI log](./AI.md)) is part of the deliverable.
+> **Why this repo.** After 8 years designing payment and SaaS backends on .NET / Azure, I am getting back into
+> the Java / Spring / cloud-native stack on a domain I know well: multi-PSP orchestration, idempotency, state
+> machines and PII/PCI data isolation. It is a learning project built in the open: the history (small PRs, ADRs,
+> [AI log](./AI.md)) is part of the deliverable.
 
 ---
 
@@ -25,7 +25,7 @@ designed to run on **Kubernetes** (`kind`).
   card token and an AES-256-GCM encrypted payload (customer, billing, order ref). `payment_db` stores the
   ciphertext as-is; it is decrypted **in memory, only inside the PSP connector**, to build the PSP request.
   → [ADR-0002](./docs/adr/0002-zero-trust-consumer-data.md)
-- **No card data.** Only PSP tokens. Anything that looks like a PAN is rejected at the door.
+- **No card data.** Only PSP tokens. Anything that looks like a PAN is rejected at the API boundary.
 - **The payment API owns PSP contracts and routing.** Consumers never choose or talk to a PSP.
 - **Two channels, isolated.** `ECOMMERCE` can only authorize/read; `MERCHANT_BO` can only capture/void/refund/read.
   The merchant scope comes from the API key, never from the body; other merchants' payments answer 404.
@@ -57,19 +57,31 @@ com.alexis.payment
 
 ## Run it locally
 
-Local secrets (DB password, AES payload key, SHA-256 of the consumer API keys) live in a git-ignored `.env`. Create it once from the template:
+Local secrets (DB password, AES payload key, SHA-256 of the consumer API keys) live in a git-ignored `.env`.
+Create it once from the template:
 
 ```bash
 cp .env.example .env                                   # Windows: copy .env.example .env
 ```
 
-It feeds docker compose, the kind deployment (`launchK8s.cmd` turns it into the `payment-secrets` K8s Secret)
-and IDE / Maven runs of the `local` profile. The app refuses to start if a secret is missing.
+It feeds docker compose, the kind deployment (the launch scripts turn it into the `payment-secrets` Secret) and
+IDE / Maven runs of the `local` profile. The app refuses to start if a secret is missing. The values in
+`.env.example` are public demo values, allowlisted for secret scanners in [`.gitleaks.toml`](./.gitleaks.toml).
 
 **Everything in Docker** (only Docker needed):
 
 ```bash
 docker compose up -d --build                           # PostgreSQL 16 + the API on :8080 (profile local)
+scripts/up.sh                                          # same, then follows the app logs (Windows: scripts\launch.cmd)
+```
+
+**On Kubernetes** (Docker Desktop with its kind cluster): builds the image, imports it into every node, installs
+metrics-server, creates the namespace and the Secret from `.env`, applies
+[`deploy/k8s/k8s-local.yml`](./deploy/k8s/k8s-local.yml) (PostgreSQL StatefulSet, 3 to 6 app pods behind an HPA,
+PDB, NetworkPolicies) and waits for the rollouts:
+
+```bash
+scripts/k8s-up.sh                                      # Windows: scripts\launchK8s.cmd; API on http://localhost:8080
 ```
 
 **Or the API from your IDE / Maven** (JDK 21 + Docker):
@@ -82,7 +94,8 @@ docker compose up -d postgres                          # PostgreSQL 16 (payment_
 The image is a multi-stage build (JDK to build, JRE to run), layered jar, non-root user, heap sized from the
 container memory limit, healthcheck on `/actuator/health/readiness`.
 
-The `local` profile holds **dev-only** keys (public on purpose, never used elsewhere) and seeds a demo PSP contract.
+The `local` profile uses those **dev-only** keys (public on purpose, never used elsewhere) and seeds a demo PSP
+contract.
 
 ```bash
 KEY=order-$(date +%s)
@@ -107,8 +120,8 @@ Sandbox PSP behaviour: token `tok_sandbox_decline` → `FAILED / card_declined`;
 
 Two plain HTML/JS pages in [`tools/demo/`](./tools/demo) play the consumer apps: a **checkout** (`ECOMMERCE`) that
 encrypts the consumer payload in the browser with WebCrypto (same format and AAD as `tools/EncryptPayload.java`) and
-authorizes, and a **merchant back-office** (`MERCHANT_BO`) that captures, voids and refunds. They are not in the jar
-nor the image (`tools/` is in `.dockerignore`). Serve them with the JDK's static server, on the port the `local`
+authorizes, and a **merchant back-office** (`MERCHANT_BO`) that captures, voids and refunds. They are in neither
+the jar nor the image (`tools/` is in `.dockerignore`). Serve them with the JDK's static server, on the port the `local`
 profile allows for CORS (`payment.dev-cors.allowed-origins`: `http://localhost:5500`, `http://127.0.0.1:5500`):
 
 ```bash
@@ -129,11 +142,12 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 
 | Test | What it proves |
 |---|---|
-| `PaymentTransactionTest` | state machine, amounts, partial capture/refund, PAN guard |
+| `PaymentTransactionTest` | state machine, amounts, partial capture/refund, one pending follow-up at a time, PAN guard |
 | `AesGcmPayloadCipherTest` | round trip, fresh IV, tamper detection, AAD binding, key rotation |
-| `PaymentServiceTest` | idempotent replay, key reuse conflict, PSP timeout + retry, lost insert race, optimistic lock |
+| `PaymentServiceTest` | idempotent replay, key reuse conflict, PSP timeout + resumed retry, concurrent follow-up refused before the PSP, lost insert race, optimistic lock |
 | `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit) |
-| `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, channel isolation, **raw DB row contains no customer data** |
+| `MigrateOnlyApplicationTest`, `AzureEntraAuthenticationTest` | migrate-only mode used by the Helm migration Job; passwordless (Entra token) login to PostgreSQL |
+| `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, channel isolation, **raw DB row contains no customer data** |
 
 ## Roadmap
 
@@ -144,10 +158,13 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 - [x] Multi-stage `Dockerfile`, app service in `docker-compose.yml`
 - [x] Kubernetes manifests on `kind` (Deployment, Service, ConfigMap, Secret, probes, limits)
 - [ ] Observability: Micrometer business metrics, Prometheus, Grafana dashboard, alert rules (logs are already ECS JSON)
-- [ ] GitHub Actions: build, tests, image, deploy to kind
+- [x] GitHub Actions: Maven verify, Helm chart checks, Terraform fmt / validate / test / plan / apply, gitleaks history scan
+- [ ] CI image build, push to ACR and deployment
 - [ ] SQL performance: 1M+ rows, merchant reporting queries, index + `EXPLAIN ANALYZE` before/after
-- [ ] Reconciliation job for stale `INITIATED` payments; outbox for back-office operations
-- [ ] Helm chart, then ArgoCD; Terraform
+- [ ] Reconciliation job for stale `INITIATED` payments and unresolved pending follow-ups; outbox for back-office operations
+- [x] Helm chart ([`deploy/helm/payment-app`](./deploy/helm/payment-app)) and Terraform for Azure: AKS, PostgreSQL,
+  Key Vault, ACR ([`deploy/terraform`](./deploy/terraform), [ADR-0006](./docs/adr/0006-azure-target-infrastructure.md))
+- [ ] ArgoCD
 
 ## How it is built: multi-agent review loop → [ADR-0005](./docs/adr/0005-multi-agent-review-loop.md)
 

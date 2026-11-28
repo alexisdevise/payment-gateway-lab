@@ -1,4 +1,4 @@
-# Values come from .env (git-ignored, read automatically by compose). Start from: copy .env.example .env
+# Values come from .env (git-ignored, read automatically by compose). Start from: cp .env.example .env
 # ":?" makes compose stop with a clear message if a variable is missing, instead of starting with an empty secret.
 services:
   postgres:
