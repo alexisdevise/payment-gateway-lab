@@ -127,8 +127,8 @@ auth (as Azure does for Entra tokens), a role whose password is a fake token, an
 in through the plugin property `azure.tokenCredentialProviderClassName` (an interface from an `implementation`
 package, i.e. internal to the library): the plugin does send the token as the password, with the Azure Postgres
 scope, another token is rejected, and the `azure` profile starts without any `DB_PASSWORD`.
-`AzureIdentityHttpStackTest` checks that the `azure-identity` HTTP stack (Netty) works with the versions imposed by
-the Spring Boot BOM. Postgres role: `deploy/terraform/sql/002-app-entra-principal.sql`.
+`AzureIdentityHttpStackTest` checks that the `azure-identity` HTTP stack is the JDK `java.net.http` client
+(`azure-core-http-jdk-httpclient`, the only `HttpClientProvider` on the classpath; Netty is excluded) and that it works. Postgres role: `deploy/terraform/sql/002-app-entra-principal.sql`.
 
 ## Flyway migrations
 

@@ -135,10 +135,11 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
     would capture and replay it until its `exp`.
   - The Flyway history is revoked from `payment_app` by an `afterMigrate` callback run by the migrator (table owner)
     on every migration, so it no longer depends on the order of the SQL scripts and the first install.
-  - − Netty / Reactor Netty are managed by the Spring Boot BOM (4.1.x), not by the Azure SDK: the 4.2-only modules
-    (HTTP/3, QUIC, `netty-codec-base`), the BoringSSL native library and the MSAL cache persistence (JNA) are
-    excluded, so the classpath has a single Netty line and Netty uses the JDK SSL engine.
-    `AzureIdentityHttpStackTest` checks that the HTTP stack works, not every code path. The local test hook
+  - azure-identity calls Entra ID through the JDK `java.net.http` client (`azure-core-http-jdk-httpclient`):
+    `azure-core-http-netty` is excluded, so no Netty / Reactor Netty (no version mix with the Spring Boot BOM, no
+    native library); the MSAL cache persistence (JNA) is excluded too. `azure-core-http-jdk-httpclient` must stay
+    aligned on the `azure-core` version of azure-identity. `AzureIdentityHttpStackTest` checks that it is the only
+    `HttpClientProvider` and that the HTTP stack works, not every code path. The local test hook
     (`TokenCredentialProvider`) is an internal API of the library and may change on upgrade.
   - − Token replay window: a captured token stays valid until its own `exp` (Workload Identity tokens may last up to
     about 24 h; to be measured, `exp - iat`, at the first deployment), whatever Hikari `maxLifetime` is.
@@ -180,7 +181,6 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
 - Tenant Restrictions v2 for the cluster egress to `login.microsoftonline.com`.
 - Entra admin group: role-assignable group, membership through PIM (just-in-time), access reviews.
 - Separate vault for the migrator password (`DB-MIGRATOR-*`), so that the ESO identity of the app no longer reads it.
-- `azure-core-http-jdk-httpclient` instead of Netty for azure-identity (one less HTTP stack; new artifact).
 - Migrator in Entra ID too (identity dedicated to the migrations Job, same pattern), then
   `password_auth_enabled = false` on the server: removes the last application password and lets
   `PG-ADMIN-PASSWORD` leave Terraform. `pgadmin` then stays only as a break-glass account (password auth turned
