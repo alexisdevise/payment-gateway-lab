@@ -149,8 +149,31 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 - [ ] Reconciliation job for stale `INITIATED` payments; outbox for back-office operations
 - [ ] Helm chart, then ArgoCD; Terraform
 
+## How it is built: multi-agent review loop → [ADR-0005](./docs/adr/0005-multi-agent-review-loop.md)
+
+The infrastructure and delivery layers (Terraform, Helm, CI) are written with Claude Code, but never checked by the
+agent that wrote them. Each batch goes through a loop of three subagents, defined in [`.claude/agents/`](./.claude/agents/):
+
+| Agent | Access | Looks for |
+|---|---|---|
+| [`worker`](./.claude/agents/worker.md) | read / write | Implements the batch, runs `fmt`, `validate`, `terraform test`, `helm lint`. Keeps its context across rounds. |
+| [`reviewer`](./.claude/agents/reviewer.md) | read-only | What would actually break: `plan` / `apply`, `helm install` / `upgrade`, a CI run; tests that do not assert what they claim; name mismatches across layers. |
+| [`security-architect`](./.claude/agents/security-architect.md) | read-only | Secrets exposure, least privilege (Key Vault, AKS RBAC, OIDC), network exposure and egress, pod hardening, CI supply chain, PCI-DSS gaps. |
+
+1. The worker delivers the batch.
+2. Reviewer and security architect review it **in parallel**, starting fresh each round, and rate each finding
+   blocking, important or minor.
+3. The main session (orchestrator) merges the reports and rejects false positives; the worker fixes blocking and
+   important findings.
+4. Exit after a round with no blocking finding, or after **3 rounds**: whatever is still blocking goes to the human.
+
+No agent commits, pushes or installs tools. The orchestrator re-runs the checks and reads the diff, and the human
+reviews and commits. The reviewers are the same model family as the worker: this complements human review, it does
+not replace it.
+
 ## Engineering log
 
 - [`CLAUDE.md`](./CLAUDE.md) — rules given to the AI agent.
+- [`.claude/agents/`](./.claude/agents/) — the worker / reviewer / security architect subagents (ADR-0005).
 - [`AI.md`](./AI.md) — what was delegated to AI, what was wrong, how it was verified.
 - [`docs/adr/`](./docs/adr) — architecture decisions and the alternatives rejected.
