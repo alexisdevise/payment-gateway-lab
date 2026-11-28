@@ -8,7 +8,7 @@ spring:
     username: ${DB_USER:${POSTGRES_USER}}
     password: ${DB_PASSWORD:${POSTGRES_PASSWORD}}
   flyway:
-    locations: classpath:db/migration,classpath:db/seed
+    locations: classpath:db/migration,classpath:db/seed,classpath:db/callback
 
 logging:
   structured:

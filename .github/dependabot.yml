@@ -1,0 +1,36 @@
+# Mises à jour proposées par PR : les actions GitHub (épinglées par SHA) et les providers Terraform.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: terraform
+    directories:
+      - /deploy/terraform/bootstrap
+      - /deploy/terraform/envs/dev
+      - /deploy/terraform/envs/prod
+    schedule:
+      interval: weekly
+
+  # Image de base du Dockerfile racine (JDK / JRE).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]
+
+  # Dépendances Maven du pom.xml racine (Spring Boot, Testcontainers...).
+  - package-ecosystem: maven
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      maven:
+        patterns: ["*"]

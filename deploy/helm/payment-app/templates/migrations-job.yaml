@@ -1,0 +1,298 @@
+{{- include "payment-app.guards" . }}
+{{- if .Values.migrations.job.enabled }}
+{{- /*
+Mode Job : tout ce dont le Job a besoin est un hook Helm pre-install,pre-upgrade, créé AVANT lui (poids -10 / -5)
+et donc avant les ressources ordinaires de la release (ServiceAccount et SecretStore de l'appli compris). Ainsi le
+Job tourne aussi bien au premier install qu'au passage du mode 1 au mode 2 sur une release existante.
+Nettoyage : les objets qui portent les identifiants du migrateur (ExternalSecret, donc le Secret qu'il possède,
+SecretStore et ServiceAccount d'External Secrets) ont aussi "hook-succeeded" : supprimés après le passage. Helm ne
+supprime les hooks "hook-succeeded" qu'une fois TOUS les hooks de la phase réussis (Job compris) : à confirmer sur
+un vrai cluster. Après un échec, ils restent (et "helm uninstall" ne suit pas les hooks) : nettoyage manuel par le
+label app.kubernetes.io/component=migrations.
+*/}}
+{{- $hookPre := "pre-install,pre-upgrade" }}
+# ServiceAccount utilisé par External Secrets pour lire Key Vault au nom des migrations (Workload Identity :
+# identité ESO, identité fédérée "payment-migrations-eso" créée par Terraform). Aucun pod ne tourne avec.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: payment-migrations-eso
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
+    app.kubernetes.io/component: migrations
+  annotations:
+    helm.sh/hook: {{ $hookPre }}
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+    azure.workload.identity/client-id: {{ required "secrets.externalSecrets.workloadIdentity.clientId est requis" .Values.secrets.externalSecrets.workloadIdentity.clientId | quote }}
+    {{- with (.Values.secrets.externalSecrets.workloadIdentity.tenantId | default .Values.serviceAccount.workloadIdentity.tenantId) }}
+    azure.workload.identity/tenant-id: {{ . | quote }}
+    {{- end }}
+automountServiceAccountToken: false
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: payment-keyvault-migrations
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
+    app.kubernetes.io/component: migrations
+  annotations:
+    helm.sh/hook: {{ $hookPre }}
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  provider:
+    azurekv:
+      authType: WorkloadIdentity
+      vaultUrl: {{ required "secrets.externalSecrets.vaultUrl est requis" .Values.secrets.externalSecrets.vaultUrl | quote }}
+      serviceAccountRef:
+        name: payment-migrations-eso
+---
+# Identifiants du rôle payment_migrator, dans un Secret à part que SEUL le Job de migration monte.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: payment-migrator-secrets
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
+    app.kubernetes.io/component: migrations
+  annotations:
+    helm.sh/hook: {{ $hookPre }}
+    helm.sh/hook-weight: "-5" # après le SecretStore (-10)
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  refreshInterval: {{ .Values.secrets.externalSecrets.refreshInterval }}
+  secretStoreRef:
+    kind: SecretStore
+    name: payment-keyvault-migrations
+  target:
+    name: payment-migrator-secrets
+    creationPolicy: Owner
+  data:
+    - secretKey: DB_MIGRATOR_USER
+      remoteRef:
+        key: {{ .Values.secrets.externalSecrets.migratorKeys.user }}
+    - secretKey: DB_MIGRATOR_PASSWORD
+      remoteRef:
+        key: {{ .Values.secrets.externalSecrets.migratorKeys.password }}
+---
+# ServiceAccount du Job : sans Workload Identity, sans token Kubernetes. Il ne parle qu'à Postgres.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: payment-migrations
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
+    app.kubernetes.io/component: migrations
+  annotations:
+    helm.sh/hook: {{ $hookPre }}
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+automountServiceAccountToken: false
+{{- if .Values.networkPolicy.enabled }}
+---
+# Le Job n'accepte aucune connexion entrante et ne sort que vers le DNS et Postgres. Hook lui aussi : il doit
+# exister avant le Job quand le namespace est en refus par défaut.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: payment-migrations
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
+    app.kubernetes.io/component: migrations
+  annotations:
+    helm.sh/hook: {{ $hookPre }}
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: payment-migrations
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    {{- if not .Values.networkPolicy.egress.fqdn.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    - to:
+        {{- if .Values.networkPolicy.egress.postgres.cidr }}
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.egress.postgres.cidr }}
+        {{- else }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.egress.postgres.port }}
+{{- if .Values.networkPolicy.egress.fqdn.enabled }}
+---
+# DNS du Job par le proxy DNS de Cilium, limité à l'hôte Postgres et aux noms du cluster (le Job détient les
+# identifiants DDL : pas d'exfiltration par DNS). Aucun HTTPS sortant : le Job ne parle qu'à Postgres.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: payment-migrations-dns
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
+    app.kubernetes.io/component: migrations
+  annotations:
+    helm.sh/hook: {{ $hookPre }}
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  description: "payment-migrations : DNS limité à Postgres et au cluster"
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: payment-migrations
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              {{- include "payment-app.dnsRulesBlock" (dict "root" . "psp" false) | nindent 14 }}
+{{- end }}
+{{- end }}
+---
+# Job Flyway : pre-install et pre-upgrade, le schéma est migré AVANT que l'appli (nouvelle version) ne démarre.
+# Délai de synchronisation d'External Secrets : tant que le Secret n'existe pas, le pod reste en
+# CreateContainerConfigError, ce qui ne compte pas comme un échec ; activeDeadlineSeconds borne l'attente totale.
+# Lancer helm avec un --timeout supérieur à activeDeadlineSeconds (ex. --timeout 20m).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: payment-migrations
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
+    app.kubernetes.io/component: migrations
+  annotations:
+    helm.sh/hook: {{ $hookPre }}
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.migrations.job.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.job.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: payment-migrations
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/part-of: payment-gateway-lab
+    spec:
+      restartPolicy: Never
+      serviceAccountName: payment-migrations
+      {{- if and .Values.networkPolicy.enabled .Values.networkPolicy.egress.fqdn.enabled }}
+      # Filtrage FQDN : ndots "1" est OBLIGATOIRE, pas une optimisation. Le proxy DNS de Cilium répond REFUSED à
+      # tout nom non autorisé, et glibc arrête la liste de recherche sur REFUSED. Avec ndots 5 (défaut Kubernetes),
+      # psql-x.postgres.database.azure.com serait d'abord demandé en psql-x...azure.com.payment.svc.cluster.local :
+      # REFUSED, et le vrai nom ne serait jamais résolu. Avec ndots 1, un nom qui contient un point est demandé tel
+      # quel. Seuls marchent : les FQDN autorisés, et les noms courts d'un namespace listé dans clusterDnsNames
+      # ("*.<ns>.svc.cluster.local", le premier domaine de recherche).
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      {{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: flyway
+          image: {{ include "payment-app.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # Configuration lue dans les values de CETTE release (pas dans la ConfigMap de l'appli, qui en
+          # pre-upgrade est encore celle de la release précédente : changer config.dbUrl migrerait l'ancienne base).
+          env:
+            - name: SPRING_PROFILES_ACTIVE
+              value: {{ .Values.config.springProfilesActive | quote }}
+            - name: DB_URL
+              value: {{ include "payment-app.dbUrl" (dict "root" . "app" false) | quote }}
+            - name: AZMON_COLLECT_ENV
+              value: "false"
+            # Mode migrate-only de l'appli (MigrateOnlyApplication) : DataSource + Flyway seulement, sans serveur
+            # web, ni clés, ni consommateurs ; le processus sort avec 0 (schéma à jour) ou 1 (échec).
+            - name: PAYMENT_MIGRATE_ONLY
+              value: "true"
+            - name: SPRING_FLYWAY_ENABLED
+              value: "true"
+            # Identifiants du migrateur en fichiers (DB_USER / DB_PASSWORD), comme pour l'appli.
+            - name: SPRING_CONFIG_IMPORT
+              value: optional:configtree:/run/secrets/payment/
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: secrets
+              mountPath: /run/secrets/payment
+              readOnly: true
+            {{- if .Values.postgres.tls.caConfigMap }}
+            - name: postgres-ca
+              mountPath: /etc/postgres-ca
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml .Values.migrations.job.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: secrets
+          secret:
+            secretName: payment-migrator-secrets
+            defaultMode: {{ .Values.secrets.fileMode }}
+            items:
+              - key: DB_MIGRATOR_USER
+                path: DB_USER
+              - key: DB_MIGRATOR_PASSWORD
+                path: DB_PASSWORD
+        {{- with .Values.postgres.tls.caConfigMap }}
+        - name: postgres-ca
+          configMap:
+            name: {{ . }}
+            items:
+              - key: root.crt
+                path: root.crt
+        {{- end }}
+{{- end }}

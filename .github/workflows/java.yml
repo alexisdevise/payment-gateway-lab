@@ -1,0 +1,39 @@
+# CI Java : compilation, tests unitaires, ArchUnit (règles du CLAUDE.md) et tests d'intégration Testcontainers.
+name: java
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "pom.xml"
+      - ".mvn/**"
+      - "mvnw"
+      - ".github/workflows/java.yml"
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "pom.xml"
+      - ".mvn/**"
+      - "mvnw"
+      - ".github/workflows/java.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04 # Docker disponible : Testcontainers démarre PostgreSQL
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false # pas de jeton GitHub laissé dans .git/config
+
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: mvnw verify
+        run: ./mvnw -B -ntp verify

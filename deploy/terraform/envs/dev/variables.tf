@@ -1,141 +1,66 @@
-variable "workload" {
-  type    = string
-  default = "payment"
-}
-
-variable "environment" {
-  type = string
-
-  validation {
-    condition     = contains(["dev", "staging", "prod"], var.environment)
-    error_message = "environment : dev, staging ou prod."
-  }
-}
-
-variable "location" {
-  type    = string
-  default = "francecentral"
-}
-
-variable "location_short" {
-  type    = string
-  default = "frc"
-}
-
-variable "zones" {
-  description = "Zones de disponibilité utilisées (AKS, NAT, Postgres). [] = non zonal."
-  type        = list(string)
-  default     = []
-}
-
-variable "tags" {
-  type    = map(string)
-  default = {}
-}
-
-variable "log_retention_days" {
-  type    = number
-  default = 30
-}
-
-# --- Réseau ---
-
-variable "vnet_cidr" {
-  description = "CIDR du VNet (/16 attendu : les sous-réseaux sont découpés avec cidrsubnet)."
-  type        = string
-  default     = "10.20.0.0/16"
-
-  validation {
-    condition     = can(cidrhost(var.vnet_cidr, 0)) && endswith(var.vnet_cidr, "/16")
-    error_message = "vnet_cidr : un CIDR /16 valide."
-  }
-}
+# Seules les valeurs qui varient d'une personne / d'une exécution à l'autre restent des variables.
 
 variable "deployer_ip_ranges" {
-  description = "IP publiques du poste ou des runners CI autorisées sur Key Vault (écriture des secrets)."
+  description = "IP publiques du poste ou des runners CI autorisées sur Key Vault, ex. [\"203.0.113.10/32\"]."
   type        = list(string)
   default     = []
+  # Préfixe trop large = pas de filtre (0.0.0.0/0, mais aussi 0.0.0.0/1, ::/0...) : IPv4 < /8 et IPv6 < /32
+  # refusés. Une IP seule (sans "/") est acceptée si elle est bien formée.
+  validation {
+    condition = alltrue([
+      for c in var.deployer_ip_ranges : strcontains(c, "/")
+      ? can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]), -1) >= (strcontains(c, ":") ? 32 : 8)
+      : can(cidrhost("${c}/${strcontains(c, ":") ? 128 : 32}", 0))
+    ])
+    error_message = "Plage IP refusée : CIDR mal formé, ou préfixe trop large (IPv4 < /8, IPv6 < /32)."
+  }
 }
 
-# --- AKS ---
+variable "aks_api_server_authorized_ip_ranges" {
+  description = "IP autorisées sur l'API server AKS de dev (poste, runners), ex. [\"203.0.113.10/32\"]. Obligatoire."
+  type        = list(string)
+  # Préfixe trop large = pas de filtre (0.0.0.0/0, mais aussi 0.0.0.0/1, ::/0...) : IPv4 < /8 et IPv6 < /32
+  # refusés. Une IP seule (sans "/") est acceptée si elle est bien formée.
+  validation {
+    condition = alltrue([
+      for c in var.aks_api_server_authorized_ip_ranges : strcontains(c, "/")
+      ? can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]), -1) >= (strcontains(c, ":") ? 32 : 8)
+      : can(cidrhost("${c}/${strcontains(c, ":") ? 128 : 32}", 0))
+    ])
+    error_message = "Plage IP refusée : CIDR mal formé, ou préfixe trop large (IPv4 < /8, IPv6 < /32)."
+  }
 
-variable "kubernetes_version" {
-  type    = string
-  default = null
-}
-
-variable "aks_sku_tier" {
-  type    = string
-  default = "Free"
-}
-
-variable "aks_private_cluster_enabled" {
-  type    = bool
-  default = false
-}
-
-variable "aks_system_node_pool" {
-  type = object({
-    vm_size   = string
-    min_count = number
-    max_count = number
-  })
-}
-
-variable "aks_apps_node_pool" {
-  type = object({
-    vm_size   = string
-    min_count = number
-    max_count = number
-  })
-}
-
-# --- ACR ---
-
-variable "acr_sku" {
-  type    = string
-  default = "Basic"
-}
-
-# --- Key Vault ---
-
-variable "key_vault_soft_delete_retention_days" {
-  type    = number
-  default = 90
-}
-
-# --- PostgreSQL ---
-
-variable "postgres_sku_name" {
-  type    = string
-  default = "B_Standard_B1ms"
-}
-
-variable "postgres_high_availability" {
-  type    = bool
-  default = false
-}
-
-variable "postgres_backup_retention_days" {
-  type    = number
-  default = 7
-}
-
-variable "postgres_geo_redundant_backup" {
-  type    = bool
-  default = false
+  validation {
+    condition     = length(var.aks_api_server_authorized_ip_ranges) > 0
+    error_message = "Dev : cluster public, au moins une IP autorisée sur l'API server est obligatoire."
+  }
 }
 
 variable "postgres_password_version" {
-  description = "Incrémenter pour faire tourner le mot de passe admin (Postgres + secret Key Vault)."
+  description = "Incrémenter pour faire tourner le mot de passe admin Postgres."
   type        = number
   default     = 1
 }
 
-variable "postgres_entra_administrators" {
-  type = map(object({
-    object_id      = string
-    principal_type = string
-  }))
-  default = {}
+variable "key_vault_secrets_officer_principal_id" {
+  description = "Object id de l'identité d'apply de cet environnement (CI : TF_VAR_key_vault_secrets_officer_principal_id)."
+  type        = string
+}
+
+variable "aks_cluster_admin_group_object_id" {
+  description = "Groupe Entra plateforme, administrateur du cluster AKS (CI : TF_VAR_aks_cluster_admin_group_object_id)."
+  type        = string
+}
+
+variable "aks_namespace_deployer_principal_id" {
+  description = "Identité CI qui déploie le chart, admin du seul namespace payment (CI : TF_VAR_aks_namespace_deployer_principal_id)."
+  type        = string
+}
+
+variable "postgres_entra_admin_group" {
+  description = "Groupe Entra administrateur de Postgres : { display_name, object_id } (CI : TF_VAR_postgres_entra_admin_group, JSON)."
+  type = object({
+    display_name = string
+    object_id    = string
+  })
 }

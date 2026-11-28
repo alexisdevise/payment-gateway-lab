@@ -1,32 +1,53 @@
-# Le contrat entre Terraform (le socle) et Helm (l'appli) : ces valeurs alimentent les values du chart.
-# Aucun secret ici : les secrets passent par Key Vault + External Secrets, jamais par un output.
-
-output "aks_name" {
-  value = module.aks.name
-}
+# Contrat Terraform -> Helm : voir deploy/helm/payment-app/values-azure-dev.yaml. Aucun secret ici.
 
 output "resource_group_name" {
-  value = azurerm_resource_group.this.name
+  value = module.payment.resource_group_name
+}
+
+output "aks_name" {
+  value = module.payment.aks_name
 }
 
 output "acr_login_server" {
-  value = module.acr.login_server
+  value = module.payment.acr_login_server
 }
 
 output "key_vault_uri" {
-  value = module.keyvault.vault_uri
+  value = module.payment.key_vault_uri
 }
 
 output "db_url" {
-  value = module.postgres.jdbc_url
+  value = module.payment.db_url
 }
 
-output "workload_identity_client_id" {
-  description = "Annotation azure.workload.identity/client-id du ServiceAccount payment/payment-app."
-  value       = azurerm_user_assigned_identity.payment_app.client_id
+output "app_identity_client_id" {
+  value = module.payment.app_identity_client_id
+}
+
+output "app_identity_name" {
+  value = module.payment.app_identity_name
+}
+
+output "app_identity_principal_id" {
+  value = module.payment.app_identity_principal_id
+}
+
+output "eso_identity_client_id" {
+  value = module.payment.eso_identity_client_id
 }
 
 output "egress_public_ip" {
-  description = "IP sortante fixe à donner aux PSP."
-  value       = module.network.nat_public_ip
+  value = module.payment.egress_public_ip
+}
+
+output "tenant_id" {
+  value = module.payment.tenant_id
+}
+
+output "posture" {
+  value = module.payment.posture
+}
+
+output "key_vault_admin_uri" {
+  value = module.payment.key_vault_admin_uri
 }

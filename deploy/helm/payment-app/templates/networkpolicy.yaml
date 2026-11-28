@@ -1,0 +1,102 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+{{- if $np.defaultDeny }}
+# Zéro confiance : tout trafic entrant et sortant est refusé dans le namespace, sauf ce qui est autorisé ensuite.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: payment-app
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "payment-app.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  # Entrée : 8080 uniquement (l'authentification se fait par API key), depuis l'ingress controller si précisé.
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+      {{- with $np.ingress.fromNamespaces }}
+      from:
+        {{- range . }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+      {{- end }}
+    {{- with $np.ingress.monitoringNamespaces }}
+    # Actuator : uniquement depuis le monitoring (les probes du kubelet ne passent pas par les NetworkPolicy).
+    - ports:
+        - protocol: TCP
+          port: {{ $.Values.management.port }}
+      from:
+        {{- range . }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+    {{- end }}
+  # Sortie : DNS, Postgres, HTTPS vers Internet (PSP). Pas besoin de Key Vault : c'est External Secrets qui le lit.
+  # Avec egress.fqdn.enabled, le HTTPS sortant n'est autorisé QUE par la CiliumNetworkPolicy (FQDN des PSP) : la
+  # règle ipBlock Internet n'est pas rendue (les politiques s'additionnent, elle annulerait le filtrage par nom).
+  # Pour la même raison, le DNS n'y est plus autorisé : une autorisation L4 du port 53 rendrait toutes les requêtes
+  # DNS permises malgré la liste rules.dns de la CiliumNetworkPolicy (qui autorise alors seule le DNS).
+  egress:
+    {{- if not $np.egress.fqdn.enabled }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    - to:
+        {{- if $np.egress.postgres.cidr }}
+        - ipBlock:
+            cidr: {{ $np.egress.postgres.cidr }}
+        {{- else }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $np.egress.postgres.port }}
+    {{- if and $np.egress.https.enabled (not $np.egress.fqdn.enabled) }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            {{- with $np.egress.https.exceptCidrs }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+{{- end }}

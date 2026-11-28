@@ -7,7 +7,12 @@ output "subnet_ids" {
   value       = { for k, s in azurerm_subnet.this : k => s.id }
   # Un consommateur (AKS en outboundType NAT) ne doit voir l'id qu'une fois la NAT Gateway associée :
   # sinon AKS pourrait être créé avant, et sa création échoue.
-  depends_on = [azurerm_subnet_nat_gateway_association.this]
+  depends_on = [azurerm_subnet_nat_gateway_association.this, azurerm_subnet_network_security_group_association.this]
+}
+
+output "subnet_address_prefixes" {
+  description = "Plan d'adressage, par clé (connu dès le plan : utile aux tests et à la doc)."
+  value       = { for k, s in azurerm_subnet.this : k => s.address_prefixes }
 }
 
 output "private_dns_zone_ids" {

@@ -1,0 +1,401 @@
+# CI/CD Terraform de deploy/terraform.
+#
+#  - PR   : contrôles statiques sans Azure, puis plan DEV seulement (identité de lecture, sans verrou), commenté
+#           sur la PR par un job séparé qui ne lance pas Terraform.
+#  - main : plan-dev -> apply-dev, puis plan-prod -> apply-prod. Le plan prod est relu (résumé du job) AVANT
+#           l'approbation de l'environnement "prod", et c'est exactement ce plan-là qui est appliqué.
+#
+# Authentification Azure par OIDC (identités fédérées, aucun secret client). Identités et rôles : README.md de
+# deploy/terraform, sections « Identités CI » et « Environnements GitHub ». Variables GitHub (ce ne sont que des id) :
+#   dépôt : AZURE_TENANT_ID, DEV_PR_CLIENT_ID, DEV_SUBSCRIPTION_ID, TFSTATE_RESOURCE_GROUP, TFSTATE_STORAGE_ACCOUNT,
+#           DEV_KV_OFFICER_PRINCIPAL_ID, PROD_KV_OFFICER_PRINCIPAL_ID (une seule source par env, lue par tous ses jobs),
+#           PROD_RUNNER_LABEL (runners ÉPHÉMÈRES / JIT, groupe restreint à ce dépôt et à ce workflow sur main),
+#           PROD_RUNNER_CIDRS (JSON, ex. ["10.50.0.0/26"]), DEV_AKS_AUTHORIZED_IP_RANGES (JSON, API server AKS dev)
+#   environnements dev-plan / dev / prod-plan / prod : AZURE_CLIENT_ID, AZURE_SUBSCRIPTION_ID
+# Aucun secret GitHub, ni au niveau dépôt ni au niveau environnement.
+
+name: terraform
+
+on:
+  pull_request:
+    paths:
+      - "deploy/terraform/**"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches: [main]
+    paths:
+      - "deploy/terraform/**"
+      - ".github/workflows/terraform.yml"
+
+# Moindre privilège par défaut ; chaque job n'ajoute que ce dont il a besoin.
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: "1.17.2"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_ROOT: deploy/terraform
+
+jobs:
+  # --- 1. Contrôles statiques : aucun accès Azure -----------------------------------------------------------------
+  static:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false # pas de jeton GitHub laissé dans .git/config
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform -chdir=$TF_ROOT fmt -check -recursive -diff
+
+      - name: terraform validate + test (providers simulés)
+        run: |
+          set -euo pipefail
+          for dir in bootstrap envs/dev envs/prod stacks/payment modules/*; do
+            echo "::group::$dir"
+            # Les racines (bootstrap, envs) ont un lock file versionné : refus de le modifier en CI.
+            lock=""; [ -f "$TF_ROOT/$dir/.terraform.lock.hcl" ] && lock="-lockfile=readonly"
+            terraform -chdir=$TF_ROOT/$dir init -backend=false $lock
+            terraform -chdir=$TF_ROOT/$dir validate
+            if [ -d "$TF_ROOT/$dir/tests" ]; then terraform -chdir=$TF_ROOT/$dir test; fi
+            echo "::endgroup::"
+          done
+
+      - uses: terraform-linters/setup-tflint@90f302c255ef959cbfb4bd10581afecdb7ece3e6 # v4.1.1
+        with:
+          tflint_version: v0.55.1
+
+      - name: tflint
+        run: |
+          # --config en chemin absolu : avec --recursive, tflint chercherait sinon un .tflint.hcl dans chaque dossier.
+          tflint --init --config="$GITHUB_WORKSPACE/$TF_ROOT/.tflint.hcl"
+          tflint --chdir=$TF_ROOT --recursive --config="$GITHUB_WORKSPACE/$TF_ROOT/.tflint.hcl" --format=compact
+
+      # Exceptions assumées et justifiées dans deploy/terraform/.checkov.yaml ; toute nouvelle alerte casse la CI.
+      # Image lancée directement, épinglée par digest : l'action checkov-action (même épinglée par SHA) référence
+      # l'image par TAG (ghcr.io/bridgecrewio/checkov:3.2.451 dans son action.yml), donc modifiable.
+      - name: checkov
+        run: >
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo" -w /repo
+          ghcr.io/bridgecrewio/checkov:3.2.451@sha256:d626a063018fb5d2605093af8d7e941635757cad876397a73380501e10272093
+          --config-file deploy/terraform/.checkov.yaml
+
+  # --- 2. PR : plan dev en lecture seule ---------------------------------------------------------------------------
+  # Identité dev-pr (sujet pull_request) : Reader sur le RG dev + Storage Blob Data Reader sur tfstate-dev. Aucun
+  # rôle Key Vault ni AKS : du code de PR ne lit aucun secret. Aucune identité prod n'est utilisable depuis une PR.
+  #  -lock=false    : l'identité ne peut pas poser de lease (lecture seule sur le blob).
+  #  -refresh=false : sans rôle sur le plan de données Key Vault, Terraform ne peut pas relire les secrets. Limite :
+  #                   le plan compare le code au state, pas à la réalité ; une dérive (modif. hors Terraform) n'y
+  #                   apparaît pas. Elle apparaîtra au plan-dev de main (identité dev-plan, avec refresh).
+  plan-pr:
+    if: github.event_name == 'pull_request'
+    needs: static
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # émission du token OIDC (sujet repo:<owner>/<repo>:pull_request)
+    concurrency:
+      group: terraform-plan-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.DEV_PR_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.DEV_SUBSCRIPTION_ID }}
+      TF_VAR_key_vault_secrets_officer_principal_id: ${{ vars.DEV_KV_OFFICER_PRINCIPAL_ID }}
+      # Accès AKS (Azure RBAC) : groupe plateforme admin du cluster, identité CI de déploiement du chart (object ids).
+      TF_VAR_aks_cluster_admin_group_object_id: ${{ vars.DEV_AKS_ADMIN_GROUP_OBJECT_ID }}
+      TF_VAR_aks_namespace_deployer_principal_id: ${{ vars.DEV_AKS_DEPLOYER_PRINCIPAL_ID }}
+      TF_VAR_aks_api_server_authorized_ip_ranges: ${{ vars.DEV_AKS_AUTHORIZED_IP_RANGES }} # JSON, obligatoire
+      # Groupe administrateur Entra de Postgres, JSON {"display_name": "...", "object_id": "..."} (pas un secret).
+      TF_VAR_postgres_entra_admin_group: ${{ vars.DEV_PG_ENTRA_ADMIN_GROUP }}
+    defaults:
+      run:
+        working-directory: deploy/terraform/envs/dev
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false # pas de jeton GitHub laissé dans .git/config
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.DEV_PR_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.DEV_SUBSCRIPTION_ID }}
+      - name: terraform init
+        run: >
+          terraform init -lockfile=readonly
+          -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}"
+          -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}"
+          -backend-config="container_name=tfstate-dev"
+      - name: terraform plan
+        id: plan
+        run: |
+          set -o pipefail
+          terraform plan -lock=false -refresh=false -no-color -out=tfplan
+          terraform show -no-color tfplan > plan.txt
+          rm -f tfplan # seul le texte sort du job
+          { echo '## terraform plan — dev'; echo '```'; cat plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: plan-text-dev
+          path: deploy/terraform/envs/dev/plan.txt
+          retention-days: 1
+          if-no-files-found: ignore
+
+  # Commentaire sur la PR : seul job avec pull-requests: write, et il ne lance pas Terraform (ni code de la PR).
+  comment-pr:
+    if: github.event_name == 'pull_request' && always() && needs.plan-pr.result != 'skipped'
+    needs: plan-pr
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: plan-text-dev
+      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        env:
+          PLAN_RESULT: ${{ needs.plan-pr.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- terraform-plan-dev -->';
+            const text = fs.existsSync('plan.txt') ? fs.readFileSync('plan.txt', 'utf8') : '';
+            // Résumé seulement (ligne "Plan: x to add..." ou "No changes"), le plan complet est dans le résumé du job.
+            const summary = (text.match(/^(Plan:.*|No changes\..*)$/m) || ['Plan indisponible'])[0];
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = `${marker}\n### terraform plan — \`dev\` (${process.env.PLAN_RESULT})\n${summary}\n\nPlan complet : [résumé du run](${runUrl}).`;
+            const comments = await github.paginate(github.rest.issues.listComments, { ...context.repo, issue_number: context.issue.number });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+            }
+
+  # --- 3. main : plan puis apply, par environnement -------------------------------------------------------------
+  # Le plan est enregistré (tfplan) et c'est lui qui est appliqué : si le state a bougé entre-temps, Terraform
+  # refuse un plan périmé. -lock=false au plan (identité de lecture), verrou pris par l'apply.
+  plan-dev:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: static
+    runs-on: ubuntu-24.04
+    environment: dev-plan # restreint à main, sans relecteur ; identité dev-plan
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_key_vault_secrets_officer_principal_id: ${{ vars.DEV_KV_OFFICER_PRINCIPAL_ID }}
+      # Accès AKS (Azure RBAC) : groupe plateforme admin du cluster, identité CI de déploiement du chart (object ids).
+      TF_VAR_aks_cluster_admin_group_object_id: ${{ vars.DEV_AKS_ADMIN_GROUP_OBJECT_ID }}
+      TF_VAR_aks_namespace_deployer_principal_id: ${{ vars.DEV_AKS_DEPLOYER_PRINCIPAL_ID }}
+      TF_VAR_aks_api_server_authorized_ip_ranges: ${{ vars.DEV_AKS_AUTHORIZED_IP_RANGES }} # JSON, obligatoire
+      # Groupe administrateur Entra de Postgres, JSON {"display_name": "...", "object_id": "..."} (pas un secret).
+      TF_VAR_postgres_entra_admin_group: ${{ vars.DEV_PG_ENTRA_ADMIN_GROUP }}
+    defaults:
+      run:
+        working-directory: deploy/terraform/envs/dev
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false # pas de jeton GitHub laissé dans .git/config
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - run: >
+          terraform init -lockfile=readonly
+          -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}"
+          -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}"
+          -backend-config="container_name=tfstate-dev"
+      - run: |
+          terraform plan -lock=false -no-color -out=tfplan
+          { echo '## terraform plan — dev'; echo '```'; terraform show -no-color tfplan; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # Le tfplan embarque une copie du state précédent et toutes les valeurs du plan (les attributs write-only et
+      # éphémères en sont absents, mais pas les autres attributs sensibles des ressources). Artefact privé au run,
+      # rétention 1 jour, supprimé du runner en fin de job.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tfplan-dev
+          path: deploy/terraform/envs/dev/tfplan
+          retention-days: 1
+
+  apply-dev:
+    needs: plan-dev
+    runs-on: ubuntu-24.04
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: terraform-apply-dev
+      cancel-in-progress: false # ne jamais interrompre un apply (state verrouillé, infra à moitié faite)
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    defaults:
+      run:
+        working-directory: deploy/terraform/envs/dev
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false # pas de jeton GitHub laissé dans .git/config
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tfplan-dev
+          path: deploy/terraform/envs/dev
+      - run: >
+          terraform init -lockfile=readonly
+          -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}"
+          -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}"
+          -backend-config="container_name=tfstate-dev"
+      - run: terraform apply -lock-timeout=5m tfplan
+
+  # Prod : runners self-hosted dans un VNet appairé (Key Vault, ACR et AKS prod n'ont pas d'accès public).
+  # Exigences (README) : runners ÉPHÉMÈRES (JIT, un job puis détruits), dans un groupe de runners limité à ce dépôt
+  # et au workflow .github/workflows/terraform.yml@refs/heads/main ; un workflow de PR ne peut donc pas les cibler.
+  # Sur un dépôt personnel (pas de groupes de runners) : NE PAS utiliser de runner self-hosted pour la prod.
+  plan-prod:
+    needs: apply-dev
+    runs-on: ${{ vars.PROD_RUNNER_LABEL }}
+    environment: prod-plan # restreint à main, sans relecteur ; identité prod-plan (lecture)
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_key_vault_secrets_officer_principal_id: ${{ vars.PROD_KV_OFFICER_PRINCIPAL_ID }}
+      # Accès AKS (Azure RBAC) : groupe plateforme admin du cluster, identité CI de déploiement du chart (object ids).
+      TF_VAR_aks_cluster_admin_group_object_id: ${{ vars.PROD_AKS_ADMIN_GROUP_OBJECT_ID }}
+      TF_VAR_aks_namespace_deployer_principal_id: ${{ vars.PROD_AKS_DEPLOYER_PRINCIPAL_ID }}
+      TF_VAR_runner_cidrs: ${{ vars.PROD_RUNNER_CIDRS }}
+      TF_VAR_postgres_entra_admin_group: ${{ vars.PROD_PG_ENTRA_ADMIN_GROUP }} # JSON, voir dev
+    defaults:
+      run:
+        working-directory: deploy/terraform/envs/prod
+    steps:
+      # Garde explicite : un job prod ne s'exécute que pour un push sur main, quel que soit le déclencheur.
+      - name: Garde — push sur main uniquement
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Job prod refusé : ${{ github.event_name }} sur ${{ github.ref }}"
+          exit 1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false # pas de jeton GitHub laissé dans .git/config
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - run: >
+          terraform init -lockfile=readonly
+          -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}"
+          -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}"
+          -backend-config="container_name=tfstate-prod"
+      # Le relecteur de l'environnement "prod" lit CE plan dans le résumé du run avant d'approuver apply-prod.
+      - run: |
+          terraform plan -lock=false -no-color -out=tfplan
+          { echo '## terraform plan — prod'; echo '```'; terraform show -no-color tfplan; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tfplan-prod
+          path: deploy/terraform/envs/prod/tfplan
+          retention-days: 1
+      # Runner éphémère, mais on ne compte pas dessus : plan, jetons Azure et providers supprimés quoi qu'il arrive.
+      - name: Nettoyage
+        if: always()
+        run: rm -rf tfplan .terraform "$HOME/.azure"
+
+  apply-prod:
+    needs: plan-prod
+    runs-on: ${{ vars.PROD_RUNNER_LABEL }}
+    # Environnement protégé : relecteurs obligatoires, branche main uniquement. L'identité fédérée prod n'accepte
+    # que le sujet "repo:<owner>/<repo>:environment:prod".
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: terraform-apply-prod
+      cancel-in-progress: false
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    defaults:
+      run:
+        working-directory: deploy/terraform/envs/prod
+    steps:
+      # Garde explicite : un job prod ne s'exécute que pour un push sur main, quel que soit le déclencheur.
+      - name: Garde — push sur main uniquement
+        if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Job prod refusé : ${{ github.event_name }} sur ${{ github.ref }}"
+          exit 1
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false # pas de jeton GitHub laissé dans .git/config
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tfplan-prod
+          path: deploy/terraform/envs/prod
+      - run: >
+          terraform init -lockfile=readonly
+          -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}"
+          -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}"
+          -backend-config="container_name=tfstate-prod"
+      - run: terraform apply -lock-timeout=5m tfplan
+      # Runner éphémère, mais on ne compte pas dessus : plan, jetons Azure et providers supprimés quoi qu'il arrive.
+      - name: Nettoyage
+        if: always()
+        run: rm -rf tfplan .terraform "$HOME/.azure"

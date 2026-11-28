@@ -1,0 +1,13 @@
+# Lors d'une interruption VOLONTAIRE (drain, mise à jour du cluster), garde au moins minAvailable pods.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: payment-app
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "payment-app.selectorLabels" . | nindent 6 }}

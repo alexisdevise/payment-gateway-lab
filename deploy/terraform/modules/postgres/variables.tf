@@ -14,6 +14,10 @@ variable "tenant_id" {
   type = string
 }
 
+variable "log_analytics_workspace_id" {
+  type = string
+}
+
 variable "postgres_version" {
   type    = string
   default = "16" # même version majeure qu'en local (postgres:16-alpine)
@@ -68,6 +72,11 @@ variable "high_availability" {
   description = "HA zonale. Non disponible avec un SKU burstable (B_)."
   type        = bool
   default     = false
+
+  validation {
+    condition     = !(var.high_availability && startswith(var.sku_name, "B_"))
+    error_message = "La HA n'est pas disponible avec un SKU burstable (B_) : prendre un GP_ ou MO_."
+  }
 }
 
 variable "administrator_login" {
@@ -100,6 +109,15 @@ variable "entra_administrators" {
     principal_type = string
   }))
   default = {}
+
+  validation {
+    condition = alltrue([
+      for a in values(var.entra_administrators) :
+      can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", a.object_id))
+      && contains(["User", "Group", "ServicePrincipal"], a.principal_type)
+    ])
+    error_message = "entra_administrators : object_id = UUID Entra, principal_type = User, Group ou ServicePrincipal."
+  }
 }
 
 variable "tags" {
