@@ -7,7 +7,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>3.4.0</version>
+        <version>4.2.0</version>
         <relativePath/>
     </parent>
 
@@ -21,7 +21,7 @@
         <java.version>21</java.version>
         <!-- 1.21.x: compatible with Docker Engine 29+ (min API version raised) -->
         <testcontainers.version>1.21.4</testcontainers.version>
-        <archunit.version>1.4.1</archunit.version>
+        <archunit.version>1.5.1</archunit.version>
     </properties>
 
     <dependencies>
