@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- Build stage: compile and package with the Maven wrapper (JDK only here) ----
-FROM eclipse-temurin:21-jdk AS build
+FROM eclipse-temurin:25-jdk AS build
 WORKDIR /workspace
 
 # Dependencies first, so they stay cached as long as pom.xml does not change.
@@ -15,7 +15,7 @@ RUN --mount=type=cache,target=/root/.m2 sh mvnw -B -q package -DskipTests \
  && java -Djarmode=tools -jar target/*.jar extract --layers --launcher --destination target/extracted
 
 # ---- Runtime stage: JRE only, non-root, layered for Docker cache efficiency ----
-FROM eclipse-temurin:21-jre
+FROM eclipse-temurin:25-jre
 WORKDIR /app
 
 # Fixed numeric UID/GID: Kubernetes can only verify runAsNonRoot on a numeric user, and the pod securityContext
