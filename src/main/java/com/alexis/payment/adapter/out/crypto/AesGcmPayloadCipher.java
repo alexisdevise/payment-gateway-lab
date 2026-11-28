@@ -27,6 +27,7 @@ public final class AesGcmPayloadCipher {
     private static final String TRANSFORMATION = "AES/GCM/NoPadding";
     private static final int IV_LENGTH = 12;
     private static final int TAG_BITS = 128;
+    private static final int TAG_LENGTH = TAG_BITS / 8;
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final Map<String, SecretKey> keyRing;
@@ -62,23 +63,43 @@ public final class AesGcmPayloadCipher {
     /**
      * Caller owns the returned buffer and should wipe it ({@code Arrays.fill(buf, (byte) 0)}) once mapped.
      *
-     * @throws PayloadDecryptionException unknown key, tampered ciphertext or wrong associated data
+     * @throws PayloadDecryptionException unknown key, truncated or tampered ciphertext, or wrong associated data
      */
     public byte[] decrypt(EncryptedPayload payload, byte[] associatedData) {
-        byte[] data = payload.ciphertext();
+        if (payload == null) {
+            throw new PayloadDecryptionException("payload is missing", null);
+        }
+        return decrypt(payload.ciphertext(), payload.keyId(), associatedData);
+    }
+
+    /**
+     * Raw-bytes variant, so the wire-format checks do not rely on {@link EncryptedPayload}'s own validation.
+     * Every malformed input must surface as {@link PayloadDecryptionException}: the JCA throws an unchecked
+     * IllegalArgumentException on short buffers, which connectors would not turn into a decline.
+     */
+    byte[] decrypt(byte[] data, String keyId, byte[] associatedData) {
+        if (data == null || data.length < IV_LENGTH + TAG_LENGTH) {
+            // Length only, never the bytes themselves.
+            throw new PayloadDecryptionException("payload too short: expected at least " + (IV_LENGTH + TAG_LENGTH)
+                    + " bytes, got " + (data == null ? 0 : data.length), null);
+        }
+        if (associatedData == null) {
+            throw new PayloadDecryptionException("associated data is missing", null);
+        }
+        SecretKey key = key(keyId);
         try {
             Cipher cipher = Cipher.getInstance(TRANSFORMATION);
-            cipher.init(Cipher.DECRYPT_MODE, key(payload.keyId()), new GCMParameterSpec(TAG_BITS, data, 0, IV_LENGTH));
+            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, data, 0, IV_LENGTH));
             cipher.updateAAD(associatedData);
             return cipher.doFinal(data, IV_LENGTH, data.length - IV_LENGTH);
         } catch (GeneralSecurityException e) {
-            // Never include payload bytes in the message.
-            throw new PayloadDecryptionException("payload cannot be decrypted with key " + payload.keyId(), e);
+            throw new PayloadDecryptionException("payload cannot be decrypted with key " + keyId, e);
         }
     }
 
     private SecretKey key(String keyId) {
-        SecretKey key = keyRing.get(keyId);
+        // Immutable maps from toUnmodifiableMap throw NPE on get(null).
+        SecretKey key = keyId == null ? null : keyRing.get(keyId);
         if (key == null) {
             throw new PayloadDecryptionException("unknown payload key id " + keyId, null);
         }

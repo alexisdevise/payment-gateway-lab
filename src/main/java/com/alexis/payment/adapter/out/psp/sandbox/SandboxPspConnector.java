@@ -1,7 +1,6 @@
 package com.alexis.payment.adapter.out.psp.sandbox;
 
 import com.alexis.payment.adapter.out.crypto.AesGcmPayloadCipher;
-import com.alexis.payment.adapter.out.crypto.AesGcmPayloadCipher.PayloadDecryptionException;
 import com.alexis.payment.adapter.out.psp.ConsumerPayload;
 import com.alexis.payment.adapter.out.psp.PspConnector;
 import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspApi.AuthorizeCall;
@@ -15,6 +14,8 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Anti-corruption layer for the "SANDBOX" PSP. This is the ONLY place where the consumer payload is decrypted:
@@ -42,26 +43,40 @@ public class SandboxPspConnector implements PspConnector {
 
     @Override
     public PspResponse authorize(AuthorizationRequest request) {
-        ConsumerPayload consumer;
+        AuthorizeCall call;
         try {
-            consumer = decrypt(request);
-        } catch (PayloadDecryptionException | IOException e) {
-            // Logged without payload content, only the reason class.
+            call = toAuthorizeCall(request, decrypt(request));
+        } catch (IOException | RuntimeException e) {
+            // RuntimeException (PayloadDecryptionException included) as a safety net: any failure before the PSP call
+            // must decline the payment, not leave it INITIATED. Only the class name is logged: exception messages
+            // (Jackson's in particular) may quote payload content.
             log.warn("Consumer payload rejected for payment {}: {}", request.paymentId(), e.getClass().getSimpleName());
             return new PspResponse.Declined("invalid_consumer_payload");
         }
+        return toResponse(api.authorize(call));
+    }
 
-        AuthorizeCall call = new AuthorizeCall(
+    private static AuthorizeCall toAuthorizeCall(AuthorizationRequest request, ConsumerPayload consumer) {
+        ConsumerPayload.Customer customer = consumer.customer();
+        return new AuthorizeCall(
                 request.contract().merchantAccountRef(),
                 request.amount().amountMinor(),
                 request.amount().currency().getCurrencyCode(),
                 request.pspToken().value(),
-                consumer.customer() == null ? null : consumer.customer().email(),
-                consumer.customer() == null ? null : consumer.customer().firstName() + " " + consumer.customer().lastName(),
+                customer == null ? null : customer.email(),
+                customer == null ? null : holderName(customer.firstName(), customer.lastName()),
                 consumer.billingAddress() == null ? null : consumer.billingAddress().countryCode(),
                 consumer.orderReference(),
                 request.pspIdempotencyKey());
-        return toResponse(api.authorize(call));
+    }
+
+    /** Avoids sending "null null" or "John null" to the PSP when name parts are missing. */
+    private static String holderName(String firstName, String lastName) {
+        String joined = Stream.of(firstName, lastName)
+                .filter(part -> part != null && !part.isBlank())
+                .map(String::strip)
+                .collect(Collectors.joining(" "));
+        return joined.isEmpty() ? null : joined;
     }
 
     @Override

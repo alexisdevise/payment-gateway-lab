@@ -5,6 +5,8 @@ import com.alexis.payment.domain.model.EncryptedPayload;
 import com.alexis.payment.domain.model.IdempotencyKey;
 import com.alexis.payment.domain.model.MerchantId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -63,6 +65,23 @@ class AesGcmPayloadCipherTest {
         assertThatThrownBy(() -> cipher.decrypt(new EncryptedPayload(bytes, "nope"), aad))
                 .isInstanceOf(PayloadDecryptionException.class)
                 .hasMessageNotContaining("jane");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 5, 27})
+    void payload_shorter_than_iv_plus_tag_is_rejected(int length) {
+        byte[] tooShort = new byte[length];
+
+        assertThatThrownBy(() -> cipher.decrypt(tooShort, "k1", aad))
+                .isInstanceOf(PayloadDecryptionException.class)
+                .hasMessageContaining("too short");
+    }
+
+    @Test
+    void null_key_id_is_rejected_as_unknown_key() {
+        byte[] bytes = cipher.encrypt("k1", plaintext, aad).ciphertext();
+
+        assertThatThrownBy(() -> cipher.decrypt(bytes, null, aad)).isInstanceOf(PayloadDecryptionException.class);
     }
 
     @Test

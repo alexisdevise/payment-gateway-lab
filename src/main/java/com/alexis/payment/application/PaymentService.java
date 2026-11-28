@@ -29,8 +29,10 @@ import java.time.Clock;
 /**
  * Orchestrates use cases. Framework-free on purpose (wired in {@code config}), so it is unit-testable with fakes.
  *
- * <p>Pattern for every PSP call: short DB transaction -> PSP call (no transaction, no lock held) -> short DB
- * transaction guarded by optimistic locking. See docs/adr/0004.
+ * <p>Pattern for every PSP call: short DB transaction that records the intent (INITIATED payment, or a pending
+ * follow-up claimed with an optimistic version bump) -> PSP call (no transaction, no lock held) -> short DB
+ * transaction that applies the result. An Unavailable answer leaves the intent in place, to be resumed by a retry
+ * of the same request or by reconciliation. See docs/adr/0004.
  */
 public class PaymentService implements AuthorizePaymentUseCase, CapturePaymentUseCase, VoidPaymentUseCase,
         RefundPaymentUseCase, GetPaymentQuery {
@@ -112,10 +114,11 @@ public class PaymentService implements AuthorizePaymentUseCase, CapturePaymentUs
         if (payment.status() == PaymentStatus.CAPTURED && payment.capturedAmount().equals(requested)) {
             return payment; // idempotent replay of a successful capture
         }
-        payment.assertCapturable(requested);
+        payment.beginCapture(requested, clock.instant());
+        payment = payments.update(payment); // claim: a concurrent follow-up now loses BEFORE reaching the PSP
 
         PspResponse response = psp.capture(contractOf(payment), payment.pspReference(), requested,
-                payment.id() + ":capture");
+                payment.id() + ":capture:" + requested.amountMinor());
         switch (response) {
             case PspResponse.Approved approved -> payment.capture(requested, approved.reference(), clock.instant());
             case PspResponse.Declined declined -> declined(payment, OperationType.CAPTURE, requested, declined, null);
@@ -130,7 +133,8 @@ public class PaymentService implements AuthorizePaymentUseCase, CapturePaymentUs
         if (payment.status() == PaymentStatus.VOIDED) {
             return payment;
         }
-        payment.assertVoidable();
+        payment.beginVoid(clock.instant());
+        payment = payments.update(payment);
 
         PspResponse response = psp.voidAuthorization(contractOf(payment), payment.pspReference(),
                 payment.id() + ":void");
@@ -155,9 +159,11 @@ public class PaymentService implements AuthorizePaymentUseCase, CapturePaymentUs
             if (!previous.get().succeeded()) {
                 throw new PspDeclinedException(OperationType.REFUND, previous.get().failureCode());
             }
-            return new RefundResult(payment, true);
+            // Reload: the operation may have been journaled after our first read.
+            return new RefundResult(load(command.merchantId(), command.paymentId()), true);
         }
-        payment.assertRefundable(requested);
+        payment.beginRefund(requested, command.idempotencyKey(), clock.instant());
+        payment = payments.update(payment);
 
         PspResponse response = psp.refund(contractOf(payment), payment.pspReference(), requested,
                 payment.id() + ":refund:" + command.idempotencyKey().value());

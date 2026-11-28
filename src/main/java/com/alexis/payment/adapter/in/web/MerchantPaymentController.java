@@ -28,6 +28,8 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.OptionalLong;
 import java.util.UUID;
 
+import static com.alexis.payment.adapter.in.web.InvalidRequestException.parse;
+
 /** MERCHANT_BO channel. */
 @RestController
 @RequestMapping("/api/v1/merchant/payments")
@@ -69,7 +71,7 @@ class MerchantPaymentController {
                                            @Valid @RequestBody RefundRequest body,
                                            @RequestAttribute(ConsumerPrincipal.REQUEST_ATTRIBUTE) ConsumerPrincipal consumer) {
         RefundResult result = refund.refund(new RefundPaymentCommand(consumer.merchantId(), new PaymentId(paymentId),
-                body.amountMinor(), new IdempotencyKey(idempotencyKey)));
+                body.amountMinor(), parse(() -> new IdempotencyKey(idempotencyKey))));
         return ResponseEntity.ok()
                 .header(CheckoutPaymentController.REPLAYED_HEADER, Boolean.toString(result.replayed()))
                 .body(PaymentResponse.from(result.payment()));

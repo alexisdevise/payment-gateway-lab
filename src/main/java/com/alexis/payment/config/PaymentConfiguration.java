@@ -44,8 +44,14 @@ class PaymentConfiguration {
     }
 
     @Bean
-    SandboxPspConnector sandboxPspConnector(AesGcmPayloadCipher cipher, ObjectMapper objectMapper) {
-        return new SandboxPspConnector(cipher, objectMapper, new SimulatedSandboxPspApi());
+    SimulatedSandboxPspApi sandboxPspApi() {
+        return new SimulatedSandboxPspApi();
+    }
+
+    @Bean
+    SandboxPspConnector sandboxPspConnector(AesGcmPayloadCipher cipher, ObjectMapper objectMapper,
+                                            SimulatedSandboxPspApi sandboxPspApi) {
+        return new SandboxPspConnector(cipher, objectMapper, sandboxPspApi);
     }
 
     /** Primary: connectors also implement PspAdapterPort, but the application must only see the router. */

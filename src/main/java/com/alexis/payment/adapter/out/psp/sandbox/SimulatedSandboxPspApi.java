@@ -19,6 +19,7 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
     public static final String UNAVAILABLE_TOKEN = "tok_sandbox_unavailable";
 
     private final Map<String, SandboxResult> responsesByIdempotencyKey = new ConcurrentHashMap<>();
+    private final Map<String, Long> refundedMinorByAuthorization = new ConcurrentHashMap<>();
 
     @Override
     public SandboxResult authorize(AuthorizeCall call) {
@@ -45,7 +46,15 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
     @Override
     public SandboxResult refund(String merchantAccount, String authorizationId, long amountMinor, String currency,
                                 String idempotencyKey) {
-        return responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> approved("ref"));
+        return responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> {
+            refundedMinorByAuthorization.merge(authorizationId, amountMinor, Long::sum);
+            return approved("ref");
+        });
+    }
+
+    /** What the PSP actually paid back on an authorization: lets tests compare it with what payment_db recorded. */
+    public long refundedMinor(String authorizationId) {
+        return refundedMinorByAuthorization.getOrDefault(authorizationId, 0L);
     }
 
     private static SandboxResult approved(String prefix) {

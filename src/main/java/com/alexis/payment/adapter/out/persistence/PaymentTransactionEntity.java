@@ -60,6 +60,18 @@ public class PaymentTransactionEntity {
     @Column(name = "failure_code")
     private String failureCode;
 
+    @Column(name = "pending_op_type")
+    private String pendingOpType;
+
+    @Column(name = "pending_op_amount_minor")
+    private Long pendingOpAmountMinor;
+
+    @Column(name = "pending_op_key")
+    private String pendingOpKey;
+
+    @Column(name = "pending_op_started_at")
+    private Instant pendingOpStartedAt;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
@@ -104,6 +116,14 @@ public class PaymentTransactionEntity {
     void setPayloadKeyId(String payloadKeyId) { this.payloadKeyId = payloadKeyId; }
     String getFailureCode() { return failureCode; }
     void setFailureCode(String failureCode) { this.failureCode = failureCode; }
+    String getPendingOpType() { return pendingOpType; }
+    void setPendingOpType(String pendingOpType) { this.pendingOpType = pendingOpType; }
+    Long getPendingOpAmountMinor() { return pendingOpAmountMinor; }
+    void setPendingOpAmountMinor(Long pendingOpAmountMinor) { this.pendingOpAmountMinor = pendingOpAmountMinor; }
+    String getPendingOpKey() { return pendingOpKey; }
+    void setPendingOpKey(String pendingOpKey) { this.pendingOpKey = pendingOpKey; }
+    Instant getPendingOpStartedAt() { return pendingOpStartedAt; }
+    void setPendingOpStartedAt(Instant pendingOpStartedAt) { this.pendingOpStartedAt = pendingOpStartedAt; }
     Instant getCreatedAt() { return createdAt; }
     void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     Instant getUpdatedAt() { return updatedAt; }

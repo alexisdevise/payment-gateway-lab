@@ -11,11 +11,13 @@ import com.alexis.payment.domain.model.PaymentId;
 import com.alexis.payment.domain.model.PaymentOperation;
 import com.alexis.payment.domain.model.PaymentStatus;
 import com.alexis.payment.domain.model.PaymentTransaction;
+import com.alexis.payment.domain.model.PendingOperation;
 import com.alexis.payment.domain.model.PspContract;
 import com.alexis.payment.domain.model.PspReference;
 import com.alexis.payment.domain.model.PspToken;
 import com.alexis.payment.domain.port.out.PaymentRepositoryPort;
 import com.alexis.payment.domain.port.out.PspContractPort;
+import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Component;
@@ -33,6 +35,7 @@ import java.util.Optional;
 class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPort {
 
     static final String UQ_IDEMPOTENCY = "uq_payment_merchant_idempotency";
+    static final String UQ_OPERATION_IDEMPOTENCY = "uq_operation_payment_idempotency";
 
     private final PaymentTransactionJpaRepository payments;
     private final PaymentOperationJpaRepository operations;
@@ -110,9 +113,14 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
                 appendOperations(payment);
                 return toDomain(saved);
             });
-        } catch (ObjectOptimisticLockingFailureException | DataIntegrityViolationException e) {
-            // Lost race on version, or on the (payment_id, idempotency_key) unique index of a refund operation.
+        } catch (ObjectOptimisticLockingFailureException e) {
             throw new ConcurrentPaymentUpdateException(payment.id());
+        } catch (DataIntegrityViolationException e) {
+            // Only the refund-operation unique index means "lost race"; a CHECK violation is a bug and must surface.
+            if (isConstraint(e, UQ_OPERATION_IDEMPOTENCY)) {
+                throw new ConcurrentPaymentUpdateException(payment.id());
+            }
+            throw e;
         }
     }
 
@@ -133,7 +141,7 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
     // ------------------------------------------------------------------ mapping
 
     private void appendOperations(PaymentTransaction payment) {
-        for (PaymentOperation op : payment.pullPendingOperations()) {
+        for (PaymentOperation op : payment.pullNewOperations()) {
             operations.save(new PaymentOperationEntity(payment.id().value(), op.type().name(),
                     op.amount().amountMinor(), op.amount().currency().getCurrencyCode(), op.succeeded(),
                     op.pspReference() == null ? null : op.pspReference().value(),
@@ -149,6 +157,12 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
         entity.setRefundedMinor(payment.refundedAmount().amountMinor());
         entity.setPspReference(payment.pspReference() == null ? null : payment.pspReference().value());
         entity.setFailureCode(payment.failureCode());
+        PendingOperation pending = payment.pendingOperation();
+        entity.setPendingOpType(pending == null ? null : pending.type().name());
+        entity.setPendingOpAmountMinor(pending == null ? null : pending.amount().amountMinor());
+        entity.setPendingOpKey(pending == null || pending.idempotencyKey() == null
+                ? null : pending.idempotencyKey().value());
+        entity.setPendingOpStartedAt(pending == null ? null : pending.startedAt());
         entity.setUpdatedAt(payment.updatedAt());
     }
 
@@ -167,9 +181,20 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
                 Money.of(e.getRefundedMinor(), e.getCurrency()),
                 e.getPspReference() == null ? null : new PspReference(e.getPspReference()),
                 e.getFailureCode(),
+                pendingOperation(e),
                 e.getCreatedAt(),
                 e.getUpdatedAt(),
                 e.getVersion());
+    }
+
+    private static PendingOperation pendingOperation(PaymentTransactionEntity e) {
+        if (e.getPendingOpType() == null) {
+            return null;
+        }
+        return new PendingOperation(OperationType.valueOf(e.getPendingOpType()),
+                Money.of(e.getPendingOpAmountMinor(), e.getCurrency()),
+                e.getPendingOpKey() == null ? null : new IdempotencyKey(e.getPendingOpKey()),
+                e.getPendingOpStartedAt());
     }
 
     private static PaymentOperation toDomain(PaymentOperationEntity e) {
@@ -187,8 +212,16 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
         return new PspContract(new MerchantId(e.getMerchantId()), e.getPspCode(), e.getMerchantAccountRef());
     }
 
+    /**
+     * Uses the constraint name Hibernate extracts for the dialect. For PostgreSQL that extractor parses the server
+     * message, so it assumes English server messages ({@code lc_messages}), as in every environment of this lab.
+     */
     private static boolean isConstraint(DataIntegrityViolationException e, String constraintName) {
-        String message = e.getMostSpecificCause().getMessage();
-        return message != null && message.contains(constraintName);
+        for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+            if (cause instanceof ConstraintViolationException violation) {
+                return constraintName.equalsIgnoreCase(violation.getConstraintName());
+            }
+        }
+        return false;
     }
 }

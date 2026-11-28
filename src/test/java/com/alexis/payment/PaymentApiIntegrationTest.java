@@ -64,6 +64,8 @@ class PaymentApiIntegrationTest {
     AesGcmPayloadCipher cipher;
     @Autowired
     JdbcTemplate jdbc;
+    @Autowired
+    SimulatedSandboxPspApi sandboxPsp;
 
     @Test
     void full_lifecycle_authorize_capture_partial_refunds() {
@@ -132,6 +134,35 @@ class PaymentApiIntegrationTest {
 
         assertThat(jdbc.queryForObject("select count(*) from payment_transaction where idempotency_key = ?",
                 Integer.class, key)).isEqualTo(1);
+    }
+
+    @Test
+    void concurrent_refunds_never_pay_back_more_than_recorded() throws Exception {
+        ResponseEntity<JsonNode> auth = authorize(newKey(), 10_00, "tok_visa_4242");
+        String id = auth.getBody().get("payment_id").asText();
+        String authorizationRef = auth.getBody().get("psp_reference").asText();
+        merchant(MERCHANT_KEY, "/" + id + "/capture", null, Map.of());
+
+        // 8 distinct refunds of 3.00 race on a 10.00 capture: at most 3 may succeed, and the PSP must agree.
+        List<Callable<ResponseEntity<JsonNode>>> calls = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            calls.add(() -> merchant(MERCHANT_KEY, "/" + id + "/refund", newKey(), Map.of("amount_minor", 3_00)));
+        }
+        List<Integer> statuses = new ArrayList<>();
+        try (ExecutorService pool = Executors.newFixedThreadPool(8)) {
+            for (Future<ResponseEntity<JsonNode>> f : pool.invokeAll(calls)) {
+                statuses.add(f.get().getStatusCode().value());
+            }
+        }
+        assertThat(statuses).allMatch(s -> s == 200 || s == 409 || s == 422).contains(200);
+
+        long recorded = jdbc.queryForObject("select refunded_minor from payment_transaction where id = ?::uuid",
+                Long.class, id);
+        assertThat(recorded).isLessThanOrEqualTo(10_00);
+        assertThat(sandboxPsp.refundedMinor(authorizationRef)).as("refunded by the PSP vs recorded in payment_db")
+                .isEqualTo(recorded);
+        assertThat(jdbc.queryForObject("select pending_op_type from payment_transaction where id = ?::uuid",
+                String.class, id)).isNull();
     }
 
     @Test
