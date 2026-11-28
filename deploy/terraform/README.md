@@ -99,8 +99,9 @@ Terraform (Entra-only auth on Postgres).
   `{"display_name": "...", "object_id": "..."}`, not a secret): the Postgres Entra admin group.
 - Kubernetes API access (Azure RBAC for Kubernetes, no local account): **two principals only**.
   `aks_cluster_admin_group_object_id` (variables `DEV_AKS_ADMIN_GROUP_OBJECT_ID` / `PROD_AKS_ADMIN_GROUP_OBJECT_ID`):
-  platform group, "RBAC Cluster Admin"; it applies [deploy/k8s/policies](../k8s/policies/eso-serviceaccounts-vap.yml)
-  and installs ESO. `aks_namespace_deployer_principal_id` (`DEV_AKS_DEPLOYER_PRINCIPAL_ID` /
+  platform group, "RBAC Cluster Admin"; before the first deploy it creates the `payment` namespace (PSA label
+  `pod-security.kubernetes.io/enforce: restricted`), applies
+  [deploy/k8s/policies](../k8s/policies/eso-serviceaccounts-vap.yml) and installs ESO. `aks_namespace_deployer_principal_id` (`DEV_AKS_DEPLOYER_PRINCIPAL_ID` /
   `PROD_AKS_DEPLOYER_PRINCIPAL_ID`): CI identity that runs `helm upgrade`, "RBAC Admin" on the `payment` namespace
   **only** (scope `<AKS id>/namespaces/payment`), no right on cluster-scoped objects. The two must differ
   (validation). Without the ABAC condition on the principals, the apply identity could grant itself "RBAC Cluster

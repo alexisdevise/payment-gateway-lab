@@ -2,10 +2,15 @@
 # Every "<...>" value comes from a Terraform output:
 #   terraform -chdir=deploy/terraform/envs/dev output
 # Deployment:
-#   helm upgrade --install payment-app deploy/helm/payment-app -n payment --create-namespace \
+#   helm upgrade --install payment-app deploy/helm/payment-app -n payment \
 #     -f deploy/helm/payment-app/values-azure-dev.yaml --set image.digest=sha256:... --timeout 20m
-# Cluster prerequisites: External Secrets Operator, the Workload Identity webhook (AKS add-on), Container Insights
-# configured by deploy/k8s/addons/azure-monitor-agentconfig.yml. Key Vault prerequisites: the secrets listed under
+# No --create-namespace: the CI deployer is "RBAC Admin" on <AKS id>/namespaces/payment only and cannot create a
+# cluster-scoped Namespace (Forbidden, even if it already exists).
+# Cluster prerequisites, applied by the platform group (RBAC Cluster Admin) before the first deploy: the `payment`
+# namespace with the PSA label pod-security.kubernetes.io/enforce=restricted, the admission policy
+# deploy/k8s/policies/eso-serviceaccounts-vap.yml, External Secrets Operator, the Workload Identity webhook (AKS
+# add-on), Container Insights configured by deploy/k8s/addons/azure-monitor-agentconfig.yml, and the postgres-ca
+# ConfigMap. Key Vault prerequisites: the secrets listed under
 # secrets.externalSecrets.data and migratorKeys, created by hand (Postgres roles: deploy/terraform/sql/001-app-roles.sql
 # then 002-app-entra-principal.sql).
 

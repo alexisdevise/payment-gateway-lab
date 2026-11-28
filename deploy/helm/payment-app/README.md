@@ -67,10 +67,16 @@ Cleanup: `helm uninstall payment-app -n payment-helm` then `kubectl delete names
 ## On Azure
 
 `values-azure-dev.yaml` (plus `values-azure-prod.yaml` for prod): every value comes from a Terraform output.
-Prerequisites: the `postgres-ca` ConfigMap (Azure CA bundle, created by the platform team, dev and prod),
-External Secrets Operator in the cluster, the Workload Identity webhook (enabled by `workload_identity_enabled` in
-the AKS module), and `kubectl apply -f deploy/k8s/addons/azure-monitor-agentconfig.yml` (no collection of
-environment variables by Container Insights).
+Prerequisites, applied by the platform group ("RBAC Cluster Admin") before the first deploy: the `payment`
+namespace with the label `pod-security.kubernetes.io/enforce: restricted`, the admission policy
+`kubectl apply -f deploy/k8s/policies/eso-serviceaccounts-vap.yml`, the `postgres-ca` ConfigMap (Azure CA bundle,
+dev and prod), External Secrets Operator in the cluster, the Workload Identity webhook (enabled by
+`workload_identity_enabled` in the AKS module), and `kubectl apply -f deploy/k8s/addons/azure-monitor-agentconfig.yml`
+(no collection of environment variables by Container Insights).
+
+Deploy with `helm upgrade --install payment-app deploy/helm/payment-app -n payment -f ...` and **without**
+`--create-namespace`: the CI deployer is "RBAC Admin" on `<AKS id>/namespaces/payment` only and cannot create a
+cluster-scoped Namespace (Forbidden, even when it already exists).
 
 ## Passwordless Postgres (Entra ID)
 
@@ -209,11 +215,12 @@ The `local` profile also applies the `db/seed` repeatable migration (demo PSP co
   `allowPatterns: true`, punycode labels (`xn--`) only with `allowPunycode: true`, and no reserved name (`.example`,
   `.test`, `.invalid`, `.localhost`, `.local`, `.internal`, `.lan`, `.home.arpa`, `example.com` / `.net` / `.org`):
   rendering the prod values therefore also needs `--set networkPolicy.egress.fqdn.fqdns[0]=<PSP API host>`.
-- The guard messages are in French (the chart was written that way); `.github/workflows/helm.yml` matches on them.
+- `.github/workflows/helm.yml` matches on substrings of the guard messages: change both together.
 
 ## Security notes
 
-- **Namespace**: the chart does not create it. It must carry the Pod Security Admission label
+- **Namespace**: neither the chart nor the CI deployer creates it (no `--create-namespace` on Azure); the platform
+  group creates it before the first deploy. It must carry the Pod Security Admission label
   `pod-security.kubernetes.io/enforce: restricted` (the Deployment complies: non-root, seccomp, no capabilities,
   read-only rootfs).
 - **Images**: in prod, deploy by `image.digest`. Backlog: image signing (Notation) and admission-time verification

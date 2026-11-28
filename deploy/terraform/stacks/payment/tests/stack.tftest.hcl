@@ -289,6 +289,34 @@ run "rbac_aks_admin_cluster_et_deployeur_limite_au_namespace" {
     condition     = length(azurerm_role_assignment.aks) == 4
     error_message = "Exactly 4 roles on the AKS data plane (2 principals)."
   }
+  # Whole map against a literal: role, scope AND principal of each entry (a swapped role or principal fails).
+  assert {
+    condition = { for k, a in azurerm_role_assignment.aks : k => {
+      role = a.role_definition_name, scope = a.scope, principal = a.principal_id
+      } } == {
+      platform_user = {
+        role      = "Azure Kubernetes Service Cluster User Role"
+        scope     = "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-payment-dev-frc/providers/Microsoft.ContainerService/managedClusters/aks-payment-dev-frc"
+        principal = "00000000-0000-0000-0000-000000000009"
+      }
+      platform_admin = {
+        role      = "Azure Kubernetes Service RBAC Cluster Admin"
+        scope     = "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-payment-dev-frc/providers/Microsoft.ContainerService/managedClusters/aks-payment-dev-frc"
+        principal = "00000000-0000-0000-0000-000000000009"
+      }
+      deployer_user = {
+        role      = "Azure Kubernetes Service Cluster User Role"
+        scope     = "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-payment-dev-frc/providers/Microsoft.ContainerService/managedClusters/aks-payment-dev-frc"
+        principal = "00000000-0000-0000-0000-00000000000a"
+      }
+      deployer_namespace = {
+        role      = "Azure Kubernetes Service RBAC Admin"
+        scope     = "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-payment-dev-frc/providers/Microsoft.ContainerService/managedClusters/aks-payment-dev-frc/namespaces/payment"
+        principal = "00000000-0000-0000-0000-00000000000a"
+      }
+    }
+    error_message = "AKS data-plane roles: unexpected role, scope or principal (platform group = cluster admin, CI deployer = RBAC Admin on the payment namespace + kubeconfig retrieval)."
+  }
 }
 
 run "refuse_un_deployeur_qui_est_aussi_admin_du_cluster" {

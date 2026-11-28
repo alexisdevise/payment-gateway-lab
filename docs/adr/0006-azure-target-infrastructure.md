@@ -51,8 +51,10 @@ their merchants call from. The target also has to be reproducible per environmen
 - − Residual risk: the cluster-wide `container-azm-ms-agentconfig` ConfigMap (no env var collection) is a **manual
   step**; since secrets are files now, it is defense in depth only (with `AZMON_COLLECT_ENV=false` per container).
 - − Residual risk: two Kubernetes ServiceAccounts (`payment-eso`, `payment-migrations-eso`) can obtain tokens for
-  the ESO identity. No pod runs with them, but anyone allowed to create pods or tokens in the `payment` namespace
-  can use them: namespace RBAC is part of the Key Vault boundary.
+  the ESO identity. Pods, TokenRequests (except by the ESO controller) and legacy token Secrets for them are refused
+  at admission (`deploy/k8s/policies/eso-serviceaccounts-vap.yml`), but anyone allowed to create an `ExternalSecret`
+  or a `SecretStore` in the `payment` namespace still reads the vault through ESO: namespace RBAC is part of the Key
+  Vault boundary.
 - − Moving a database from profile `local` to `azure` is not supported: the applied repeatable seed migration is
   missing in `azure`, so Flyway validation fails. A fresh database is required (no `ignore-migration-patterns`).
 - − Secret rotation / revocation needs a pod restart (`kubectl rollout restart` after the External Secrets refresh,
@@ -162,8 +164,11 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
 - **Kubernetes RBAC limited to two principals** (Azure RBAC for Kubernetes, `local_account_disabled`): the platform
   group (`aks_cluster_admin_group_object_id`, RBAC Cluster Admin) and the CI deployer
   (`aks_namespace_deployer_principal_id`, RBAC Admin scoped to `<cluster id>/namespaces/payment`), both with Cluster
-  User Role for the kubeconfig; they must differ (variable validation), so the deployer cannot remove the admission
-  policy.
+  User Role for the kubeconfig. The deployer has no right on cluster-scoped objects, so it cannot remove the
+  admission policy, provided it is neither the platform group itself nor a member of it.
+  - − The variable validation only checks that the two object ids differ. It does not see a deployer that is a
+    (nested) member of the platform group, which would inherit RBAC Cluster Admin. This is the same limit as the
+    Entra-admin postconditions above.
   - − The deployer still reads every secret of the namespace and the whole app vault (it creates the
     `ExternalSecret`s): it is a high-value identity, its federated credential must stay bound to a protected GitHub
     environment.

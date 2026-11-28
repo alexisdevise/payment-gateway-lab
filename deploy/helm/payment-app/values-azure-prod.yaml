@@ -3,6 +3,8 @@
 #     -f values-azure-dev.yaml -f values-azure-prod.yaml --set image.digest=sha256:<64 hex> --timeout 20m
 # Run from a runner inside the VNet: the prod cluster is private. "<...>" values: terraform -chdir=deploy/terraform/envs/prod output
 # Without --set image.digest=..., the render fails on purpose (strict, image.requireDigest).
+# No --create-namespace, same cluster prerequisites as dev (namespace with PSA restricted, admission policy
+# deploy/k8s/policies/eso-serviceaccounts-vap.yml, ESO...): see the header of values-azure-dev.yaml.
 
 # Prod: every guard (digest, profile, placeholders, verified TLS, default deny, FQDN egress, Entra ID auth to
 # Postgres). See values.yaml.
