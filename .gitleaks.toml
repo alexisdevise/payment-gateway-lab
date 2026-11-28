@@ -1,0 +1,18 @@
+# Gitleaks config: default rules, plus an allowlist for the public demo values of this lab.
+# The AES key and API-key hashes in .env.example are intentionally published (README, tests and tools/demo use
+# them) and only ever protect a local laptop / kind deployment. Real secrets come from Key Vault, never from git.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Public lab demo values (local profile only)"
+paths = [
+  '''^\.env\.example$''',
+]
+# The same demo values, wherever they are repeated (README, tests, tools/demo). Exact matches only.
+regexes = [
+  '''OR\+gyWqOKMP\+WybfmCTzFW1LYLAZ6u2d5zCW46iv4fI=''',
+  '''180571dc3b0a005f768df736f1f36be396b48b5827f9caf4bc8352f4efdec9c6''',
+  '''f42484cc93a1f4e1fff048dbb7d6b1f0a8884901c4cd369a3d4a4123dc3c5799''',
+  '''937158f3e31cbaa45fab25a1a6d82b119eb8e17bd9c1ffdcea3d85e1692a43cd''',
+]
