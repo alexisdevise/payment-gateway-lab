@@ -16,6 +16,11 @@ updates:
       - /deploy/terraform/envs/prod
     schedule:
       interval: weekly
+    # Une version majeure d'azurerm (5.x) n'est pas une simple mise à jour : les modules et la stack contraignent
+    # "~> 4.x", et Dependabot ne modifie que la racine (version incohérente, init en échec). Migration à la main.
+    ignore:
+      - dependency-name: hashicorp/azurerm
+        update-types: ["version-update:semver-major"]
 
   # Image de base du Dockerfile racine (JDK / JRE).
   - package-ecosystem: docker
