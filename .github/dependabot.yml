@@ -30,6 +30,10 @@ updates:
     groups:
       docker:
         patterns: ["*"]
+    # Le projet cible Java 21 (CLAUDE.md) : pas de saut automatique vers une autre version majeure du JRE.
+    ignore:
+      - dependency-name: eclipse-temurin
+        update-types: ["version-update:semver-major"]
 
   # Dépendances Maven du pom.xml racine (Spring Boot, Testcontainers...).
   - package-ecosystem: maven
@@ -39,3 +43,7 @@ updates:
     groups:
       maven:
         patterns: ["*"]
+    # Spring Boot 4 (Jackson 3, auto-configurations déplacées) est une migration, pas une mise à jour : à la main.
+    ignore:
+      - dependency-name: org.springframework.boot:spring-boot-starter-parent
+        update-types: ["version-update:semver-major"]
