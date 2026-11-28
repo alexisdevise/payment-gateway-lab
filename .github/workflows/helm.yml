@@ -298,7 +298,7 @@ jobs:
             echo "egress $render : OK"
           done
 
-      - name: helm template (mode 1 : Flyway dans le pod de l'appli)
+      - name: "helm template (mode 1 : Flyway dans le pod de l'appli)"
         run: |
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" \
             --set migrations.job.enabled=false --set secrets.flywayUser.enabled=true \

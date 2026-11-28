@@ -57,7 +57,8 @@ jobs:
       - name: terraform validate + test (providers simulés)
         run: |
           set -euo pipefail
-          for dir in bootstrap envs/dev envs/prod stacks/payment modules/*; do
+          # Glob résolu depuis TF_ROOT : le job tourne à la racine du dépôt, où "modules/*" ne correspond à rien.
+          for dir in bootstrap envs/dev envs/prod stacks/payment $(cd "$TF_ROOT" && ls -d modules/*); do
             echo "::group::$dir"
             # Les racines (bootstrap, envs) ont un lock file versionné : refus de le modifier en CI.
             lock=""; [ -f "$TF_ROOT/$dir/.terraform.lock.hcl" ] && lock="-lockfile=readonly"
