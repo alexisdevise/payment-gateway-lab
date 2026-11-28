@@ -128,6 +128,12 @@ variable "aks_api_server_authorized_ip_ranges" {
   }
 }
 
+variable "aks_fqdn_filtering_enabled" {
+  description = "ACNS sécurité (payant) : filtrage FQDN du HTTPS sortant vers les seuls PSP (CiliumNetworkPolicy du chart)."
+  type        = bool
+  default     = false
+}
+
 variable "aks_system_node_pool" {
   type = object({
     vm_size   = string

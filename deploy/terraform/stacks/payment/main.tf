@@ -142,6 +142,9 @@ module "aks" {
   system_node_pool                = var.aks_system_node_pool
   apps_node_pool                  = var.aks_apps_node_pool
 
+  # Filtrage FQDN du trafic sortant (ACNS, payant) : utilisé par la CiliumNetworkPolicy du chart.
+  advanced_networking_security_enabled = var.aks_fqdn_filtering_enabled
+
   tags = local.tags
 }
 

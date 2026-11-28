@@ -7,7 +7,7 @@ terraform {
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~> 4.40"
+      version = "~> 4.45" # network_profile.advanced_networking : azurerm >= 4.45.0
     }
   }
 }
@@ -26,6 +26,12 @@ resource "azurerm_role_assignment" "control_plane_network" {
   scope                = var.subnet_id
   role_definition_name = "Network Contributor"
   principal_id         = azurerm_user_assigned_identity.control_plane.principal_id
+}
+
+# Dataplane eBPF Cilium : applique les NetworkPolicy, et les CiliumNetworkPolicy (FQDN) si ACNS est activé.
+locals {
+  network_data_plane = "cilium"
+  network_policy     = "cilium"
 }
 
 resource "azurerm_kubernetes_cluster" "this" {
@@ -95,11 +101,22 @@ resource "azurerm_kubernetes_cluster" "this" {
     # On ne « brûle » pas une IP du VNet par pod (contrairement au CNI classique).
     network_plugin      = "azure"
     network_plugin_mode = "overlay"
-    network_data_plane  = "cilium"
-    network_policy      = "cilium" # applique les NetworkPolicy du namespace payment (comme sur kind)
+    network_data_plane  = local.network_data_plane
+    network_policy      = local.network_policy # applique les NetworkPolicy du namespace payment (comme sur kind)
     pod_cidr            = var.pod_cidr
     service_cidr        = var.service_cidr
     dns_service_ip      = var.dns_service_ip
+
+    # Advanced Container Networking Services (ACNS), volet sécurité : filtrage FQDN (CiliumNetworkPolicy toFQDNs,
+    # proxy DNS de Cilium sur chaque node). Le chart l'utilise pour n'autoriser le HTTPS sortant que vers les PSP.
+    # Option PAYANTE (facturée par node). L'observabilité (Hubble, métriques de flux) n'est pas activée ici.
+    dynamic "advanced_networking" {
+      for_each = var.advanced_networking_security_enabled ? [1] : []
+      content {
+        security_enabled      = true
+        observability_enabled = false
+      }
+    }
 
     # Egress par la NAT Gateway du sous-réseau : IP sortante fixe pour les whitelists des PSP.
     outbound_type = "userAssignedNATGateway"
@@ -124,6 +141,14 @@ resource "azurerm_kubernetes_cluster" "this" {
   lifecycle {
     # L'autoscaler change le nombre de nodes : sans ça, chaque plan voudrait le remettre à sa valeur initiale.
     ignore_changes = [default_node_pool[0].node_count]
+
+    # Le filtrage FQDN d'ACNS n'existe qu'avec le dataplane Cilium : c'est l'API AKS qui l'impose. Les locals
+    # valent "cilium" en dur, donc cette condition ne peut pas échouer aujourd'hui : simple fil d'alarme si un
+    # refactor rend le dataplane configurable (vérifié en changeant le local sur une copie).
+    precondition {
+      condition     = !var.advanced_networking_security_enabled || (local.network_data_plane == "cilium" && local.network_policy == "cilium")
+      error_message = "advanced_networking_security_enabled (filtrage FQDN ACNS) exige network_data_plane = network_policy = \"cilium\"."
+    }
   }
 }
 

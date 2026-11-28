@@ -11,6 +11,7 @@ module "payment" {
 
   aks_sku_tier                = "Standard" # SLA de l'API server
   aks_private_cluster_enabled = true       # API server sans IP publique, run command coupée : runner du VNet
+  aks_fqdn_filtering_enabled  = true       # ACNS (payant) : HTTPS sortant vers les seuls FQDN des PSP
   aks_system_node_pool = {
     vm_size   = "Standard_D2s_v5"
     min_count = 3 # un node par zone

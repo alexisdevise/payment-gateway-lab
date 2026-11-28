@@ -82,6 +82,15 @@ networkPolicy:
   egress:
     postgres:
       cidr: 10.20.4.0/24 # snet-postgres de dev (output subnet_address_prefixes de la stack)
+    # HTTPS sortant vers les seuls PSP (CiliumNetworkPolicy toFQDNs) : exige aks_fqdn_filtering_enabled (ACNS) côté
+    # Terraform. Liste vide aujourd'hui : le PSP SANDBOX est simulé dans le processus, l'appli n'appelle aucun hôte
+    # externe (aucun HTTPS sortant n'est donc autorisé). Ajouter le nom d'hôte de chaque connecteur PSP réel.
+    # DNS limité aux PSP, au cluster et à l'hôte Postgres tiré de config.dbUrl : reporter l'output db_url, sinon
+    # (placeholder) le nom du serveur Postgres n'est pas résolu.
+    fqdn:
+      enabled: true
+      fqdns: []
+      clusterDnsNames: [] # l'appli ne résout aucun nom du cluster sur Azure (Postgres, PSP : FQDN externes)
 
 # TLS Postgres vérifié : ConfigMap (créée par la plateforme) avec root.crt = bundle des CA d'Azure Database for
 # PostgreSQL Flexible Server (DigiCert Global Root G2 + Microsoft RSA Root CA 2017). Le chart remplace alors le

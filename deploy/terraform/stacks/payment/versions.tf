@@ -5,7 +5,7 @@ terraform {
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~> 4.40"
+      version = "~> 4.45" # >= 4.45.0 : network_profile.advanced_networking (ACNS) du module AKS
     }
     random = {
       source  = "hashicorp/random"

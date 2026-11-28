@@ -70,6 +70,12 @@ variable "api_server_authorized_ip_ranges" {
   }
 }
 
+variable "advanced_networking_security_enabled" {
+  description = "ACNS sécurité : filtrage FQDN du trafic sortant (CiliumNetworkPolicy toFQDNs). Payant, exige Cilium."
+  type        = bool
+  default     = false
+}
+
 variable "zones" {
   description = "Zones de disponibilité des nodes. Vide = non zonal (régions sans zones, ou lab)."
   type        = list(string)

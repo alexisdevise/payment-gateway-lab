@@ -141,6 +141,21 @@ Cible passwordless : `pgaadauth_create_principal` pour l'identité managée de l
 - **Cible passwordless.** Postgres accepte déjà l'auth Entra. Il reste à créer le rôle de l'identité dans Postgres
   (`pgaadauth_create_principal`) et à ajouter `azure-identity-extensions` côté JDBC : le mot de passe disparaît.
 - **Egress par NAT Gateway** (`outbound_type = userAssignedNATGateway`) : IP fixe pour les PSP, pas d'épuisement SNAT.
+- **Egress filtré par FQDN** (`aks_fqdn_filtering_enabled`, activé en dev et en prod) : Advanced Container
+  Networking Services, volet sécurité (`network_profile.advanced_networking.security_enabled`, azurerm 4.81 du lock
+  file). Il permet les CiliumNetworkPolicy `toFQDNs` du chart : HTTPS sortant vers les seuls noms des PSP au lieu
+  de tout Internet. Exige le dataplane Cilium (imposé par l'API AKS ; la `precondition` du module n'est qu'un fil
+  d'alarme pour un futur refactor, elle ne peut pas échouer aujourd'hui). azurerm `~> 4.45` (première version avec
+  `advanced_networking`). **Payant** : ACNS est facturé par
+  node et par heure, en plus du cluster (voir la grille tarifaire AKS) ; l'observabilité ACNS (Hubble) n'est pas
+  activée. Sans ACNS, AKS ne prend pas en charge les règles FQDN (comportement exact non vérifié, pas de cluster) :
+  le désactiver pour économiser impose aussi `networkPolicy.egress.fqdn.enabled: false` dans le chart, ce qui
+  rouvre 443 vers Internet.
+- **Egress des nodes non filtré.** Les CiliumNetworkPolicy ne s'appliquent qu'aux pods : les nodes, les pods
+  `hostNetwork` et privilégiés sortent librement par la NAT Gateway, dont l'IP est celle que les PSP autorisent.
+  Mitigation actuelle : namespace en PSA `restricted` (prérequis manuel). Cible prod (PCI-DSS 1.3.2 / 1.4) : Azure
+  Firewall dans le hub, `outbound_type = userDefinedRouting` (UDR vers le firewall à la place de la NAT Gateway),
+  avec une liste blanche limitée aux FQDN exigés par AKS et à ceux des PSP. Non fait (coût, hub hors lab).
 - **Dépendances implicites.** Les outputs `subnet_ids` et `private_dns_zone_ids` du module réseau portent un
   `depends_on` : AKS n'est créé qu'après l'association NAT, Postgres qu'après le lien DNS.
 - **Garde-fous** : `prevent_destroy` sur la base et le state, `ignore_changes` sur la zone Postgres (bascule HA)
@@ -159,7 +174,7 @@ Cible passwordless : `pgaadauth_create_principal` pour l'identité managée de l
   `snet-aks` et les runners), refus explicite ensuite ; NetworkPolicy du chart en entrée et en sortie.
 - **Tests sans Azure.** `mock_provider` simule azurerm : on teste le nommage, l'adressage, les validations
   croisées (HA interdite en burstable, Private Endpoint ACR seulement en Premium). Le test prod évalue le vrai module AKS
-  (`override_resource`) et vérifie l'output `posture` (SKU, cluster privé, HA, rétention).
+  (`override_resource`) et vérifie l'output `posture` (SKU, cluster privé, filtrage FQDN, HA, rétention).
 - **Terraform face à Helm.** Terraform pose le socle (change rarement), Helm/GitOps déploie l'appli (à chaque
   release). Les outputs d'`envs/<env>` (ACR, URL JDBC, URI Key Vault, client id) alimentent les values du chart
   [deploy/helm/payment-app](../helm/payment-app/values-azure-dev.yaml).

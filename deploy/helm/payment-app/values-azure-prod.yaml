@@ -2,7 +2,10 @@
 #   helm upgrade --install payment-app deploy/helm/payment-app -n payment \
 #     -f values-azure-dev.yaml -f values-azure-prod.yaml --set image.digest=sha256:<64 hex> --timeout 20m
 # Depuis un runner du VNet : le cluster prod est privé. Valeurs "<...>" : terraform -chdir=deploy/terraform/envs/prod output
-# Sans --set image.digest=..., le rendu échoue volontairement (image.requireDigest).
+# Sans --set image.digest=..., le rendu échoue volontairement (strict, image.requireDigest).
+
+# Prod : tous les garde-fous (digest, profil, placeholders, TLS vérifié, default deny, egress FQDN). Voir values.yaml.
+strict: true
 
 image:
   repository: <acr_login_server>/payment-gateway-lab
@@ -51,6 +54,14 @@ networkPolicy:
   egress:
     postgres:
       cidr: 10.21.4.0/24 # snet-postgres de prod
+    # Obligatoire en prod (strict) : filtrage FQDN activé et au moins un nom de PSP. Renseigner les hôtes des
+    # API des PSP sous contrat (ex. --set networkPolicy.egress.fqdn.fqdns[0]=api.<psp>.com). Refusés en prod : les
+    # noms réservés (.example, .test, .invalid, .localhost, .local, .internal, .lan, .home.arpa, example.com/.net/.org)
+    # et les motifs sans allowPatterns: true.
+    fqdn:
+      enabled: true
+      fqdns: []
+      clusterDnsNames: [] # l'appli ne résout aucun nom du cluster sur Azure (Postgres, PSP : FQDN externes)
 
 # TLS Postgres vérifié : ConfigMap (créée par la plateforme) avec root.crt = bundle des CA d'Azure Database for
 # PostgreSQL Flexible Server (DigiCert Global Root G2 + Microsoft RSA Root CA 2017). Le chart remplace alors le

@@ -28,3 +28,8 @@ output "private_cluster_enabled" {
 output "run_command_enabled" {
   value = azurerm_kubernetes_cluster.this.run_command_enabled
 }
+
+output "advanced_networking_security_enabled" {
+  description = "Filtrage FQDN (ACNS sécurité) actif sur le cluster."
+  value       = coalesce(one(azurerm_kubernetes_cluster.this.network_profile[0].advanced_networking[*].security_enabled), false)
+}

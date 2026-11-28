@@ -12,6 +12,7 @@ module "payment" {
   aks_sku_tier                        = "Free"
   aks_private_cluster_enabled         = false
   aks_api_server_authorized_ip_ranges = var.aks_api_server_authorized_ip_ranges
+  aks_fqdn_filtering_enabled          = true # ACNS (payant) : HTTPS sortant vers les seuls FQDN des PSP, comme en prod
   aks_system_node_pool = {
     vm_size   = "Standard_B2s"
     min_count = 1

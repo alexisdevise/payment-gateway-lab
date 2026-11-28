@@ -193,3 +193,35 @@ run "refuse_un_cidr_illisible" {
   # échoue sur une erreur de fonction. Le try() de la validation garantit, lui, l'affichage du message prévu.
   expect_failures = [var.api_server_authorized_ip_ranges]
 }
+
+run "sans_acns_par_defaut" {
+  command = plan
+
+  assert {
+    condition     = length(azurerm_kubernetes_cluster.this.network_profile[0].advanced_networking) == 0 && !output.advanced_networking_security_enabled
+    error_message = "ACNS (payant) ne doit pas être activé par défaut."
+  }
+}
+
+run "filtrage_fqdn_acns_sur_cilium" {
+  command = plan
+
+  variables {
+    advanced_networking_security_enabled = true
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.this.network_profile[0].advanced_networking[0].security_enabled && !azurerm_kubernetes_cluster.this.network_profile[0].advanced_networking[0].observability_enabled
+    error_message = "ACNS : volet sécurité (filtrage FQDN) seul attendu."
+  }
+
+  assert {
+    condition     = azurerm_kubernetes_cluster.this.network_profile[0].network_data_plane == "cilium" && azurerm_kubernetes_cluster.this.network_profile[0].network_policy == "cilium"
+    error_message = "Le filtrage FQDN ACNS exige le dataplane et les politiques Cilium."
+  }
+
+  assert {
+    condition     = output.advanced_networking_security_enabled
+    error_message = "L'output advanced_networking_security_enabled doit refléter le cluster planifié."
+  }
+}

@@ -56,7 +56,12 @@ spec:
         {{- end }}
     {{- end }}
   # Sortie : DNS, Postgres, HTTPS vers Internet (PSP). Pas besoin de Key Vault : c'est External Secrets qui le lit.
+  # Avec egress.fqdn.enabled, le HTTPS sortant n'est autorisé QUE par la CiliumNetworkPolicy (FQDN des PSP) : la
+  # règle ipBlock Internet n'est pas rendue (les politiques s'additionnent, elle annulerait le filtrage par nom).
+  # Pour la même raison, le DNS n'y est plus autorisé : une autorisation L4 du port 53 rendrait toutes les requêtes
+  # DNS permises malgré la liste rules.dns de la CiliumNetworkPolicy (qui autorise alors seule le DNS).
   egress:
+    {{- if not $np.egress.fqdn.enabled }}
     - to:
         - namespaceSelector:
             matchLabels:
@@ -69,6 +74,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    {{- end }}
     - to:
         {{- if $np.egress.postgres.cidr }}
         - ipBlock:
@@ -81,7 +87,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $np.egress.postgres.port }}
-    {{- if $np.egress.https.enabled }}
+    {{- if and $np.egress.https.enabled (not $np.egress.fqdn.enabled) }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

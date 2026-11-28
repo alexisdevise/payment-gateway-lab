@@ -5,6 +5,10 @@
 # Postgres en local avec le chart : voir README.md (docker compose, ou la seule section StatefulSet de k8s-local.yml).
 # Sur Azure : surcharger avec values-azure-dev.yaml / values-azure-prod.yaml (valeurs issues des outputs Terraform).
 
+# true = PROD : active tous les garde-fous de prod d'un coup (digest, pas de profil local, pas de placeholder, TLS
+# Postgres vérifié, default deny, egress FQDN) et exige image.requireDigest. Activé dans values-azure-prod.yaml.
+strict: false
+
 image:
   repository: payment-gateway-lab
   tag: local
@@ -168,7 +172,7 @@ networkPolicy:
       cidr: ""
       port: 5432
     # Appels sortants HTTPS (PSP). Internet seulement : les plages privées et l'IMDS (169.254.0.0/16) sont exclues.
-    # En prod, à restreindre aux FQDN des PSP (CiliumNetworkPolicy toFQDNs, ou Azure Firewall).
+    # Ignoré si fqdn.enabled (remplacé par le filtrage par nom). Sur AKS, voir fqdn ci-dessous.
     https:
       enabled: true
       exceptCidrs:
@@ -176,3 +180,31 @@ networkPolicy:
         - 172.16.0.0/12
         - 192.168.0.0/16
         - 169.254.0.0/16
+    # HTTPS sortant limité aux FQDN des PSP : CiliumNetworkPolicy toFQDNs (templates/ciliumnetworkpolicy.yaml).
+    # Exige Cilium avec filtrage FQDN (AKS : ACNS sécurité, aks_fqdn_filtering_enabled de Terraform). Désactivé en
+    # local (pas de CRD Cilium sur kind). Activé, la règle https (0.0.0.0/0:443) ci-dessus n'est plus rendue.
+    # Source de la liste : les hôtes appelés par les connecteurs PSP (src/main/java/.../adapter/out/psp). Aujourd'hui
+    # le seul PSP, SANDBOX, est simulé dans le processus (SimulatedSandboxPspApi) : aucun appel sortant, liste vide.
+    # Chaque nouveau connecteur HTTP ajoute ici le nom d'hôte de son URL d'API.
+    fqdn:
+      enabled: false
+      # Noms exacts (matchName), en minuscules, sans joker. Ex. : api.<psp>.com
+      fqdns: []
+      # Motifs (matchPattern) : à n'utiliser que délibérément (un PSP aux sous-domaines par marchand, par exemple).
+      # Forme acceptée : "*.<domaine>.<tld>" ; "*", "*.com" ou un joker au milieu sont refusés. En prod (strict),
+      # exige allowPatterns: true. Jamais sous un domaine mutualisé (*.blob.core.windows.net, *.cloudfront.net...).
+      patterns: []
+      allowPatterns: false
+      # Punycode (labels xn--, risque d'homographe) : refusé en prod (strict) sauf allowPunycode: true.
+      allowPunycode: false
+      # Le DNS passe par le proxy DNS de Cilium et seuls ces noms se résolvent : fqdns, patterns, extraDnsNames,
+      # l'hôte de config.dbUrl (Postgres, une seule URL à un seul hôte) et clusterDnsNames. Le reste : REFUSED.
+      # Noms exacts supplémentaires à résoudre sans HTTPS, pour l'appli seulement (pas le Job de migration), ex.
+      # login.microsoftonline.com le jour où l'appli s'authentifiera auprès d'Entra ID (à ajouter aussi à fqdns :
+      # le DNS seul n'ouvre pas 443).
+      extraDnsNames: []
+      # Noms du cluster autorisés (appli ET Job) : noms exacts sous .cluster.local, ou "*.<ns>.svc.cluster.local".
+      # Vide par défaut : sur Azure, l'appli ne résout aucun nom du cluster, et un Service ExternalName ferait
+      # suivre à CoreDNS un nom quelconque vers l'extérieur. Un nom court (sans point) n'est résolu que si
+      # "*.<namespace>.svc.cluster.local" est listé (premier domaine de recherche, ndots "1").
+      clusterDnsNames: []

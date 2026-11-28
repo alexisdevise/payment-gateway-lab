@@ -18,9 +18,10 @@ permissions:
 
 env:
   CHART: deploy/helm/payment-app
-  # Digest factice valide : values-azure-prod.yaml exige un digest (image.requireDigest).
+  # Digest factice valide : values-azure-prod.yaml exige un digest (strict, image.requireDigest).
   DUMMY_DIGEST: sha256:0000000000000000000000000000000000000000000000000000000000000000
-  # Rendu prod : la prod refuse les placeholders "<...>" et exige le TLS vérifié ; valeurs factices du CI.
+  # Rendu prod : la prod refuse les placeholders "<...>", exige le TLS vérifié et au moins un FQDN de PSP ; valeurs
+  # factices du CI.
   PROD_SET: >-
     --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000
     --set image.repository=acrpaymentprodfrc.azurecr.io/payment-gateway-lab
@@ -30,6 +31,7 @@ env:
     --set secrets.externalSecrets.vaultUrl=https://kv-payment-prod-frc.vault.azure.net/
     --set consumers[0].merchantId=merchant-prod --set consumers[1].merchantId=merchant-prod
     --set postgres.tls.caConfigMap=postgres-ca
+    --set networkPolicy.egress.fqdn.fqdns[0]=api.psp-prod.payment-lab.dev
   KUBECONFORM_VERSION: v0.6.7
   # sha256 de kubeconform-linux-amd64.tar.gz, fichier CHECKSUMS de la release v0.6.7.
   KUBECONFORM_SHA256: 95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73
@@ -66,24 +68,56 @@ jobs:
         run: |
           set -euo pipefail
           # -ignore-missing-schemas : SecretStore / ExternalSecret sont des CRD (External Secrets), sans schéma ici.
-          kc="kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0"
+          # -skip CiliumNetworkPolicy : CRD Cilium sans schéma ici, ignorée explicitement (sa forme est vérifiée par
+          # les tests de rendu ci-dessous, pas par un schéma).
+          kc="kubeconform -strict -summary -ignore-missing-schemas -skip CiliumNetworkPolicy -kubernetes-version 1.31.0"
           helm template payment-app "$CHART" -n payment | $kc
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" | $kc
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET | $kc
 
-      - name: garde-fous (doivent échouer)
+      - name: garde-fous (doivent échouer, pour la raison attendue)
         run: |
-          refuse() { # $1 = message, reste = arguments de helm template : le rendu doit échouer
-            msg="$1"; shift
-            if helm template x "$CHART" "$@" >/dev/null 2>&1; then echo "::error::$msg"; exit 1; fi
+          set -uo pipefail
+          # $1 = description, $2 = extrait du message du garde-fou attendu, reste = arguments de helm template.
+          # Le rendu doit échouer ET sur ce garde-fou (pas sur un autre, qui masquerait une régression).
+          refuse() {
+            msg="$1"; expected="$2"; shift 2
+            if out=$(helm template x "$CHART" "$@" 2>&1); then echo "::error::$msg (rendu accepté)"; exit 1; fi
+            if ! grep -qF -- "$expected" <<<"$out"; then echo "::error::$msg : refusé pour une autre raison : $out"; exit 1; fi
           }
-          refuse "la prod sans digest devrait être refusée" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml"
-          refuse "le profil local en prod devrait être refusé" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET --set config.springProfilesActive=local
-          refuse "les deux modes de migration à la fois devraient être refusés" -f "$CHART/values-azure-dev.yaml" --set secrets.flywayUser.enabled=true
-          refuse "la prod sans CA Postgres devrait être refusée" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET --set postgres.tls.caConfigMap=
-          refuse "la prod avec des placeholders <...> devrait être refusée" -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" --set image.digest=$DUMMY_DIGEST --set postgres.tls.caConfigMap=postgres-ca
+          dev=(-f "$CHART/values-azure-dev.yaml")
+          prod=(-f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml")
+          refuse "la prod sans digest devrait être refusée" "image.digest doit valoir sha256" "${prod[@]}"
+          refuse "la prod sans requireDigest devrait être refusée" "strict (prod) exige image.requireDigest" "${prod[@]}" $PROD_SET --set image.requireDigest=false
+          refuse "le profil local en prod devrait être refusé" 'contient "local"' "${prod[@]}" $PROD_SET --set config.springProfilesActive=local
+          refuse "le profil local en prod devrait être refusé même avec allowLocalProfile" 'contient "local"' "${prod[@]}" $PROD_SET --set config.springProfilesActive=local --set config.allowLocalProfile=true
+          refuse "les deux modes de migration à la fois devraient être refusés" "sont exclusifs" "${dev[@]}" --set secrets.flywayUser.enabled=true
+          refuse "la prod sans CA Postgres devrait être refusée" "postgres.tls.caConfigMap est obligatoire" "${prod[@]}" $PROD_SET --set postgres.tls.caConfigMap=
+          refuse "la prod sans CA Postgres devrait être refusée même avec tls.required=false" "postgres.tls.caConfigMap est obligatoire" "${prod[@]}" $PROD_SET --set postgres.tls.caConfigMap= --set postgres.tls.required=false
+          refuse "la prod avec des placeholders <...> devrait être refusée" "valeurs non renseignées" "${prod[@]}" --set image.digest=$DUMMY_DIGEST --set postgres.tls.caConfigMap=postgres-ca
+          refuse "la prod sans default deny devrait être refusée" "networkPolicy.defaultDeny sont obligatoires" "${prod[@]}" $PROD_SET --set networkPolicy.defaultDeny=false
+          refuse "la prod sans FQDN de PSP devrait être refusée" "fqdn.fqdns est vide" "${prod[@]}" $PROD_SET --set 'networkPolicy.egress.fqdn.fqdns=null'
+          refuse "la prod sans filtrage FQDN devrait être refusée" "fqdn.enabled sont obligatoires" "${prod[@]}" $PROD_SET --set networkPolicy.egress.fqdn.enabled=false
+          refuse "un TLD réservé en prod devrait être refusé" "est un nom réservé" "${prod[@]}" $PROD_SET --set 'networkPolicy.egress.fqdn.fqdns[0]=api.psp.example'
+          refuse "example.com en prod devrait être refusé" "est un nom réservé" "${prod[@]}" $PROD_SET --set 'networkPolicy.egress.fqdn.fqdns[0]=api.example.com'
+          refuse ".internal en prod devrait être refusé" "est un nom réservé" "${prod[@]}" $PROD_SET --set 'networkPolicy.egress.fqdn.fqdns[0]=psp.corp.internal'
+          refuse "un motif en prod sans allowPatterns devrait être refusé" "exige networkPolicy.egress.fqdn.allowPatterns" "${prod[@]}" $PROD_SET --set 'networkPolicy.egress.fqdn.patterns[0]=*.psp-prod.payment-lab.dev'
+          refuse "un joker dans fqdns devrait être refusé" "fqdn.fqdns : \"*.psp.com\" refusé" "${dev[@]}" --set 'networkPolicy.egress.fqdn.fqdns[0]=*.psp.com'
+          refuse "le motif * devrait être refusé" "fqdn.patterns : \"*\" refusé" "${dev[@]}" --set 'networkPolicy.egress.fqdn.patterns[0]=*'
+          refuse "le motif *.com devrait être refusé" "fqdn.patterns : \"*.com\" refusé" "${dev[@]}" --set 'networkPolicy.egress.fqdn.patterns[0]=*.com'
+          refuse "un nom sous un domaine mutualisé devrait être refusé" "domaine mutualisé \"core.windows.net\"" "${dev[@]}" --set 'networkPolicy.egress.fqdn.fqdns[0]=psp.blob.core.windows.net'
+          refuse "un motif sous un domaine mutualisé devrait être refusé" "domaine mutualisé \"cloudfront.net\"" "${dev[@]}" --set 'networkPolicy.egress.fqdn.patterns[0]=*.cloudfront.net'
+          refuse "un suffixe public (co.uk) devrait être refusé" "domaine mutualisé \"co.uk\"" "${dev[@]}" --set 'networkPolicy.egress.fqdn.patterns[0]=*.co.uk'
+          refuse "un nom DNS supplémentaire invalide devrait être refusé" "fqdn.extraDnsNames" "${dev[@]}" --set 'networkPolicy.egress.fqdn.extraDnsNames[0]=*.evil.com'
+          refuse "un nom DNS supplémentaire sous un domaine mutualisé devrait être refusé" "domaine mutualisé \"servicebus.windows.net\"" "${dev[@]}" --set 'networkPolicy.egress.fqdn.extraDnsNames[0]=x.servicebus.windows.net'
+          refuse "un motif de cluster trop large devrait être refusé" "fqdn.clusterDnsNames" "${dev[@]}" --set 'networkPolicy.egress.fqdn.clusterDnsNames[0]=*.svc.cluster.local'
+          refuse "le punycode en prod sans allowPunycode devrait être refusé" "label punycode" "${prod[@]}" $PROD_SET --set 'networkPolicy.egress.fqdn.fqdns[0]=xn--pypal-4ve.com'
+          refuse "un hôte Postgres en majuscules devrait être refusé" "hôte de config.dbUrl" "${dev[@]}" --set 'config.dbUrl=jdbc:postgresql://PSQL.postgres.database.azure.com:5432/payment_db'
+          refuse "un hôte Postgres avec point final devrait être refusé" "hôte de config.dbUrl" "${dev[@]}" --set 'config.dbUrl=jdbc:postgresql://psql.postgres.database.azure.com.:5432/payment_db'
+          refuse "une URL Postgres multi-hôtes devrait être refusée" "à plusieurs hôtes" "${dev[@]}" --set 'config.dbUrl=jdbc:postgresql://h1.payment-lab.dev:5432\,h2.payment-lab.dev:5432/payment_db'
+          refuse "les placeholders avec requireDigest (hors strict) devraient être refusés" "valeurs non renseignées" "${dev[@]}" --set image.requireDigest=true --set image.digest=$DUMMY_DIGEST
 
-      - name: non-régression du rendu prod (aucun secret en variable, pas d'identifiants DDL dans l'appli)
+      - name: non-régression du rendu prod (aucun secret en variable, pas d'identifiants DDL dans l'appli, egress FQDN)
         run: |
           set -euo pipefail
           out=$(helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET)
@@ -91,9 +125,134 @@ jobs:
           # ExternalSecret de l'appli (payment-secrets) : aucune clé spring.flyway.* en mode Job.
           app_es=$(awk '/^kind: ExternalSecret/{f=1} f&&/^---/{f=0} f' <<<"$out" | awk '/name: payment-secrets/{f=1} f')
           if grep -q 'spring.flyway' <<<"$app_es"; then echo "::error::identifiants Flyway dans l'ExternalSecret de l'appli"; exit 1; fi
+          # Egress : HTTPS sortant par FQDN uniquement (les politiques s'additionnent : aucune règle "tout Internet").
+          if grep -qE '0\.0\.0\.0/0|::/0' <<<"$out"; then echo "::error::règle 0.0.0.0/0 ou ::/0 dans le rendu prod (filtrage FQDN contourné)"; exit 1; fi
+          if ! grep -q '^kind: CiliumNetworkPolicy' <<<"$out"; then echo "::error::CiliumNetworkPolicy (FQDN des PSP) absente du rendu prod"; exit 1; fi
+          if ! grep -q 'matchName: "api.psp-prod.payment-lab.dev"' <<<"$out"; then echo "::error::FQDN du PSP absent de la CiliumNetworkPolicy"; exit 1; fi
+          # Pas de DNS ouvert à tout (exfiltration) : aucune règle rules.dns matchPattern "*".
+          if grep -qE 'matchPattern: "\*"$' <<<"$out"; then echo "::error::rules.dns matchPattern \"*\" dans le rendu prod"; exit 1; fi
+          # Local (kind, sans CRD Cilium) : pas de CiliumNetworkPolicy par défaut.
+          if helm template payment-app "$CHART" -n payment | grep -q '^kind: CiliumNetworkPolicy'; then echo "::error::CiliumNetworkPolicy rendue avec les valeurs par défaut"; exit 1; fi
+
+      - name: egress (formes des CiliumNetworkPolicy, pas de DNS L4, ndots)
+        run: |
+          set -euo pipefail
+          # Vérification par FORME AUTORISÉE (pas par liste noire) : chaque règle egress d'une CiliumNetworkPolicy
+          # est exactement l'une de :
+          #   (a) toEndpoints = un sélecteur kube-dns de kube-system + toPorts 53/UDP et 53/TCP + rules.dns ;
+          #   (b) toFQDNs non vide + toPorts 443/TCP seul, sans endPort ni règle L7.
+          # Tout le reste échoue : autre pair (toEntities, toCIDR...), règle sans toPorts, endPort, port sans
+          # protocole, port '443' entre apostrophes compté comme 443. Indentation relative (sortie de helm).
+          # awk et pas yq : yq n'est pas installé sur le poste de dev, la même vérification y tourne à l'identique.
+          check_cnp() {
+            awk '
+              function ind(x) { match(x, /^ */); return RLENGTH }
+              function unq(v) { gsub(/^[ \t]+|[ \t]+$/, "", v); gsub(/^["\047]|["\047]$/, "", v); return v }
+              function val(x) { sub(/^[^:]*:[ \t]*/, "", x); sub(/[ \t]+#.*$/, "", x); return unq(x) }
+              function flushport() {
+                if (!pend) return
+                if (pport == "53" && pproto == "UDP") p53u++
+                else if (pport == "53" && pproto == "TCP") p53t++
+                else if (pport == "443" && pproto == "TCP") p443t++
+                else pother++
+                pend = 0
+              }
+              function startrule() { inrule = 1; nrule++; kE = kF = kP = kO = 0; p53u = p53t = p443t = pother = 0
+                endport = dns = l7 = nfq = nsel = nlab = kdns = ksys = 0; cur = ""; pend = 0 }
+              function endrule(   a, b) {
+                if (!inrule) return
+                flushport()
+                a = (kE == 1 && kP == 1 && kF == 0 && kO == 0 && nsel == 1 && nlab == 2 && kdns && ksys \
+                     && p53u == 1 && p53t == 1 && p443t == 0 && pother == 0 && dns && !l7 && !endport)
+                b = (kF == 1 && kP == 1 && kE == 0 && kO == 0 && nfq > 0 \
+                     && p443t == 1 && p53u == 0 && p53t == 0 && pother == 0 && !dns && !l7 && !endport)
+                if (!a && !b) {
+                  printf "::error::CiliumNetworkPolicy %s, règle egress %d : forme non autorisée (toEndpoints=%d toFQDNs=%d toPorts=%d autres=%d ; 53/UDP=%d 53/TCP=%d 443/TCP=%d autres ports=%d ; endPort=%d dns=%d L7=%d noms=%d)\n", name, nrule, kE, kF, kP, kO, p53u, p53t, p443t, pother, endport, dns, l7, nfq
+                  err = 1
+                }
+                inrule = 0
+              }
+              function enddoc() { endrule(); if (cnp && !nrule) { printf "::error::CiliumNetworkPolicy %s sans règle egress\n", name; err = 1 } cnp = 0; ineg = 0; name = ""; nrule = 0; I = -1 }
+              BEGIN { I = -1 }
+              /^---/ { enddoc(); next }
+              /^kind: CiliumNetworkPolicy[ \t]*$/ { cnp = 1; next }
+              !cnp { next }
+              /^[ \t]*(#|$)/ { next }
+              /^specs:/ { printf "::error::CiliumNetworkPolicy %s : specs (pluriel) non pris en charge par la vérification\n", name; err = 1 }
+              /^  name:/ && name == "" { name = val($0) }
+              /^ *egress:/ && !ineg { E = ind($0); if (val($0) != "") { printf "::error::CiliumNetworkPolicy %s : egress en style flux\n", name; err = 1 } ineg = 1; next }
+              !ineg { next }
+              ind($0) <= E { endrule(); ineg = 0; next }
+              {
+                n = ind($0); line = substr($0, n + 1)
+                if (I < 0 && line ~ /^- /) I = n
+                if (n == I && line ~ /^- /) { endrule(); startrule(); line = substr(line, 3); n = I + 2 }
+                if (!inrule) next
+                if (n == I + 2) {
+                  k = line; sub(/:.*/, "", k); cur = k
+                  if (k == "toEndpoints") kE++; else if (k == "toFQDNs") kF++; else if (k == "toPorts") kP++; else kO++
+                  if (val(line) != "") kO++   # valeur en style flux ([...], {...}) : refusée
+                  next
+                }
+                if (cur == "toFQDNs" && line ~ /^- *match(Name|Pattern):/ && val(line) != "") nfq++
+                if (cur == "toEndpoints") {
+                  t = line; sub(/^- */, "", t)
+                  if (t ~ /^matchLabels:/) { nsel++; next }
+                  nlab++
+                  if (t ~ /^k8s:k8s-app: *["\047]?kube-dns["\047]?$/) kdns = 1
+                  if (t ~ /^k8s:io\.kubernetes\.pod\.namespace: *["\047]?kube-system["\047]?$/) ksys = 1
+                }
+                if (cur == "toPorts") {
+                  t = line; sub(/^- */, "", t)
+                  if (t ~ /^port:/) { flushport(); pend = 1; pport = val(t); pproto = "" }
+                  else if (t ~ /^protocol:/) pproto = val(t)
+                  else if (t ~ /^endPort:/) endport = 1
+                  else if (t ~ /^dns:/) dns = 1
+                  else if (t ~ /^(http|kafka|l7proto|l7|headerMatches|serverNames):/) l7 = 1
+                }
+              }
+              END { enddoc(); exit err }
+            '
+          }
+          # Aucune NetworkPolicy ne doit ouvrir le port 53 quand le DNS passe par la CiliumNetworkPolicy (une
+          # autorisation L4 rendrait toutes les requêtes DNS permises).
+          check_np_dns() {
+            awk '
+              /^---/ { np = 0; next }
+              /^kind: NetworkPolicy[ \t]*$/ { np = 1; next }
+              np && /port: *["\047]?53["\047]?[ \t]*$/ { print "::error::port 53 dans une NetworkPolicy alors que le DNS passe par la CiliumNetworkPolicy"; err = 1 }
+              END { exit err }
+            '
+          }
+          # ndots "1" obligatoire sur chaque Deployment / Job rendu avec une CiliumNetworkPolicy : le proxy DNS de
+          # Cilium répond REFUSED aux noms non autorisés et glibc arrête la liste de recherche sur REFUSED.
+          check_ndots() {
+            awk '
+              function enddoc() { if (k == "Deployment" || k == "Job") { if (!ok) { printf "::error::%s %s sans dnsConfig ndots \"1\"\n", k, nm; err = 1 } } k = ""; nm = ""; ok = 0; want = 0 }
+              /^---/ { enddoc(); next }
+              /^kind: / { k = $2 }
+              /^  name: / && nm == "" { nm = $2 }
+              /- name: *["\047]?ndots["\047]?[ \t]*$/ { want = 1; next }
+              want && /value: *["\047]?1["\047]?[ \t]*$/ { ok = 1 }
+              { want = 0 }
+              END { enddoc(); exit err }
+            '
+          }
+          for render in dev prod; do
+            if [ "$render" = dev ]; then
+              out=$(helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml")
+            else
+              out=$(helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET)
+            fi
+            grep -q '^kind: CiliumNetworkPolicy' <<<"$out" || { echo "::error::rendu $render sans CiliumNetworkPolicy"; exit 1; }
+            check_cnp <<<"$out"
+            check_np_dns <<<"$out"
+            check_ndots <<<"$out"
+            echo "egress $render : OK"
+          done
 
       - name: helm template (mode 1 : Flyway dans le pod de l'appli)
         run: |
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" \
             --set migrations.job.enabled=false --set secrets.flywayUser.enabled=true \
-            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version 1.31.0
+            | kubeconform -strict -summary -ignore-missing-schemas -skip CiliumNetworkPolicy -kubernetes-version 1.31.0

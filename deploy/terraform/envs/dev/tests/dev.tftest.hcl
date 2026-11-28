@@ -57,6 +57,11 @@ run "dev_est_publique_filtree_et_sans_ha" {
   }
 
   assert {
+    condition     = output.posture.aks_fqdn_filtering
+    error_message = "AKS dev : filtrage FQDN ACNS attendu (CiliumNetworkPolicy toFQDNs du chart, comme en prod)."
+  }
+
+  assert {
     condition     = output.posture.key_vault_public_access && output.posture.key_vault_default_action == "Allow"
     error_message = "Key Vault dev : accès public en Allow (runners GitHub hébergés), garde par RBAC."
   }

@@ -26,6 +26,18 @@ spec:
         checksum/secrets: {{ include "payment-app.secretsChecksum" . }}
     spec:
       serviceAccountName: {{ .Values.serviceAccount.name }}
+      {{- if and .Values.networkPolicy.enabled .Values.networkPolicy.egress.fqdn.enabled }}
+      # Filtrage FQDN : ndots "1" est OBLIGATOIRE, pas une optimisation. Le proxy DNS de Cilium répond REFUSED à
+      # tout nom non autorisé, et glibc arrête la liste de recherche sur REFUSED. Avec ndots 5 (défaut Kubernetes),
+      # psql-x.postgres.database.azure.com serait d'abord demandé en psql-x...azure.com.payment.svc.cluster.local :
+      # REFUSED, et le vrai nom ne serait jamais résolu. Avec ndots 1, un nom qui contient un point est demandé tel
+      # quel. Seuls marchent : les FQDN autorisés, et les noms courts d'un namespace listé dans clusterDnsNames
+      # ("*.<ns>.svc.cluster.local", le premier domaine de recherche).
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      {{- end }}
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true

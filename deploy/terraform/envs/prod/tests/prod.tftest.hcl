@@ -59,6 +59,11 @@ run "la_prod_est_resiliente_et_privee" {
   }
 
   assert {
+    condition     = output.posture.aks_fqdn_filtering
+    error_message = "AKS prod : filtrage FQDN ACNS attendu (HTTPS sortant vers les seuls PSP)."
+  }
+
+  assert {
     condition     = output.posture.postgres_ha && output.posture.postgres_geo_backup
     error_message = "Postgres prod : HA zonale et sauvegardes géo-redondantes attendues."
   }

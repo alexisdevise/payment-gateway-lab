@@ -1,7 +1,8 @@
 # Chart Helm `payment-app`
 
 Déploie **l'appli seule** : Deployment (sans `replicas`, piloté par le HPA), Service, HPA, PDB, ServiceAccount,
-ConfigMap, NetworkPolicy et, sur Azure, `SecretStore` + `ExternalSecret` (Key Vault → Secret `payment-secrets`).
+ConfigMap, NetworkPolicy et, sur Azure, `SecretStore` + `ExternalSecret` (Key Vault → Secret `payment-secrets`) et
+`CiliumNetworkPolicy` (HTTPS sortant vers les seuls FQDN des PSP).
 
 - **Secrets en fichiers, jamais en variables d'environnement** : le Secret est monté en lecture seule sous
   `/run/secrets/payment` (mode `0440`, groupe `fsGroup` 10001) et lu par Spring
@@ -119,15 +120,34 @@ puis démarrée en `azure` échoue à la validation Flyway (migration appliquée
 
 ## Garde-fous du rendu
 
-- `image.requireDigest: true` (prod) : refus sans `image.digest` au format `sha256:<64 hex>`. Rendre les values de
-  prod demande donc `--set image.digest=sha256:...`.
-- `config.allowLocalProfile: false` (prod) : refus d'un profil Spring contenant `local`.
-- `postgres.tls.required: true` (prod) : refus sans `postgres.tls.caConfigMap` (TLS vérifié obligatoire) ; rendre les
-  values de prod demande donc aussi `--set postgres.tls.caConfigMap=<ConfigMap>`. L'URL ajoute
+- **`strict: true`** (`values-azure-prod.yaml`) : un seul drapeau pour la prod, qui active tous les garde-fous
+  ci-dessous (digest, profil, placeholders, TLS vérifié, default deny, egress FQDN) quelles que soient les autres
+  valeurs, et exige `image.requireDigest: true` : `--set image.requireDigest=false` ne fait plus tomber les
+  garde-fous de prod, il est refusé.
+- `image.requireDigest: true` (ou `strict`) : refus sans `image.digest` au format `sha256:<64 hex>`. Rendre les
+  values de prod demande donc `--set image.digest=sha256:...`.
+- `config.allowLocalProfile: false` (ou `strict`) : refus d'un profil Spring contenant `local`.
+- `postgres.tls.required: true` (ou `strict`) : refus sans `postgres.tls.caConfigMap` (TLS vérifié obligatoire) ;
+  rendre les values de prod demande donc aussi `--set postgres.tls.caConfigMap=<ConfigMap>`. L'URL ajoute
   `channelBinding=require` (`postgres.tls.channelBinding`, pgjdbc 42.7.4).
-- Avec `image.requireDigest` (prod) : refus de toute valeur restée `<...>` (outputs Terraform non reportés).
+- `strict` ou `image.requireDigest` : refus de toute valeur restée `<...>` (outputs Terraform non reportés).
+  `strict` : `networkPolicy.enabled` + `networkPolicy.defaultDeny` obligatoires.
+- **Bris de glace** : `--set strict=false`, ou un rendu sans `values-azure-prod.yaml`, désactive d'un coup tous les
+  garde-fous de prod. C'est voulu (décision d'un opérateur, en incident) ; rien dans le chart ne peut l'empêcher.
+  Le contrôle côté cluster (label du namespace lu par `lookup`, ou admission Kyverno / Azure Policy) est au
+  backlog (ADR-0006).
 - `secrets.flywayUser.enabled` exige `secrets.externalSecrets.enabled` ; exclusif avec `migrations.job.enabled`.
 - `consumers[].apiKeyFile` doit être de la forme `API_KEY_SHA256_<NOM>` (un nom de fichier, jamais une valeur).
+- `networkPolicy.egress.fqdn` : `fqdns` et `extraDnsNames` n'acceptent que des noms exacts en minuscules (pas de
+  joker) ; `patterns` n'accepte que `*.<domaine>.<tld>` (`*`, `*.com`, `api.*.com`, `**.x.com` refusés) ;
+  `clusterDnsNames` que des noms sous `.cluster.local` ou `*.<ns>.svc.cluster.local`. Dans tous les
+  environnements : aucun nom ni motif (`fqdns`, `patterns`, `extraDnsNames`) sous un **domaine mutualisé**
+  (`core.windows.net`, `database.windows.net`, `azure-api.net`, `cloudfront.net`, `fastly.net`, `amazonaws.com`,
+  `github.io`, `herokuapp.com`, `co.uk`... 45 suffixes, liste `payment-app.sharedSuffixes`).
+  Avec `strict` (prod) : `fqdn.enabled` obligatoire, au moins un nom dans `fqdns`, `patterns` seulement avec
+  `allowPatterns: true`, labels punycode (`xn--`) seulement avec `allowPunycode: true`, et aucun nom réservé (`.example`, `.test`, `.invalid`, `.localhost`, `.local`, `.internal`,
+  `.lan`, `.home.arpa`, `example.com` / `.net` / `.org`) : rendre les values de prod demande donc aussi
+  `--set networkPolicy.egress.fqdn.fqdns[0]=<hôte de l'API du PSP>`.
 
 ## Points de sécurité
 
@@ -136,5 +156,42 @@ puis démarrée en `azure` échoue à la validation Flyway (migration appliquée
   capabilities, rootfs en lecture seule).
 - **Images** : en prod, déployer par `image.digest`. Au backlog : signature des images (Notation) et
   vérification à l'admission (Ratify + Azure Policy).
-- **NetworkPolicy** : entrée 8080 depuis l'ingress controller, sortie DNS, Postgres et HTTPS Internet. À
-  resserrer en prod sur les FQDN des PSP (Cilium `toFQDNs` ou Azure Firewall).
+- **NetworkPolicy** : entrée 8080 depuis l'ingress controller, sortie DNS, Postgres et HTTPS. Le HTTPS sortant
+  dépend de `networkPolicy.egress.fqdn.enabled` :
+  - `false` (défaut, kind local sans CRD Cilium) : HTTPS vers Internet (`0.0.0.0/0` hors plages privées et IMDS) ;
+  - `true` (`values-azure-dev.yaml`, `values-azure-prod.yaml`) : la règle Internet n'est **pas** rendue et une
+    `CiliumNetworkPolicy` (`payment-app-egress-fqdn`) n'autorise 443/TCP que vers `fqdns` (`matchName`) et
+    `patterns` (`matchPattern`). Les politiques Kubernetes et Cilium s'additionnent (union des autorisations) :
+    garder la règle Internet rendrait le filtrage par nom inutile. La même politique fait passer le DNS vers
+    CoreDNS par le proxy DNS de Cilium, qui associe les noms autorisés aux IP résolues. Exige Cilium avec filtrage
+    FQDN : sur AKS, ACNS sécurité (`aks_fqdn_filtering_enabled` de Terraform, payant).
+  - **DNS restreint** : `rules.dns` ne laisse résoudre que `fqdns`, `patterns`, `fqdn.extraDnsNames` (appli
+    seulement), l'hôte Postgres extrait de `config.dbUrl` (ignoré tant que c'est un placeholder `<...>` ou une IP :
+    en dev, reporter l'output `db_url`) et `fqdn.clusterDnsNames` (vide sur Azure : l'appli ne résout aucun nom
+    du cluster, et un Service ExternalName ferait suivre un nom quelconque par CoreDNS) ; tout autre nom reçoit
+    `REFUSED` (pas d'exfiltration par DNS vers un domaine quelconque). Liste jamais vide : sans aucun nom, un nom
+    `.invalid` impossible est rendu (une liste vide pourrait se lire « tout le DNS »). L'hôte de `config.dbUrl`
+    est vérifié quand le filtrage est actif : IP, nom court, ou nom DNS en minuscules sans point final, après un
+    éventuel `utilisateur:motdepasse@` ; une URL à plusieurs hôtes (`h1,h2`) est **refusée** (le DNS n'autoriserait
+    que le premier). Pour que cette liste soit la seule règle DNS, la NetworkPolicy n'autorise **plus** le port 53
+    dans ce mode (une autorisation L4 du port 53 rendrait toutes les requêtes permises). Le Job de migration a sa
+    propre `CiliumNetworkPolicy` (`payment-migrations-dns`, hook) : DNS limité à Postgres et au cluster, aucun
+    HTTPS (`extraDnsNames` ne s'y applique pas). Les pods passent en `dnsConfig.options ndots: "1"`, et c'est
+    **obligatoire** : le proxy répond `REFUSED` aux noms non autorisés et glibc arrête la liste de recherche sur
+    `REFUSED`. Avec `ndots: 5` (défaut), `psql-x.postgres.database.azure.com` serait d'abord demandé en
+    `psql-x...azure.com.payment.svc.cluster.local`, refusé, et ne serait jamais résolu. Seuls marchent les FQDN
+    autorisés, et les noms courts d'un namespace dont `*.<ns>.svc.cluster.local` est dans `clusterDnsNames`.
+  - **Source de la liste** : les hôtes appelés par les connecteurs PSP (`src/main/java/.../adapter/out/psp`). Le
+    seul PSP actuel, `SANDBOX`, est simulé dans le processus (`SimulatedSandboxPspApi`) : l'appli n'appelle aucun
+    hôte externe, la liste de dev est donc vide (aucun HTTPS sortant autorisé) et celle de prod est à renseigner
+    (le rendu échoue tant qu'elle est vide). Chaque nouveau connecteur HTTP ajoute le nom d'hôte de son URL d'API.
+  - **Hébergement mutualisé** : un PSP servi depuis un domaine partagé (`*.azurewebsites.net`, un bucket
+    `*.s3.amazonaws.com`, une distribution `*.cloudfront.net`...) est refusé, même en nom exact : ses IP frontales
+    servent aussi les sites d'autres clients. Demander au PSP son domaine propre (`api.<psp>.com`). La liste des
+    domaines mutualisés n'est pas exhaustive (pas de Public Suffix List dans Helm).
+  - **Limites** : filtrage fondé sur le DNS (une IP apprise reste autorisée le temps du TTL) ; un PSP derrière un
+    CDN partage ses IP avec d'autres sites, qui deviennent joignables par IP pendant ce TTL (pas de contrôle du
+    SNI) ; le filtrage ne s'applique qu'aux **pods** : nodes, pods `hostNetwork` et pods privilégiés sortent sans
+    filtre par la NAT Gateway, avec l'IP que les PSP mettent en liste blanche. La seule protection aujourd'hui est
+    le label PSA `restricted` du namespace (prérequis manuel, ci-dessus). En prod, la cible est Azure Firewall
+    dans le hub (exigence PCI-DSS 1.3.2 / 1.4, voir l'ADR-0006).

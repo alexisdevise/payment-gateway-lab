@@ -55,6 +55,7 @@ output "posture" {
     aks_sku_tier                  = module.aks.sku_tier
     aks_private_cluster           = module.aks.private_cluster_enabled
     aks_run_command               = module.aks.run_command_enabled
+    aks_fqdn_filtering            = module.aks.advanced_networking_security_enabled
     postgres_ha                   = module.postgres.high_availability_enabled
     postgres_geo_backup           = module.postgres.geo_redundant_backup_enabled
     acr_sku                       = module.acr.sku

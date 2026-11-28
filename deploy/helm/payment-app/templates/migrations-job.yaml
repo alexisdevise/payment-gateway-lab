@@ -118,6 +118,7 @@ spec:
     - Ingress
     - Egress
   egress:
+    {{- if not .Values.networkPolicy.egress.fqdn.enabled }}
     - to:
         - namespaceSelector:
             matchLabels:
@@ -130,6 +131,7 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    {{- end }}
     - to:
         {{- if .Values.networkPolicy.egress.postgres.cidr }}
         - ipBlock:
@@ -142,6 +144,42 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.networkPolicy.egress.postgres.port }}
+{{- if .Values.networkPolicy.egress.fqdn.enabled }}
+---
+# DNS du Job par le proxy DNS de Cilium, limité à l'hôte Postgres et aux noms du cluster (le Job détient les
+# identifiants DDL : pas d'exfiltration par DNS). Aucun HTTPS sortant : le Job ne parle qu'à Postgres.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: payment-migrations-dns
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "payment-app.labelsBase" . | nindent 4 }}
+    app.kubernetes.io/component: migrations
+  annotations:
+    helm.sh/hook: {{ $hookPre }}
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  description: "payment-migrations : DNS limité à Postgres et au cluster"
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: payment-migrations
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              {{- include "payment-app.dnsRulesBlock" (dict "root" . "psp" false) | nindent 14 }}
+{{- end }}
 {{- end }}
 ---
 # Job Flyway : pre-install et pre-upgrade, le schéma est migré AVANT que l'appli (nouvelle version) ne démarre.
@@ -172,6 +210,18 @@ spec:
     spec:
       restartPolicy: Never
       serviceAccountName: payment-migrations
+      {{- if and .Values.networkPolicy.enabled .Values.networkPolicy.egress.fqdn.enabled }}
+      # Filtrage FQDN : ndots "1" est OBLIGATOIRE, pas une optimisation. Le proxy DNS de Cilium répond REFUSED à
+      # tout nom non autorisé, et glibc arrête la liste de recherche sur REFUSED. Avec ndots 5 (défaut Kubernetes),
+      # psql-x.postgres.database.azure.com serait d'abord demandé en psql-x...azure.com.payment.svc.cluster.local :
+      # REFUSED, et le vrai nom ne serait jamais résolu. Avec ndots 1, un nom qui contient un point est demandé tel
+      # quel. Seuls marchent : les FQDN autorisés, et les noms courts d'un namespace listé dans clusterDnsNames
+      # ("*.<ns>.svc.cluster.local", le premier domaine de recherche).
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      {{- end }}
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
