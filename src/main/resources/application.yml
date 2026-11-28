@@ -46,3 +46,12 @@ payment:
   crypto:
     keys: {}
   consumers: []
+  # Background job resolving payments left INITIATED or with a pending capture / void / refund (client never retried).
+  # Safe on several replicas (optimistic lock + PSP idempotency keys, ADR-0004). Never runs in migrate-only mode.
+  reconciliation:
+    enabled: true
+    initial-delay: 30s
+    fixed-delay: 60s     # pause between the end of a run and the next one
+    min-age: 5m          # untouched for this long before a replay: well above the PSP call timeout
+    max-age: 24h         # no replay past this age of the first PSP attempt: below the PSP idempotency-key retention
+    batch-size: 100

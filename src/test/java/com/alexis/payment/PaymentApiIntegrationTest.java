@@ -1,14 +1,21 @@
 package com.alexis.payment;
 
 import com.alexis.payment.adapter.out.crypto.AesGcmPayloadCipher;
+import com.alexis.payment.adapter.in.scheduling.ReconciliationScheduler;
 import com.alexis.payment.adapter.out.psp.sandbox.SimulatedSandboxPspApi;
 import com.alexis.payment.domain.model.IdempotencyKey;
 import com.alexis.payment.domain.model.MerchantId;
+import com.alexis.payment.domain.model.PaymentId;
+import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase;
+import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.Outcome;
+import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.ReconcileCommand;
+import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.Resolution;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.context.ApplicationContext;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
@@ -23,6 +30,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -39,6 +47,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * End to end through HTTP, Spring, Flyway and a real PostgreSQL (Testcontainers).
  * Uses the "local" profile for consumers / demo PSP contracts. The test owns its secrets (no .env in CI):
  * the AES key and the SHA-256 of the API keys below; the datasource comes from Testcontainers via @ServiceConnection.
+ * The reconciliation scheduler is disabled here; its trigger is covered by {@code ReconciliationSchedulerTest}.
  */
 @Testcontainers
 @ActiveProfiles("local")
@@ -46,7 +55,9 @@ import static org.assertj.core.api.Assertions.assertThat;
         "PAYMENT_CRYPTO_KEY_DEV=OR+gyWqOKMP+WybfmCTzFW1LYLAZ6u2d5zCW46iv4fI=",
         "API_KEY_SHA256_CHECKOUT_WEB=180571dc3b0a005f768df736f1f36be396b48b5827f9caf4bc8352f4efdec9c6",
         "API_KEY_SHA256_MERCHANT_BACKOFFICE=f42484cc93a1f4e1fff048dbb7d6b1f0a8884901c4cd369a3d4a4123dc3c5799",
-        "API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE=937158f3e31cbaa45fab25a1a6d82b119eb8e17bd9c1ffdcea3d85e1692a43cd"})
+        "API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE=937158f3e31cbaa45fab25a1a6d82b119eb8e17bd9c1ffdcea3d85e1692a43cd",
+        // The reconciliation tests run the job themselves: no scheduled run may race with them.
+        "payment.reconciliation.enabled=false"})
 class PaymentApiIntegrationTest {
 
     @Container
@@ -66,6 +77,10 @@ class PaymentApiIntegrationTest {
     JdbcTemplate jdbc;
     @Autowired
     SimulatedSandboxPspApi sandboxPsp;
+    @Autowired
+    ReconcilePaymentsUseCase reconciliation;
+    @Autowired
+    ApplicationContext context;
 
     @Test
     void full_lifecycle_authorize_capture_partial_refunds() {
@@ -227,6 +242,78 @@ class PaymentApiIntegrationTest {
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
         assertThat(response.getBody().get("code").asText()).isEqualTo("amount_exceeded");
+    }
+
+    @Test
+    void reconciliation_completes_a_refund_whose_psp_answer_was_lost() {
+        ResponseEntity<JsonNode> auth = authorize(newKey(), 10_00, "tok_visa_4242");
+        String id = auth.getBody().get("payment_id").asText();
+        String authorizationRef = auth.getBody().get("psp_reference").asText();
+        merchant(MERCHANT_KEY, "/" + id + "/capture", null, Map.of());
+        String refundKey = newKey();
+
+        // The PSP refunds, but its answer is lost: the claim stays, payment_db does not know the outcome.
+        sandboxPsp.loseResponses(true);
+        try {
+            assertThat(merchant(MERCHANT_KEY, "/" + id + "/refund", refundKey, Map.of("amount_minor", 4_00))
+                    .getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        } finally {
+            sandboxPsp.loseResponses(false);
+        }
+        assertThat(jdbc.queryForObject("select pending_op_type from payment_transaction where id = ?::uuid",
+                String.class, id)).isEqualTo("REFUND");
+        assertThat(sandboxPsp.refundedMinor(authorizationRef)).as("already paid back by the PSP").isEqualTo(4_00);
+        ageUnresolvedPayment(id); // the client never retries
+
+        List<Outcome> outcomes = reconcileOnce(id);
+
+        assertThat(outcomes).extracting(Outcome::resolution).containsExactly(Resolution.APPROVED);
+        long recorded = jdbc.queryForObject("select refunded_minor from payment_transaction where id = ?::uuid",
+                Long.class, id);
+        assertThat(recorded).isEqualTo(4_00);
+        assertThat(sandboxPsp.refundedMinor(authorizationRef)).as("refunded by the PSP vs recorded in payment_db")
+                .isEqualTo(recorded);
+        assertThat(jdbc.queryForObject("select pending_op_type from payment_transaction where id = ?::uuid",
+                String.class, id)).isNull();
+        // A late client retry of the same refund is now a plain replay.
+        ResponseEntity<JsonNode> retry = merchant(MERCHANT_KEY, "/" + id + "/refund", refundKey,
+                Map.of("amount_minor", 4_00));
+        assertThat(retry.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(retry.getHeaders().getFirst("Idempotent-Replayed")).isEqualTo("true");
+        assertThat(sandboxPsp.refundedMinor(authorizationRef)).isEqualTo(4_00);
+    }
+
+    @Test
+    void reconciliation_completes_an_authorization_whose_psp_answer_was_lost() {
+        String key = newKey();
+        sandboxPsp.loseResponses(true);
+        try {
+            assertThat(authorize(key, 10_00, "tok_visa_4242").getStatusCode())
+                    .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        } finally {
+            sandboxPsp.loseResponses(false);
+        }
+        String id = jdbc.queryForObject("select id::text from payment_transaction where idempotency_key = ?",
+                String.class, key);
+        ageUnresolvedPayment(id);
+
+        assertThat(reconcileOnce(id)).extracting(Outcome::resolution).containsExactly(Resolution.APPROVED);
+        assertThat(jdbc.queryForObject("select status from payment_transaction where id = ?::uuid",
+                String.class, id)).isEqualTo("AUTHORIZED");
+        assertThat(context.getBeanNamesForType(ReconciliationScheduler.class))
+                .as("payment.reconciliation.enabled=false: no scheduled trigger").isEmpty();
+    }
+
+    /** Moves updated_at back, as if the payment had been left alone for an hour. */
+    private void ageUnresolvedPayment(String id) {
+        jdbc.update("update payment_transaction set updated_at = updated_at - interval '1 hour' where id = ?::uuid", id);
+    }
+
+    /** One run of the job with the application.yml thresholds; other tests' rows are ignored. */
+    private List<Outcome> reconcileOnce(String id) {
+        PaymentId paymentId = new PaymentId(UUID.fromString(id));
+        return reconciliation.reconcile(new ReconcileCommand(Duration.ofMinutes(5), Duration.ofHours(24), 100))
+                .outcomes().stream().filter(o -> o.paymentId().equals(paymentId)).toList();
     }
 
     // ------------------------------------------------------------------ helpers

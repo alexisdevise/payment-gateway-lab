@@ -8,6 +8,7 @@ import com.alexis.payment.adapter.out.psp.RoutingPspAdapter;
 import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspConnector;
 import com.alexis.payment.adapter.out.psp.sandbox.SimulatedSandboxPspApi;
 import com.alexis.payment.application.PaymentService;
+import com.alexis.payment.application.ReconciliationService;
 import com.alexis.payment.domain.port.out.PaymentRepositoryPort;
 import com.alexis.payment.domain.port.out.PspAdapterPort;
 import com.alexis.payment.domain.port.out.PspContractPort;
@@ -36,6 +37,13 @@ class PaymentConfiguration {
     PaymentService paymentService(PaymentRepositoryPort payments, PspContractPort contracts, PspAdapterPort psp,
                                   Clock clock) {
         return new PaymentService(payments, contracts, psp, clock);
+    }
+
+    /** Always defined; the scheduler that triggers it is optional (ReconciliationSchedulingConfiguration). */
+    @Bean
+    ReconciliationService reconciliationService(PaymentRepositoryPort payments, PspContractPort contracts,
+                                                PspAdapterPort psp, Clock clock) {
+        return new ReconciliationService(payments, contracts, psp, clock);
     }
 
     @Bean

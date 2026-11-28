@@ -49,4 +49,8 @@ concurrent refunds with distinct keys could both be executed by the PSP while `p
   claim step is removed (the simulated PSP refunds more than the database records) and passes with it.
 - Also: unique-constraint detection through Hibernate's constraint name, CHECK violations no longer reported as 409,
   client-facing 400 messages limited to request mapping, generic 500 ProblemDetail, defensive payload checks.
-- Still open: no reconciliation job for `INITIATED` payments and pending operations (`ix_payment_unresolved`).
+- Then: reconciliation job (`ReconciliationService` + `@Scheduled` `ReconciliationScheduler`, `payment.reconciliation.*`)
+  replays unresolved payments with the same PSP idempotency key; PSP call building shared with `PaymentService` in
+  `PspCalls`; payments older than `max-age` are left for manual review (ADR-0004). Its tests were checked against
+  deliberately broken code (no save, no age checks, no concurrent-update catch, another PSP key -> double refund).
+- Still open: PSP status lookup for payments too old to replay; outbox for back-office operations.

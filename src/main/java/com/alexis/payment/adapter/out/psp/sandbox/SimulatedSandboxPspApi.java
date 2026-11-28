@@ -12,6 +12,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>anything else -> approved</li>
  * </ul>
  * Like a real PSP it de-duplicates on the idempotency key: the same key always returns the first result.
+ * {@link #loseResponses(boolean)} simulates a timeout AFTER the PSP processed the call (outcome unknown to us).
  */
 public class SimulatedSandboxPspApi implements SandboxPspApi {
 
@@ -20,41 +21,54 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
 
     private final Map<String, SandboxResult> responsesByIdempotencyKey = new ConcurrentHashMap<>();
     private final Map<String, Long> refundedMinorByAuthorization = new ConcurrentHashMap<>();
+    private volatile boolean losingResponses;
 
     @Override
     public SandboxResult authorize(AuthorizeCall call) {
         if (UNAVAILABLE_TOKEN.equals(call.paymentMethodToken())) {
             return new SandboxResult("error", null, "upstream_timeout"); // not memoized: outcome unknown
         }
-        return responsesByIdempotencyKey.computeIfAbsent(call.idempotencyKey(), k ->
+        return answer(responsesByIdempotencyKey.computeIfAbsent(call.idempotencyKey(), k ->
                 DECLINE_TOKEN.equals(call.paymentMethodToken())
                         ? new SandboxResult("refused", null, "card_declined")
-                        : approved("auth"));
+                        : approved("auth")));
     }
 
     @Override
     public SandboxResult capture(String merchantAccount, String authorizationId, long amountMinor, String currency,
                                  String idempotencyKey) {
-        return responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> approved("cap"));
+        return answer(responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> approved("cap")));
     }
 
     @Override
     public SandboxResult cancel(String merchantAccount, String authorizationId, String idempotencyKey) {
-        return responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> approved("cnl"));
+        return answer(responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> approved("cnl")));
     }
 
     @Override
     public SandboxResult refund(String merchantAccount, String authorizationId, long amountMinor, String currency,
                                 String idempotencyKey) {
-        return responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> {
+        return answer(responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> {
             refundedMinorByAuthorization.merge(authorizationId, amountMinor, Long::sum);
             return approved("ref");
-        });
+        }));
     }
 
     /** What the PSP actually paid back on an authorization: lets tests compare it with what payment_db recorded. */
     public long refundedMinor(String authorizationId) {
         return refundedMinorByAuthorization.getOrDefault(authorizationId, 0L);
+    }
+
+    /**
+     * While true, every call is processed and memoized as usual, but its answer is lost on the way back (we get a
+     * technical error). A later call with the same idempotency key gets the real, first result.
+     */
+    public void loseResponses(boolean lose) {
+        this.losingResponses = lose;
+    }
+
+    private SandboxResult answer(SandboxResult processed) {
+        return losingResponses ? new SandboxResult("error", null, "response_lost") : processed;
     }
 
     private static SandboxResult approved(String prefix) {

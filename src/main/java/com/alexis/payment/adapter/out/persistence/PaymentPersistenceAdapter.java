@@ -19,10 +19,13 @@ import com.alexis.payment.domain.port.out.PaymentRepositoryPort;
 import com.alexis.payment.domain.port.out.PspContractPort;
 import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.Limit;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -66,6 +69,13 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
     public Optional<PaymentOperation> findOperation(PaymentId paymentId, IdempotencyKey operationKey) {
         return operations.findByPaymentIdAndIdempotencyKey(paymentId.value(), operationKey.value())
                 .map(PaymentPersistenceAdapter::toDomain);
+    }
+
+    @Override
+    public List<PaymentTransaction> findUnresolved(Instant updatedFrom, Instant updatedBefore, int limit) {
+        return payments.findUnresolved(updatedFrom, updatedBefore, Limit.of(limit)).stream()
+                .map(this::toDomain)
+                .toList();
     }
 
     @Override

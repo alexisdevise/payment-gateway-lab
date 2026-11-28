@@ -30,6 +30,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -285,6 +286,17 @@ class PaymentServiceTest {
         }
 
         @Override
+        public List<PaymentTransaction> findUnresolved(Instant updatedFrom, Instant updatedBefore, int limit) {
+            return rows.values().stream()
+                    .filter(p -> p.status() == PaymentStatus.INITIATED || p.pendingOperation() != null)
+                    .filter(p -> p.updatedAt().isAfter(updatedFrom) && !p.updatedAt().isAfter(updatedBefore))
+                    .sorted(Comparator.comparing(PaymentTransaction::updatedAt))
+                    .limit(limit)
+                    .map(this::copy)
+                    .toList();
+        }
+
+        @Override
         public PaymentTransaction insert(PaymentTransaction p) {
             boolean duplicate = rows.values().stream()
                     .anyMatch(r -> r.merchantId().equals(p.merchantId()) && r.idempotencyKey().equals(p.idempotencyKey()));
@@ -337,6 +349,7 @@ class PaymentServiceTest {
         final List<String> pspIdempotencyKeys = new ArrayList<>();
         final List<String> refundKeys = new ArrayList<>();
         final List<String> captureKeys = new ArrayList<>();
+        final List<String> voidKeys = new ArrayList<>();
         Runnable duringNextRefund;
         int authorizeCalls;
         int captureCalls;
@@ -362,6 +375,7 @@ class PaymentServiceTest {
 
         @Override
         public PspResponse voidAuthorization(PspContract c, PspReference a, String key) {
+            voidKeys.add(key);
             return respond();
         }
 

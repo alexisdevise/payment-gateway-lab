@@ -1,7 +1,7 @@
 # ADR-0004 — No DB transaction during PSP calls, optimistic locking
 
 - Status: accepted
-- Date: 2026-11-19, revised 2026-11-28 (pending follow-up operation)
+- Date: 2026-11-19, revised 2026-11-28 (pending follow-up operation, then reconciliation job)
 
 ## Context
 A PSP call takes 200 ms to several seconds. Holding a DB transaction (and a row lock) during that time exhausts
@@ -30,8 +30,84 @@ Losing the claim race returns `409 concurrent_update` **before** the PSP is call
   one was recorded (`PaymentApiIntegrationTest.concurrent_refunds_never_pay_back_more_than_recorded`).
 - − Follow-ups on one payment are serialized: a merchant back-office firing several refunds in parallel gets 409s
   and must retry them one after the other.
-- − A payment whose PSP outcome stays unknown is blocked until a retry or a reconciliation job resolves it. That
-  job (query the PSP by idempotency key for rows matched by `ix_payment_unresolved`) is not implemented yet.
+- − A payment whose PSP outcome stays unknown is blocked until a retry or the reconciliation job resolves it
+  (below): up to `min-age` + `fixed-delay` (about 6 min with the defaults) when the client never retries.
+
+## Reconciliation job (revision 2026-11-28)
+
+### Context
+If the client never retries, an `INITIATED` payment or a claimed follow-up stays unresolved forever, and a claimed
+follow-up blocks every other follow-up on that payment.
+
+### Decision
+`ReconciliationService` (application layer, port `ReconcilePaymentsUseCase`), triggered by
+`ReconciliationScheduler` (inbound adapter, `@Scheduled`) on every replica:
+1. loads at most `batch-size` unresolved payments (`status = 'INITIATED' OR pending_op_type IS NOT NULL`, the
+   predicate of `ix_payment_unresolved`), all merchants, with `now - max-age < updated_at <= now - min-age`,
+   oldest `updated_at` first;
+2. **replays the very same PSP request with the same PSP idempotency key** as the first attempt
+   (`<id>:authorize`, `<id>:capture:<amount>`, `<id>:void`, `<id>:refund:<client key>`). No new port method: a PSP
+   that de-duplicates on its idempotency key returns the result it already produced, or executes the request if it
+   never received it, exactly what a client retry does. Request building and result handling are shared with
+   `PaymentService` in `PspCalls`, so the two paths cannot drift apart;
+3. applies the answer through the usual domain transitions: Approved -> `markAuthorized` / `capture` /
+   `voidAuthorization` / `refund`; Declined -> `markAuthorizationDeclined` (payment `FAILED`) or
+   `recordDeclinedOperation` (journaled, claim released, state unchanged); Unavailable -> **nothing written**
+   (no version bump, `updated_at` unchanged), the next run tries again;
+4. saves with the version loaded **before** the PSP call.
+
+What is never replayed:
+- **`min-age`** (default 5 min): a payment touched recently may still have a request in flight. It must stay well
+  above the PSP call timeout. Breaking it is not a correctness problem (same key, optimistic lock), only a
+  `409 concurrent_update` for the slow client.
+- **`max-age`** (default 24 h), counted from the **first** PSP attempt (`created_at` for an authorization,
+  `pending_op_started_at` for a follow-up; `updated_at` moves on every client retry): past the PSP's
+  idempotency-key retention a replay could execute the operation a second time (a second refund). Such payments
+  are never sent to the PSP; each run reports their ids as `MANUAL_REVIEW` (WARN log) until a human resolves them
+  with the PSP back office. `max-age` must be set below the retention of every PSP in use.
+- INITIATED authorizations are replayed like follow-ups (the encrypted payload is stored, the connector decrypts
+  it in memory as on the first call). An old one is **not** marked `FAILED` (`reconciliation_timeout`): without a
+  PSP status-lookup endpoint we cannot confirm that the PSP holds no authorization, and a wrong `FAILED` hides money
+  held on the customer's card. A late approval is acceptable: the consumer sees it with `GET`, the merchant voids
+  it if the order was abandoned, otherwise the authorization expires at the PSP.
+
+Concurrency between replicas, and with client retries, relies on the existing optimistic lock only:
+- two replicas loading the same payment both replay the PSP call with the same key: the PSP gives both the same
+  result and executes the operation at most once;
+- both then save with the version they loaded: one wins, the other gets `ConcurrentPaymentUpdateException` and
+  skips that payment (`CONCURRENT_UPDATE`); a client retry racing with the job ends the same way;
+- the job claims nothing of its own (no extra version bump before the PSP call). A claim would only save a
+  duplicate, idempotent PSP call, at the cost of one more write per payment and per run, and it would make a
+  concurrent client retry fail with 409 for nothing. No leader election, no lock table;
+- one failing payment (missing contract, bug) is reported as `ERROR` with its exception class name and does not
+  stop the batch.
+
+Configuration `payment.reconciliation.*` (`application.yml`): `enabled` (default `true`; the scheduler bean does not
+exist when it is `false` or unset), `initial-delay` 30 s, `fixed-delay` 60 s, `min-age` 5 min, `max-age` 24 h,
+`batch-size` 100. Migrate-only mode never runs it: that context has no component scan. Logs carry payment ids,
+operation types and outcomes only, never amounts, tokens, PSP references or payloads.
+
+### Consequences
+- + No payment stays unresolved because a client gave up; a claimed follow-up no longer blocks a payment forever.
+- + Safe on any number of replicas without coordination.
+- + Proven by `ReconciliationServiceTest` (approved, declined, unavailable, concurrent update skipped, too recent,
+  too old, batch order) and by `PaymentApiIntegrationTest.reconciliation_completes_a_refund_whose_psp_answer_was_lost`:
+  the sandbox PSP refunds but its answer is lost, the job replays the call, and the amount refunded by the PSP
+  equals `refunded_minor` (the test fails with a double refund if the replay uses another PSP key).
+- − Every replica replays the same batch: N replicas mean up to N identical PSP calls per unresolved payment and
+  run. Acceptable while unresolved payments are rare; otherwise batch with `FOR UPDATE SKIP LOCKED` or move to a
+  single scheduled Job.
+- − Payments still `Unavailable` stay first in the `updated_at` order (nothing is written): with more than
+  `batch-size` of them during a long PSP outage, newer ones wait for the outage to end.
+- − Key rotation: a removed crypto key makes the connector decline the replayed authorization locally
+  (`invalid_consumer_payload`) without reaching the PSP, although the first attempt may have been authorized.
+  Old keys must stay configured until no `INITIATED` payment uses them (same constraint as for client retries).
+- − `max-age` relies on the configured PSP retention; the sandbox PSP keeps its keys forever.
+
+### Next steps
+- PSP status-lookup port (query by idempotency key) to resolve `MANUAL_REVIEW` payments automatically and mark
+  never-authorized ones `FAILED` (`reconciliation_timeout`).
+- Metrics per resolution (`MANUAL_REVIEW` count as an alert) with the observability batch.
 
 ## Rejected
 - `SELECT ... FOR UPDATE` across the PSP call: simplest correctness, worst scalability.
