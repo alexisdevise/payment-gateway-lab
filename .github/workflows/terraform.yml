@@ -94,8 +94,10 @@ jobs:
   #  -refresh=false : sans rôle sur le plan de données Key Vault, Terraform ne peut pas relire les secrets. Limite :
   #                   le plan compare le code au state, pas à la réalité ; une dérive (modif. hors Terraform) n'y
   #                   apparaît pas. Elle apparaîtra au plan-dev de main (identité dev-plan, avec refresh).
+  # Jobs Azure (plan / apply) : ignorés tant que la variable de dépôt AZURE_TENANT_ID n'existe pas (aucune
+  # souscription branchée) ; les jobs suivants, qui en dépendent, sont ignorés avec eux.
   plan-pr:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && vars.AZURE_TENANT_ID != ''
     needs: static
     runs-on: ubuntu-24.04
     permissions:
@@ -190,7 +192,7 @@ jobs:
   # Le plan est enregistré (tfplan) et c'est lui qui est appliqué : si le state a bougé entre-temps, Terraform
   # refuse un plan périmé. -lock=false au plan (identité de lecture), verrou pris par l'apply.
   plan-dev:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AZURE_TENANT_ID != ''
     needs: static
     runs-on: ubuntu-24.04
     environment: dev-plan # restreint à main, sans relecteur ; identité dev-plan
