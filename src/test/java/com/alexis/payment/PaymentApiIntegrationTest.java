@@ -10,24 +10,24 @@ import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase;
 import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.Outcome;
 import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.ReconcileCommand;
 import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.Resolution;
-import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureRestTestClient;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
-import org.springframework.context.ApplicationContext;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
-import org.springframework.http.HttpEntity;
+import org.springframework.context.ApplicationContext;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
-import org.testcontainers.containers.PostgreSQLContainer;
+import org.springframework.test.web.servlet.client.EntityExchangeResult;
+import org.springframework.test.web.servlet.client.RestTestClient;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.JsonNode;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -51,6 +51,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @Testcontainers
 @ActiveProfiles("local")
+@AutoConfigureRestTestClient
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "PAYMENT_CRYPTO_KEY_DEV=OR+gyWqOKMP+WybfmCTzFW1LYLAZ6u2d5zCW46iv4fI=",
         "API_KEY_SHA256_CHECKOUT_WEB=180571dc3b0a005f768df736f1f36be396b48b5827f9caf4bc8352f4efdec9c6",
@@ -62,7 +63,7 @@ class PaymentApiIntegrationTest {
 
     @Container
     @ServiceConnection
-    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:16-alpine");
 
     private static final String ECOMMERCE_KEY = "dev-ecommerce-key-local";
     private static final String MERCHANT_KEY = "dev-merchant-bo-key-change-me";
@@ -70,7 +71,7 @@ class PaymentApiIntegrationTest {
     private static final String CUSTOMER_EMAIL = "jane.doe@example.com";
 
     @Autowired
-    TestRestTemplate http;
+    RestTestClient http;
     @Autowired
     AesGcmPayloadCipher cipher;
     @Autowired
@@ -88,16 +89,16 @@ class PaymentApiIntegrationTest {
         ResponseEntity<JsonNode> auth = authorize(key, 49_90, "tok_visa_4242");
 
         assertThat(auth.getStatusCode()).isEqualTo(HttpStatus.CREATED);
-        assertThat(auth.getBody().get("status").asText()).isEqualTo("AUTHORIZED");
-        String id = auth.getBody().get("payment_id").asText();
+        assertThat(auth.getBody().get("status").asString()).isEqualTo("AUTHORIZED");
+        String id = auth.getBody().get("payment_id").asString();
 
         ResponseEntity<JsonNode> capture = merchant(MERCHANT_KEY, "/" + id + "/capture", null, Map.of());
-        assertThat(capture.getBody().get("status").asText()).isEqualTo("CAPTURED");
+        assertThat(capture.getBody().get("status").asString()).isEqualTo("CAPTURED");
 
         merchant(MERCHANT_KEY, "/" + id + "/refund", newKey(), Map.of("amount_minor", 10_00));
         ResponseEntity<JsonNode> last = merchant(MERCHANT_KEY, "/" + id + "/refund", newKey(), Map.of("amount_minor", 39_90));
 
-        assertThat(last.getBody().get("status").asText()).isEqualTo("REFUNDED");
+        assertThat(last.getBody().get("status").asString()).isEqualTo("REFUNDED");
         assertThat(jdbc.queryForObject("select count(*) from payment_operation where payment_id = ?::uuid",
                 Integer.class, id)).isEqualTo(4);
     }
@@ -105,7 +106,7 @@ class PaymentApiIntegrationTest {
     @Test
     void database_never_contains_consumer_plaintext() {
         String key = newKey();
-        String id = authorize(key, 12_00, "tok_visa_4242").getBody().get("payment_id").asText();
+        String id = authorize(key, 12_00, "tok_visa_4242").getBody().get("payment_id").asString();
 
         byte[] stored = jdbc.queryForObject("select encrypted_payload from payment_transaction where id = ?::uuid",
                 byte[].class, id);
@@ -127,9 +128,9 @@ class PaymentApiIntegrationTest {
         assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(replay.getHeaders().getFirst("Idempotent-Replayed")).isEqualTo("true");
         assertThat(replay.getBody().get("payment_id")).isEqualTo(first.getBody().get("payment_id"));
-        assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
+        assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_CONTENT);
         assertThat(conflict.getHeaders().getContentType()).isEqualTo(MediaType.APPLICATION_PROBLEM_JSON);
-        assertThat(conflict.getBody().get("code").asText()).isEqualTo("idempotency_key_reused");
+        assertThat(conflict.getBody().get("code").asString()).isEqualTo("idempotency_key_reused");
     }
 
     @Test
@@ -154,8 +155,8 @@ class PaymentApiIntegrationTest {
     @Test
     void concurrent_refunds_never_pay_back_more_than_recorded() throws Exception {
         ResponseEntity<JsonNode> auth = authorize(newKey(), 10_00, "tok_visa_4242");
-        String id = auth.getBody().get("payment_id").asText();
-        String authorizationRef = auth.getBody().get("psp_reference").asText();
+        String id = auth.getBody().get("payment_id").asString();
+        String authorizationRef = auth.getBody().get("psp_reference").asString();
         merchant(MERCHANT_KEY, "/" + id + "/capture", null, Map.of());
 
         // 8 distinct refunds of 3.00 race on a 10.00 capture: at most 3 may succeed, and the PSP must agree.
@@ -185,8 +186,8 @@ class PaymentApiIntegrationTest {
         ResponseEntity<JsonNode> response = authorize(newKey(), 10_00, SimulatedSandboxPspApi.DECLINE_TOKEN);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
-        assertThat(response.getBody().get("status").asText()).isEqualTo("FAILED");
-        assertThat(response.getBody().get("failure_code").asText()).isEqualTo("card_declined");
+        assertThat(response.getBody().get("status").asString()).isEqualTo("FAILED");
+        assertThat(response.getBody().get("failure_code").asString()).isEqualTo("card_declined");
     }
 
     @Test
@@ -205,13 +206,13 @@ class PaymentApiIntegrationTest {
         String payloadOfAnotherPayment = payloadFor(newKey());
         ResponseEntity<JsonNode> response = authorize(newKey(), 10_00, "tok_visa_4242", payloadOfAnotherPayment);
 
-        assertThat(response.getBody().get("status").asText()).isEqualTo("FAILED");
-        assertThat(response.getBody().get("failure_code").asText()).isEqualTo("invalid_consumer_payload");
+        assertThat(response.getBody().get("status").asString()).isEqualTo("FAILED");
+        assertThat(response.getBody().get("failure_code").asString()).isEqualTo("invalid_consumer_payload");
     }
 
     @Test
     void channels_are_isolated() {
-        String id = authorize(newKey(), 10_00, "tok_visa_4242").getBody().get("payment_id").asText();
+        String id = authorize(newKey(), 10_00, "tok_visa_4242").getBody().get("payment_id").asString();
 
         // ECOMMERCE key cannot capture
         assertThat(merchant(ECOMMERCE_KEY, "/" + id + "/capture", null, Map.of()).getStatusCode())
@@ -229,26 +230,26 @@ class PaymentApiIntegrationTest {
         ResponseEntity<JsonNode> response = authorize(newKey(), 10_00, "4111111111111111");
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
-        assertThat(response.getBody().get("detail").asText()).doesNotContain("4111111111111111");
+        assertThat(response.getBody().get("detail").asString()).doesNotContain("4111111111111111");
     }
 
     @Test
     void cannot_refund_more_than_captured() {
-        String id = authorize(newKey(), 10_00, "tok_visa_4242").getBody().get("payment_id").asText();
+        String id = authorize(newKey(), 10_00, "tok_visa_4242").getBody().get("payment_id").asString();
         merchant(MERCHANT_KEY, "/" + id + "/capture", null, Map.of("amount_minor", 6_00));
 
         ResponseEntity<JsonNode> response = merchant(MERCHANT_KEY, "/" + id + "/refund", newKey(),
                 Map.of("amount_minor", 7_00));
 
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_ENTITY);
-        assertThat(response.getBody().get("code").asText()).isEqualTo("amount_exceeded");
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNPROCESSABLE_CONTENT);
+        assertThat(response.getBody().get("code").asString()).isEqualTo("amount_exceeded");
     }
 
     @Test
     void reconciliation_completes_a_refund_whose_psp_answer_was_lost() {
         ResponseEntity<JsonNode> auth = authorize(newKey(), 10_00, "tok_visa_4242");
-        String id = auth.getBody().get("payment_id").asText();
-        String authorizationRef = auth.getBody().get("psp_reference").asText();
+        String id = auth.getBody().get("payment_id").asString();
+        String authorizationRef = auth.getBody().get("psp_reference").asString();
         merchant(MERCHANT_KEY, "/" + id + "/capture", null, Map.of());
         String refundKey = newKey();
 
@@ -331,7 +332,7 @@ class PaymentApiIntegrationTest {
                 "psp_token", token,
                 "encrypted_consumer_payload", payload,
                 "payload_key_id", "dev-2026-11");
-        return http.exchange("/api/v1/checkout/payments", HttpMethod.POST, new HttpEntity<>(body, headers), JsonNode.class);
+        return post("/api/v1/checkout/payments", headers, body);
     }
 
     private ResponseEntity<JsonNode> merchant(String apiKey, String path, String idempotencyKey, Map<String, Object> body) {
@@ -339,8 +340,17 @@ class PaymentApiIntegrationTest {
         if (idempotencyKey != null) {
             headers.set("Idempotency-Key", idempotencyKey);
         }
-        return http.exchange("/api/v1/merchant/payments" + path, HttpMethod.POST, new HttpEntity<>(body, headers),
-                JsonNode.class);
+        return post("/api/v1/merchant/payments" + path, headers, body);
+    }
+
+    /** Any status is returned as is (no exception on 4xx / 5xx), with the ProblemDetail or payment as JSON. */
+    private ResponseEntity<JsonNode> post(String uri, HttpHeaders headers, Map<String, Object> body) {
+        EntityExchangeResult<JsonNode> result = http.post().uri(uri)
+                .headers(h -> h.addAll(headers))
+                .body(body)
+                .exchange()
+                .returnResult(JsonNode.class);
+        return new ResponseEntity<>(result.getResponseBody(), result.getResponseHeaders(), result.getStatus());
     }
 
     private static HttpHeaders headers(String apiKey) {

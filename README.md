@@ -1,6 +1,6 @@
 # payment-gateway-lab
 
-Zero-trust **Payment Proxy API** in **Java 21 / Spring Boot 3.4**, **hexagonal architecture**, PostgreSQL + Flyway,
+Zero-trust **Payment Proxy API** in **Java 21 / Spring Boot 4.2**, **hexagonal architecture**, PostgreSQL + Flyway,
 running on **Kubernetes**: `kind` locally, AKS on Azure (Helm chart + Terraform).
 
 > **Why this repo.** After 8 years designing payment and SaaS backends on .NET / Azure, I am getting back into

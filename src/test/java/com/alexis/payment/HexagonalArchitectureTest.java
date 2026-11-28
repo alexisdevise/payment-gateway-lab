@@ -15,7 +15,9 @@ class HexagonalArchitectureTest {
     static final ArchRule domain_is_framework_agnostic = noClasses()
             .that().resideInAnyPackage("..domain..", "..application..")
             .should().dependOnClassesThat().resideInAnyPackage(
-                    "org.springframework..", "jakarta.persistence..", "com.fasterxml.jackson..", "org.hibernate..");
+                    // Jackson 3 lives in tools.jackson (com.fasterxml.jackson kept: Jackson 2 annotations, azure-core)
+                    "org.springframework..", "jakarta.persistence..", "com.fasterxml.jackson..", "tools.jackson..",
+                    "org.hibernate..");
 
     @ArchTest
     static final ArchRule domain_does_not_depend_on_adapters = noClasses()

@@ -8,11 +8,10 @@ import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspApi.SandboxResult;
 import com.alexis.payment.domain.model.Money;
 import com.alexis.payment.domain.model.PspContract;
 import com.alexis.payment.domain.model.PspReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import tools.jackson.databind.json.JsonMapper;
 
-import java.io.IOException;
 import java.util.Arrays;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -27,12 +26,12 @@ public class SandboxPspConnector implements PspConnector {
     private static final Logger log = LoggerFactory.getLogger(SandboxPspConnector.class);
 
     private final AesGcmPayloadCipher cipher;
-    private final ObjectMapper objectMapper;
+    private final JsonMapper jsonMapper;
     private final SandboxPspApi api;
 
-    public SandboxPspConnector(AesGcmPayloadCipher cipher, ObjectMapper objectMapper, SandboxPspApi api) {
+    public SandboxPspConnector(AesGcmPayloadCipher cipher, JsonMapper jsonMapper, SandboxPspApi api) {
         this.cipher = cipher;
-        this.objectMapper = objectMapper;
+        this.jsonMapper = jsonMapper;
         this.api = api;
     }
 
@@ -46,10 +45,10 @@ public class SandboxPspConnector implements PspConnector {
         AuthorizeCall call;
         try {
             call = toAuthorizeCall(request, decrypt(request));
-        } catch (IOException | RuntimeException e) {
-            // RuntimeException (PayloadDecryptionException included) as a safety net: any failure before the PSP call
-            // must decline the payment, not leave it INITIATED. Only the class name is logged: exception messages
-            // (Jackson's in particular) may quote payload content.
+        } catch (RuntimeException e) {
+            // JacksonException (unchecked since Jackson 3), PayloadDecryptionException, and any other RuntimeException
+            // as a safety net: any failure before the PSP call must decline the payment, not leave it INITIATED. Only
+            // the class name is logged: exception messages (Jackson's in particular) may quote payload content.
             log.warn("Consumer payload rejected for payment {}: {}", request.paymentId(), e.getClass().getSimpleName());
             return new PspResponse.Declined("invalid_consumer_payload");
         }
@@ -96,11 +95,11 @@ public class SandboxPspConnector implements PspConnector {
                 amount.currency().getCurrencyCode(), key));
     }
 
-    private ConsumerPayload decrypt(AuthorizationRequest request) throws IOException {
+    private ConsumerPayload decrypt(AuthorizationRequest request) {
         byte[] plaintext = cipher.decrypt(request.encryptedPayload(),
                 AesGcmPayloadCipher.associatedData(request.merchantId(), request.idempotencyKey()));
         try {
-            return objectMapper.readValue(plaintext, ConsumerPayload.class);
+            return jsonMapper.readValue(plaintext, ConsumerPayload.class);
         } finally {
             Arrays.fill(plaintext, (byte) 0); // best effort: shorten the plaintext lifetime in heap
         }

@@ -38,12 +38,12 @@ class ProblemDetailsHandler extends ResponseEntityExceptionHandler {
             case InvalidStateTransitionException ignored -> HttpStatus.CONFLICT;
             case ConcurrentPaymentUpdateException ignored -> HttpStatus.CONFLICT;
             case OperationInProgressException ignored -> HttpStatus.CONFLICT;
-            case IdempotencyConflictException ignored -> HttpStatus.UNPROCESSABLE_ENTITY;
-            case AmountExceededException ignored -> HttpStatus.UNPROCESSABLE_ENTITY;
-            case NoPspContractException ignored -> HttpStatus.UNPROCESSABLE_ENTITY;
+            case IdempotencyConflictException ignored -> HttpStatus.UNPROCESSABLE_CONTENT;
+            case AmountExceededException ignored -> HttpStatus.UNPROCESSABLE_CONTENT;
+            case NoPspContractException ignored -> HttpStatus.UNPROCESSABLE_CONTENT;
             case PspDeclinedException ignored -> HttpStatus.PAYMENT_REQUIRED;
             case PspUnavailableException ignored -> HttpStatus.SERVICE_UNAVAILABLE;
-            default -> HttpStatus.UNPROCESSABLE_ENTITY;
+            default -> HttpStatus.UNPROCESSABLE_CONTENT;
         };
         ResponseEntity.BodyBuilder response = ResponseEntity.status(status);
         if (status == HttpStatus.SERVICE_UNAVAILABLE) {

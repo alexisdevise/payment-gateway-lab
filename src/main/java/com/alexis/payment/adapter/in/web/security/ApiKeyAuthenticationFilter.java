@@ -1,7 +1,6 @@
 package com.alexis.payment.adapter.in.web.security;
 
 import com.alexis.payment.domain.model.MerchantId;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -10,6 +9,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.web.filter.OncePerRequestFilter;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.net.URI;
@@ -28,9 +28,9 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
     public static final String HEADER = "X-Api-Key";
 
     private final List<RegisteredConsumer> consumers;
-    private final ObjectMapper objectMapper;
+    private final JsonMapper jsonMapper;
 
-    public ApiKeyAuthenticationFilter(ConsumerProperties properties, ObjectMapper objectMapper) {
+    public ApiKeyAuthenticationFilter(ConsumerProperties properties, JsonMapper jsonMapper) {
         // Fail fast: without any registered consumer every call would be rejected, which looks like an outage.
         if (properties.consumers().isEmpty()) {
             throw new IllegalStateException("payment.consumers must define at least one consumer");
@@ -39,7 +39,7 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
                 .map(c -> new RegisteredConsumer(HexFormat.of().parseHex(c.apiKeySha256()),
                         new ConsumerPrincipal(c.id(), c.channel(), new MerchantId(c.merchantId()))))
                 .toList();
-        this.objectMapper = objectMapper;
+        this.jsonMapper = jsonMapper;
     }
 
     @Override
@@ -83,7 +83,7 @@ public class ApiKeyAuthenticationFilter extends OncePerRequestFilter {
         problem.setProperty("code", code);
         response.setStatus(status.value());
         response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
-        objectMapper.writeValue(response.getOutputStream(), problem);
+        jsonMapper.writeValue(response.getOutputStream(), problem);
     }
 
     private static byte[] sha256(String value) {

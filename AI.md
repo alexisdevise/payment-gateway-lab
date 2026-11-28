@@ -54,3 +54,14 @@ concurrent refunds with distinct keys could both be executed by the PSP while `p
   `PspCalls`; payments older than `max-age` are left for manual review (ADR-0004). Its tests were checked against
   deliberately broken code (no save, no age checks, no concurrent-update catch, another PSP key -> double refund).
 - Still open: PSP status lookup for payments too old to replay; outbox for back-office operations.
+
+## Spring Boot 4.2 migration (2026-11-28)
+
+- Spring Boot 3.5.16 -> 4.2.0 (Spring Framework 7.1, Jackson 3.1, Hibernate 7.4, Flyway 12.11, Testcontainers 2.0,
+  JUnit 6.1), following the official 4.0 migration guide and the 4.1 / 4.2 release notes; no properties-migrator.
+- Code: Jackson 3 `JsonMapper` (`tools.jackson`) in the API key filter and the PSP connector, modular
+  auto-configuration packages in `MigrateOnlyApplication`, `spring-boot-starter-webmvc` / `-flyway`,
+  `RestTestClient` instead of the deprecated `TestRestTemplate`, `HttpStatus.UNPROCESSABLE_CONTENT` (422).
+  ArchUnit also forbids `tools.jackson` in the domain.
+- Visible to clients: the ProblemDetail `title` of a 422 is now "Unprocessable Content" (RFC 9110), and Jackson 3
+  writes the properties of non-record objects (ProblemDetail, actuator health) in alphabetical order.

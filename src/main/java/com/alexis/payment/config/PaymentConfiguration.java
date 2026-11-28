@@ -12,11 +12,11 @@ import com.alexis.payment.application.ReconciliationService;
 import com.alexis.payment.domain.port.out.PaymentRepositoryPort;
 import com.alexis.payment.domain.port.out.PspAdapterPort;
 import com.alexis.payment.domain.port.out.PspContractPort;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Clock;
 import java.util.List;
@@ -57,9 +57,9 @@ class PaymentConfiguration {
     }
 
     @Bean
-    SandboxPspConnector sandboxPspConnector(AesGcmPayloadCipher cipher, ObjectMapper objectMapper,
+    SandboxPspConnector sandboxPspConnector(AesGcmPayloadCipher cipher, JsonMapper jsonMapper,
                                             SimulatedSandboxPspApi sandboxPspApi) {
-        return new SandboxPspConnector(cipher, objectMapper, sandboxPspApi);
+        return new SandboxPspConnector(cipher, jsonMapper, sandboxPspApi);
     }
 
     /** Primary: connectors also implement PspAdapterPort, but the application must only see the router. */
@@ -71,8 +71,8 @@ class PaymentConfiguration {
 
     @Bean
     FilterRegistrationBean<ApiKeyAuthenticationFilter> apiKeyFilter(ConsumerProperties consumers,
-                                                                    ObjectMapper objectMapper) {
-        var registration = new FilterRegistrationBean<>(new ApiKeyAuthenticationFilter(consumers, objectMapper));
+                                                                    JsonMapper jsonMapper) {
+        var registration = new FilterRegistrationBean<>(new ApiKeyAuthenticationFilter(consumers, jsonMapper));
         registration.addUrlPatterns("/api/*");
         return registration;
     }
