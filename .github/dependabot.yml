@@ -1,4 +1,3 @@
-# Mises à jour proposées par PR : les actions GitHub (épinglées par SHA) et les providers Terraform.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -16,13 +15,12 @@ updates:
       - /deploy/terraform/envs/prod
     schedule:
       interval: weekly
-    # Une version majeure d'azurerm (5.x) n'est pas une simple mise à jour : les modules et la stack contraignent
-    # "~> 4.x", et Dependabot ne modifie que la racine (version incohérente, init en échec). Migration à la main.
+    # A major azurerm bump (5.x) is a migration: the modules and the stack pin "~> 4.x" and Dependabot only edits
+    # the root modules (inconsistent constraints, init fails). Done by hand.
     ignore:
       - dependency-name: hashicorp/azurerm
         update-types: ["version-update:semver-major"]
 
-  # Image de base du Dockerfile racine (JDK / JRE).
   - package-ecosystem: docker
     directory: /
     schedule:
@@ -31,7 +29,6 @@ updates:
       docker:
         patterns: ["*"]
 
-  # Dépendances Maven du pom.xml racine (Spring Boot, Testcontainers...).
   - package-ecosystem: maven
     directory: /
     schedule:

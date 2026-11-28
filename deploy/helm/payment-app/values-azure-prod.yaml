@@ -1,21 +1,21 @@
-# Surcharge pour l'environnement Azure prod (deploy/terraform/envs/prod), à combiner avec values-azure-dev.yaml :
+# Overrides for the Azure prod environment (deploy/terraform/envs/prod), layered on top of values-azure-dev.yaml:
 #   helm upgrade --install payment-app deploy/helm/payment-app -n payment \
 #     -f values-azure-dev.yaml -f values-azure-prod.yaml --set image.digest=sha256:<64 hex> --timeout 20m
-# Depuis un runner du VNet : le cluster prod est privé. Valeurs "<...>" : terraform -chdir=deploy/terraform/envs/prod output
-# Sans --set image.digest=..., le rendu échoue volontairement (strict, image.requireDigest).
+# Run from a runner inside the VNet: the prod cluster is private. "<...>" values: terraform -chdir=deploy/terraform/envs/prod output
+# Without --set image.digest=..., the render fails on purpose (strict, image.requireDigest).
 
-# Prod : tous les garde-fous (digest, profil, placeholders, TLS vérifié, default deny, egress FQDN, Postgres en
-# Entra ID). Voir values.yaml.
+# Prod: every guard (digest, profile, placeholders, verified TLS, default deny, FQDN egress, Entra ID auth to
+# Postgres). See values.yaml.
 strict: true
 
 image:
   repository: <acr_login_server>/payment-gateway-lab
-  digest: "" # fourni au déploiement : digest de l'image promue depuis dev
+  digest: "" # set at deploy time: digest of the image promoted from dev
   requireDigest: true
 
 config:
-  # Profil "azure" hérité de values-azure-dev.yaml. Le chart refuse tout profil contenant "local" (seed de démo,
-  # CORS de dev). Sans clé ou sans consommateur, l'appli s'arrête au démarrage : échouer plutôt que démarrer mal.
+  # "azure" profile, as in values-azure-dev.yaml. The chart rejects any profile containing "local" (demo seed, dev
+  # CORS). Without a key or a consumer the app stops at startup: fail rather than start half-configured.
   springProfilesActive: azure
   allowLocalProfile: false
   dbUrl: <db_url>
@@ -30,12 +30,12 @@ secrets:
     vaultUrl: <key_vault_uri>
     workloadIdentity:
       clientId: <eso_identity_client_id>
-    # Les maps des values se fusionnent : null retire la clé de dev héritée de values-azure-dev.yaml.
+    # Value maps are merged: null removes the dev key inherited from values-azure-dev.yaml.
     data:
       payment.crypto.keys.dev-2026-11: null
       payment.crypto.keys.prod-2026-11: PAYMENT-CRYPTO-KEY-prod-2026-11
 
-# Consommateurs de prod : à remplacer par les vrais (mêmes champs que dans values-azure-dev.yaml).
+# Prod consumers: replace with the real ones (same fields as in values-azure-dev.yaml).
 consumers:
   - id: checkout-web
     channel: ECOMMERCE
@@ -51,31 +51,29 @@ autoscaling:
   maxReplicas: 9
 
 topologySpread:
-  zoneSpread: true # nodes sur les zones 1, 2 et 3 : un pod par zone au minimum
+  zoneSpread: true # nodes in zones 1, 2 and 3: at least one pod per zone
 
 networkPolicy:
   egress:
     postgres:
-      cidr: 10.21.4.0/24 # snet-postgres de prod
-    # Obligatoire en prod (strict) : filtrage FQDN activé et au moins un nom de PSP. Renseigner les hôtes des
-    # API des PSP sous contrat (ex. --set networkPolicy.egress.fqdn.fqdns[0]=api.<psp>.com). Refusés en prod : les
-    # noms réservés (.example, .test, .invalid, .localhost, .local, .internal, .lan, .home.arpa, example.com/.net/.org)
-    # et les motifs sans allowPatterns: true.
+      cidr: 10.21.4.0/24 # prod snet-postgres
+    # Required in prod (strict): FQDN filtering on and at least one PSP name. Set the API hosts of the contracted
+    # PSPs (e.g. --set networkPolicy.egress.fqdn.fqdns[0]=api.<psp>.com). Rejected in prod: reserved names
+    # (.example, .test, .invalid, .localhost, .local, .internal, .lan, .home.arpa, example.com/.net/.org) and
+    # patterns without allowPatterns: true.
     fqdn:
       enabled: true
       fqdns: []
-      clusterDnsNames: [] # l'appli ne résout aucun nom du cluster sur Azure (Postgres, PSP : FQDN externes)
+      clusterDnsNames: [] # the app resolves no cluster name on Azure (Postgres and PSPs are external FQDNs)
 
-# TLS Postgres vérifié : ConfigMap (créée par la plateforme) avec root.crt = bundle des CA d'Azure Database for
-# PostgreSQL Flexible Server (DigiCert Global Root G2 + Microsoft RSA Root CA 2017). Le chart remplace alors le
-# sslmode=require de l'URL Terraform par sslmode=verify-full&sslrootcert=/etc/postgres-ca/root.crt.
+# Verified Postgres TLS: same CA bundle ConfigMap as in values-azure-dev.yaml.
 postgres:
-  # Obligatoire en prod (strict) : token Entra de l'identité de l'appli, aucun mot de passe applicatif.
+  # Required in prod (strict): Entra token of the app identity, no app password.
   auth: entra
   entra:
     principalName: <app_identity_name>
   tls:
-    # Obligatoire en prod (garde-fou postgres.tls.required) : fournir le nom de la ConfigMap au déploiement,
-    # ex. --set postgres.tls.caConfigMap=postgres-ca.
+    # Required in prod (postgres.tls.required guard): pass the ConfigMap name at deploy time,
+    # e.g. --set postgres.tls.caConfigMap=postgres-ca.
     caConfigMap: ""
     required: true

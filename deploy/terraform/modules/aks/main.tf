@@ -1,5 +1,5 @@
-# Cluster AKS : n'héberge QUE l'appli (stateless). Postgres, Key Vault, ACR sont des services managés hors cluster,
-# donc le cluster peut être détruit/recréé (ou basculé en blue/green) sans risque pour les données.
+# AKS cluster: hosts ONLY the (stateless) app. Postgres, Key Vault and ACR are managed services outside the cluster,
+# so the cluster can be destroyed / recreated (or switched blue/green) without risk to the data.
 
 terraform {
   required_version = ">= 1.11"
@@ -7,13 +7,13 @@ terraform {
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~> 4.45" # network_profile.advanced_networking : azurerm >= 4.45.0
+      version = "~> 4.45" # network_profile.advanced_networking: azurerm >= 4.45.0
     }
   }
 }
 
-# Identité du plan de contrôle, créée AVANT le cluster pour lui donner ses droits réseau à l'avance.
-# (Avec une identité SystemAssigned, le rôle ne peut être donné qu'après création : courses au premier apply.)
+# Control-plane identity, created BEFORE the cluster so its network rights are granted in advance (with a
+# SystemAssigned identity the role can only be granted after creation: races on the first apply).
 resource "azurerm_user_assigned_identity" "control_plane" {
   name                = "id-aks-${var.name}"
   resource_group_name = var.resource_group_name
@@ -21,14 +21,14 @@ resource "azurerm_user_assigned_identity" "control_plane" {
   tags                = var.tags
 }
 
-# AKS doit pouvoir lire/joindre le sous-réseau (et son NAT Gateway) pour y placer les nodes.
+# AKS must read / join the subnet (and its NAT Gateway) to place the nodes in it.
 resource "azurerm_role_assignment" "control_plane_network" {
   scope                = var.subnet_id
   role_definition_name = "Network Contributor"
   principal_id         = azurerm_user_assigned_identity.control_plane.principal_id
 }
 
-# Dataplane eBPF Cilium : applique les NetworkPolicy, et les CiliumNetworkPolicy (FQDN) si ACNS est activé.
+# Cilium eBPF dataplane: enforces NetworkPolicies, and CiliumNetworkPolicies (FQDN) when ACNS is on.
 locals {
   network_data_plane = "cilium"
   network_policy     = "cilium"
@@ -39,19 +39,19 @@ resource "azurerm_kubernetes_cluster" "this" {
   resource_group_name = var.resource_group_name
   location            = var.location
   dns_prefix          = "aks-${var.name}"
-  kubernetes_version  = var.kubernetes_version # null = version par défaut d'AKS
-  sku_tier            = var.sku_tier           # "Standard" = SLA sur l'API server (prod)
+  kubernetes_version  = var.kubernetes_version # null = AKS default version
+  sku_tier            = var.sku_tier           # "Standard" = API server SLA (prod)
 
-  # Mises à jour automatiques : patchs Kubernetes et image OS des nodes, dans la fenêtre de maintenance d'AKS.
+  # Automatic upgrades: Kubernetes patches and node OS image, within the AKS maintenance window.
   automatic_upgrade_channel = "patch"
   node_os_upgrade_channel   = "NodeImage"
 
-  # Workload Identity : un pod échange son token de ServiceAccount (émis par l'OIDC issuer du cluster) contre
-  # un token Entra ID d'une identité managée. Aucun secret client stocké dans le cluster.
+  # Workload Identity: a pod exchanges its ServiceAccount token (issued by the cluster OIDC issuer) for an Entra ID
+  # token of a managed identity. No client secret stored in the cluster.
   oidc_issuer_enabled       = true
   workload_identity_enabled = true
 
-  # Accès à l'API Kubernetes : uniquement via Entra ID + Azure RBAC, pas de kubeconfig admin à certificat.
+  # Kubernetes API access only through Entra ID + Azure RBAC, no certificate-based admin kubeconfig.
   local_account_disabled            = true
   role_based_access_control_enabled = true
   azure_active_directory_role_based_access_control {
@@ -59,12 +59,12 @@ resource "azurerm_kubernetes_cluster" "this" {
     tenant_id          = var.tenant_id
   }
 
-  # Cluster privé : l'API server n'a pas d'IP publique (le pipeline de déploiement doit être dans le VNet).
+  # Private cluster: the API server has no public IP (the deployment pipeline must run inside the VNet).
   private_cluster_enabled = var.private_cluster_enabled
-  # "az aks command invoke" contourne le réseau privé de l'API server : coupé quand le cluster est privé.
+  # "az aks command invoke" bypasses the API server's private network: off when the cluster is private.
   run_command_enabled = var.run_command_enabled
 
-  # Cluster public (dev) : l'API server n'accepte que ces IP. Sans objet pour un cluster privé.
+  # Public cluster (dev): the API server only accepts these IPs. Not applicable to a private cluster.
   dynamic "api_server_access_profile" {
     for_each = var.private_cluster_enabled ? [] : [1]
     content {
@@ -72,8 +72,8 @@ resource "azurerm_kubernetes_cluster" "this" {
     }
   }
 
-  # Pool système : uniquement les pods système (CoreDNS, metrics-server, konnectivity...), via un taint
-  # CriticalAddonsOnly. L'appli va sur le pool "apps" : une appli qui s'emballe ne prive pas CoreDNS de CPU.
+  # System pool: system pods only (CoreDNS, metrics-server, konnectivity...), through a CriticalAddonsOnly taint.
+  # The app goes to the "apps" pool, so a runaway app cannot starve CoreDNS of CPU.
   default_node_pool {
     name                         = "system"
     vm_size                      = var.system_node_pool.vm_size
@@ -83,11 +83,11 @@ resource "azurerm_kubernetes_cluster" "this" {
     min_count                    = var.system_node_pool.min_count
     max_count                    = var.system_node_pool.max_count
     only_critical_addons_enabled = true
-    max_pods                     = 110         # explicite : la valeur par défaut dépend du plugin réseau
-    temporary_name_for_rotation  = "systemtmp" # permet de changer vm_size sans recréer le cluster
+    max_pods                     = 110         # explicit: the default depends on the network plugin
+    temporary_name_for_rotation  = "systemtmp" # allows changing vm_size without recreating the cluster
 
     upgrade_settings {
-      max_surge = "33%" # nodes ajoutés pendant une montée de version, pour ne pas réduire la capacité
+      max_surge = "33%" # extra nodes during an upgrade, so capacity does not drop
     }
   }
 
@@ -97,19 +97,19 @@ resource "azurerm_kubernetes_cluster" "this" {
   }
 
   network_profile {
-    # Azure CNI Overlay : les nodes prennent des IP du VNet, les pods un CIDR privé à part.
-    # On ne « brûle » pas une IP du VNet par pod (contrairement au CNI classique).
+    # Azure CNI Overlay: nodes take VNet IPs, pods a separate private CIDR, so the VNet does not spend one IP per
+    # pod (unlike classic CNI).
     network_plugin      = "azure"
     network_plugin_mode = "overlay"
     network_data_plane  = local.network_data_plane
-    network_policy      = local.network_policy # applique les NetworkPolicy du namespace payment (comme sur kind)
+    network_policy      = local.network_policy # enforces the payment namespace NetworkPolicies (as on kind)
     pod_cidr            = var.pod_cidr
     service_cidr        = var.service_cidr
     dns_service_ip      = var.dns_service_ip
 
-    # Advanced Container Networking Services (ACNS), volet sécurité : filtrage FQDN (CiliumNetworkPolicy toFQDNs,
-    # proxy DNS de Cilium sur chaque node). Le chart l'utilise pour n'autoriser le HTTPS sortant que vers les PSP.
-    # Option PAYANTE (facturée par node). L'observabilité (Hubble, métriques de flux) n'est pas activée ici.
+    # Advanced Container Networking Services (ACNS), security part: FQDN filtering (CiliumNetworkPolicy toFQDNs,
+    # Cilium DNS proxy on every node). The chart uses it to allow outbound HTTPS to the PSPs only.
+    # PAID option (billed per node). Observability (Hubble, flow metrics) is not enabled here.
     dynamic "advanced_networking" {
       for_each = var.advanced_networking_security_enabled ? [1] : []
       content {
@@ -118,17 +118,17 @@ resource "azurerm_kubernetes_cluster" "this" {
       }
     }
 
-    # Egress par la NAT Gateway du sous-réseau : IP sortante fixe pour les whitelists des PSP.
+    # Egress through the subnet NAT Gateway: fixed outbound IP for the PSP allowlists.
     outbound_type = "userAssignedNATGateway"
   }
 
-  # Add-on "application routing" : ingress controller NGINX managé, namespace app-routing-system (référencé par la
-  # NetworkPolicy du chart). Sans zone DNS gérée ici : l'entrée publique passera par Application Gateway / WAF.
+  # "application routing" add-on: managed NGINX ingress controller, namespace app-routing-system (referenced by the
+  # chart NetworkPolicy). No DNS zone managed here: public ingress will go through Application Gateway / WAF.
   web_app_routing {
     dns_zone_ids = []
   }
 
-  # Container Insights : logs des conteneurs (les logs JSON ECS de l'appli) vers Log Analytics.
+  # Container Insights: container logs (the app's ECS JSON logs) to Log Analytics.
   oms_agent {
     log_analytics_workspace_id      = var.log_analytics_workspace_id
     msi_auth_for_monitoring_enabled = true
@@ -139,27 +139,27 @@ resource "azurerm_kubernetes_cluster" "this" {
   depends_on = [azurerm_role_assignment.control_plane_network]
 
   lifecycle {
-    # L'autoscaler change le nombre de nodes : sans ça, chaque plan voudrait le remettre à sa valeur initiale.
+    # The autoscaler changes the node count: without this, every plan would reset it to its initial value.
     ignore_changes = [default_node_pool[0].node_count]
 
-    # Le filtrage FQDN d'ACNS n'existe qu'avec le dataplane Cilium : c'est l'API AKS qui l'impose. Les locals
-    # valent "cilium" en dur, donc cette condition ne peut pas échouer aujourd'hui : simple fil d'alarme si un
-    # refactor rend le dataplane configurable (vérifié en changeant le local sur une copie).
+    # ACNS FQDN filtering only exists with the Cilium dataplane (enforced by the AKS API). The locals hard-code
+    # "cilium", so this condition cannot fail today: it is a tripwire in case a refactor makes the dataplane
+    # configurable (checked by changing the local on a copy).
     precondition {
       condition     = !var.advanced_networking_security_enabled || (local.network_data_plane == "cilium" && local.network_policy == "cilium")
-      error_message = "advanced_networking_security_enabled (filtrage FQDN ACNS) exige network_data_plane = network_policy = \"cilium\"."
+      error_message = "advanced_networking_security_enabled (ACNS FQDN filtering) requires network_data_plane = network_policy = \"cilium\"."
     }
   }
 }
 
-# --- Container Insights en identité managée -----------------------------------------------------------------
-# Avec msi_auth_for_monitoring_enabled, l'agent ne lit plus sa configuration dans le workspace mais dans une Data
-# Collection Rule (DCR) associée au cluster. Sans DCR, rien n'est collecté.
-# Variables d'environnement : la DCR ne sait pas les exclure ; c'est la ConfigMap container-azm-ms-agentconfig
-# (deploy/k8s/addons/azure-monitor-agentconfig.yml, env_var désactivé) et AZMON_COLLECT_ENV=false du chart.
+# --- Container Insights with managed identity ---------------------------------------------------------------------
+# With msi_auth_for_monitoring_enabled, the agent reads its configuration from a Data Collection Rule (DCR)
+# associated with the cluster, not from the workspace. Without a DCR nothing is collected.
+# Environment variables: the DCR cannot exclude them; the container-azm-ms-agentconfig ConfigMap
+# (deploy/k8s/addons/azure-monitor-agentconfig.yml, env_var off) and the chart's AZMON_COLLECT_ENV=false do.
 locals {
   container_insights_streams = [
-    "Microsoft-ContainerLogV2", # logs stdout/stderr (JSON ECS de l'appli), schéma v2
+    "Microsoft-ContainerLogV2", # stdout/stderr logs (the app's ECS JSON), v2 schema
     "Microsoft-KubeEvents",
     "Microsoft-KubePodInventory",
     "Microsoft-KubeNodeInventory",
@@ -213,7 +213,7 @@ resource "azurerm_monitor_data_collection_rule_association" "container_insights"
   data_collection_rule_id = azurerm_monitor_data_collection_rule.container_insights.id
 }
 
-# Audit de l'API Kubernetes (écritures : "kube-audit-admin") et des authentifications Entra ("guard").
+# Kubernetes API audit (writes: "kube-audit-admin") and Entra authentications ("guard").
 resource "azurerm_monitor_diagnostic_setting" "this" {
   name                       = "diag-aks-${var.name}"
   target_resource_id         = azurerm_kubernetes_cluster.this.id

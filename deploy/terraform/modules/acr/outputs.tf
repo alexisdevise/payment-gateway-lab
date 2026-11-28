@@ -7,7 +7,7 @@ output "name" {
 }
 
 output "login_server" {
-  description = "Ex. acrpaymentdevfrc.azurecr.io : préfixe de l'image dans les values Helm."
+  description = "E.g. acrpaymentdevfrc.azurecr.io: image prefix in the Helm values."
   value       = azurerm_container_registry.this.login_server
 }
 

@@ -1,11 +1,11 @@
-# Bootstrap : le compte de stockage qui héberge le state Terraform de tous les environnements.
+# Bootstrap: the storage account that holds the Terraform state of every environment.
 #
-# Problème de l'œuf et de la poule : ce state-ci ne peut pas être stocké dans le compte qu'il crée.
-# Il reste donc en LOCAL (petit, sans secret, une seule fois par souscription). Alternative courante : le créer
-# par un script az CLI, ou le confier à l'équipe plateforme (landing zone).
+# Chicken-and-egg: this state cannot be stored in the account it creates, so it stays LOCAL (small, no secret, run
+# once per subscription). Common alternatives: create the account with an az CLI script, or leave it to the
+# platform team (landing zone).
 #
-# Droits nécessaires pour le lancer : Owner (ou Contributor + User Access Administrator) sur la souscription :
-# il pose un verrou de gestion et des attributions de rôle.
+# Required rights: Owner (or Contributor + User Access Administrator) on the subscription, since it sets a
+# management lock and role assignments.
 
 terraform {
   required_version = ">= 1.11"
@@ -23,14 +23,14 @@ terraform {
 
 provider "azurerm" {
   features {}
-  # Le provider parle aux blobs en Entra ID (pas de clé de compte) : obligatoire puisque les clés sont désactivées.
+  # The provider talks to blobs through Entra ID (no account key): mandatory since the keys are disabled.
   storage_use_azuread = true
-  # subscription_id : variable d'environnement ARM_SUBSCRIPTION_ID (jamais en dur dans le code).
+  # subscription_id: ARM_SUBSCRIPTION_ID environment variable (never hard-coded).
 }
 
 data "azurerm_client_config" "current" {}
 
-# Le nom d'un compte de stockage est global à Azure (3-24 caractères, minuscules et chiffres) : suffixe aléatoire.
+# Storage account names are globally unique in Azure (3-24 characters, lower case and digits): random suffix.
 resource "random_string" "suffix" {
   length  = 5
   upper   = false
@@ -48,15 +48,15 @@ resource "azurerm_storage_account" "tfstate" {
   resource_group_name      = azurerm_resource_group.tfstate.name
   location                 = azurerm_resource_group.tfstate.location
   account_tier             = "Standard"
-  account_replication_type = "ZRS" # le state survit à la perte d'une zone
+  account_replication_type = "ZRS" # the state survives the loss of a zone
 
   min_tls_version                 = "TLS1_2"
   https_traffic_only_enabled      = true
   allow_nested_items_to_be_public = false
-  shared_access_key_enabled       = false # accès uniquement via Entra ID + RBAC : pas de clé qui fuit dans un pipeline
+  shared_access_key_enabled       = false # Entra ID + RBAC only: no key to leak from a pipeline
 
   blob_properties {
-    versioning_enabled = true # chaque écriture du state garde la version précédente : retour arrière possible
+    versioning_enabled = true # each state write keeps the previous version, so it can be rolled back
     delete_retention_policy {
       days = 30
     }
@@ -68,20 +68,21 @@ resource "azurerm_storage_account" "tfstate" {
   tags = var.tags
 
   lifecycle {
-    prevent_destroy = true # perdre le state = Terraform « oublie » toute l'infra
+    prevent_destroy = true # losing the state = Terraform "forgets" the whole infrastructure
   }
 }
 
-# prevent_destroy ne protège que contre Terraform. Le verrou protège aussi contre le portail, az CLI, un script :
-# même un Owner doit d'abord retirer le verrou pour supprimer le compte.
+# prevent_destroy only protects against Terraform. The lock also protects against the portal, az CLI or a script:
+# even an Owner must remove the lock before deleting the account.
 resource "azurerm_management_lock" "tfstate" {
   name       = "lock-tfstate-cannot-delete"
   scope      = azurerm_storage_account.tfstate.id
   lock_level = "CanNotDelete"
-  notes      = "State Terraform de tous les environnements : ne pas supprimer."
+  # Kept as applied: changing `notes` forces a replacement, which leaves the state account briefly unlocked.
+  notes = "State Terraform de tous les environnements : ne pas supprimer."
 }
 
-# Un conteneur par environnement : les droits se donnent par conteneur, l'identité de dev ne lit pas le state prod.
+# One container per environment: RBAC is granted per container, so the dev identity cannot read the prod state.
 resource "azurerm_storage_container" "tfstate" {
   for_each = toset(var.environments)
 
@@ -90,15 +91,15 @@ resource "azurerm_storage_container" "tfstate" {
   container_access_type = "private"
 }
 
-# Celui qui lance le bootstrap (humain ou pipeline) doit pouvoir lire/écrire le state de tous les environnements.
-# Le verrou du state = un « lease » posé sur le blob par le backend azurerm pendant plan/apply.
+# Whoever runs the bootstrap (human or pipeline) must be able to read / write every environment's state.
+# The state lock is a blob "lease" taken by the azurerm backend during plan / apply.
 resource "azurerm_role_assignment" "bootstrap_writer" {
   scope                = azurerm_storage_account.tfstate.id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = data.azurerm_client_config.current.object_id
 }
 
-# Droits des identités CI, limités au conteneur de LEUR environnement (voir le README pour la liste des identités).
+# CI identity rights, limited to the container of THEIR environment (see the README for the list of identities).
 locals {
   container_role_assignments = merge(
     { for pair in flatten([for env, ids in var.state_writers : [for id in ids : { env = env, id = id }]]) :

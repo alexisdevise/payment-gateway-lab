@@ -1,6 +1,6 @@
-# À recopier dans envs/<env>/backend.hcl.
+# Copy into envs/<env>/backend.hcl.
 output "backend_config" {
-  description = "Valeurs du backend azurerm, par environnement."
+  description = "azurerm backend settings, per environment."
   value = {
     for env, c in azurerm_storage_container.tfstate : env => {
       resource_group_name  = azurerm_resource_group.tfstate.name

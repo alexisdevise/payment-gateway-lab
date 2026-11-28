@@ -1,4 +1,4 @@
-# Tests du module réseau, hors ligne (provider simulé).
+# Network module tests, offline (mocked provider).
 
 mock_provider "azurerm" {}
 
@@ -32,17 +32,17 @@ run "delegation_et_nat" {
 
   assert {
     condition     = length(azurerm_subnet.this["postgres"].delegation) == 1 && length(azurerm_subnet.this["aks"].delegation) == 0
-    error_message = "Seul snet-postgres doit être délégué."
+    error_message = "Only snet-postgres must be delegated."
   }
 
   assert {
     condition     = keys(azurerm_subnet_nat_gateway_association.this) == ["aks"]
-    error_message = "Seul snet-aks doit sortir par la NAT Gateway."
+    error_message = "Only snet-aks must egress through the NAT Gateway."
   }
 
   assert {
     condition     = azurerm_public_ip.nat.allocation_method == "Static" && azurerm_public_ip.nat.sku == "Standard"
-    error_message = "L'IP d'egress doit être statique (whitelist PSP)."
+    error_message = "The egress IP must be static (PSP allowlist)."
   }
 }
 
@@ -61,7 +61,7 @@ run "nsg_seulement_sur_les_sous_reseaux_qui_le_demandent" {
 
   assert {
     condition     = keys(azurerm_network_security_group.this) == ["postgres"]
-    error_message = "Un NSG n'est attendu que sur snet-postgres (seul à déclarer des nsg_rules)."
+    error_message = "An NSG is expected only on snet-postgres (the only one declaring nsg_rules)."
   }
 
   assert {
@@ -69,7 +69,7 @@ run "nsg_seulement_sur_les_sous_reseaux_qui_le_demandent" {
       for r in azurerm_network_security_group.this["postgres"].security_rule :
       r.name == "allow-aks-postgres" && r.source_address_prefix == "10.20.0.0/22" && r.destination_port_range == "5432"
     ])
-    error_message = "La règle 5432 depuis snet-aks est attendue."
+    error_message = "The 5432 rule from snet-aks is expected."
   }
 
   assert {
@@ -77,7 +77,7 @@ run "nsg_seulement_sur_les_sous_reseaux_qui_le_demandent" {
       for r in azurerm_network_security_group.this["postgres"].security_rule :
       r.access == "Deny" && r.source_address_prefix == "*" && r.priority == 4096
     ])
-    error_message = "Un refus explicite (priorité 4096) doit terminer les règles."
+    error_message = "An explicit deny (priority 4096) must end the rules."
   }
 }
 

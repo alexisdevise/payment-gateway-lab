@@ -1,15 +1,15 @@
-# Configuration de l'agent Container Insights (AKS, add-on monitoring), lue au démarrage des pods ama-logs.
-# kubectl apply -f deploy/k8s/addons/azure-monitor-agentconfig.yml
+# Container Insights agent configuration (AKS monitoring add-on), read when the ama-logs pods start.
+#   kubectl apply -f deploy/k8s/addons/azure-monitor-agentconfig.yml
 #
-# Par défaut, l'agent envoie à Log Analytics les VARIABLES D'ENVIRONNEMENT de chaque conteneur : pour payment-app,
-# ce seraient les secrets (DB_PASSWORD, clé AES, hash des clés API). On coupe cette collecte pour tout le cluster
-# (le chart ajoute aussi AZMON_COLLECT_ENV=false sur son conteneur).
+# By default the agent ships every container's ENVIRONMENT VARIABLES to Log Analytics; for payment-app that would be
+# the secrets (DB_PASSWORD, AES key, API key hashes). This turns that collection off cluster-wide (the chart also
+# sets AZMON_COLLECT_ENV=false on its container).
 #
-# La collecte de stdout/stderr est conservée (logs JSON ECS de l'appli) : l'appli ne doit donc JAMAIS journaliser
-# le payload consommateur, déchiffré ou non, ni un token PSP (règle du CLAUDE.md).
+# stdout/stderr collection is kept (the app's ECS JSON logs), so the app must NEVER log the consumer payload,
+# decrypted or not, nor a PSP token (CLAUDE.md rule).
 #
-# Cible côté appli (suivi, non fait) : monter les secrets en fichiers (volume du Secret) et les lire avec
-# spring.config.import=configtree:, pour qu'aucun secret ne soit plus une variable d'environnement.
+# The Helm chart already mounts the secrets as files read with spring.config.import=configtree:, so on AKS no secret
+# is an environment variable; only the local deploy/k8s/k8s-local.yml still uses env vars.
 kind: ConfigMap
 apiVersion: v1
 metadata:

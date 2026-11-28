@@ -15,7 +15,7 @@ variable "tenant_id" {
 }
 
 variable "subnet_id" {
-  description = "Sous-réseau des nodes, déjà associé à la NAT Gateway."
+  description = "Node subnet, already associated with the NAT Gateway."
   type        = string
 }
 
@@ -34,7 +34,7 @@ variable "sku_tier" {
 
   validation {
     condition     = contains(["Free", "Standard", "Premium"], var.sku_tier)
-    error_message = "sku_tier : Free, Standard ou Premium."
+    error_message = "sku_tier: Free, Standard or Premium."
   }
 }
 
@@ -44,40 +44,40 @@ variable "private_cluster_enabled" {
 }
 
 variable "run_command_enabled" {
-  description = "az aks command invoke. false en prod (contournerait le cluster privé)."
+  description = "az aks command invoke. false in prod (it would bypass the private cluster)."
   type        = bool
   default     = true
 }
 
 variable "api_server_authorized_ip_ranges" {
-  description = "IP autorisées sur l'API server d'un cluster public (poste, runners). Ignoré si cluster privé."
+  description = "IPs allowed on the API server of a public cluster (workstation, runners). Ignored for a private cluster."
   type        = list(string)
   default     = []
 
   validation {
     condition     = var.private_cluster_enabled || length(var.api_server_authorized_ip_ranges) > 0
-    error_message = "Cluster public : api_server_authorized_ip_ranges ne doit pas être vide (API server ouverte à Internet sinon)."
+    error_message = "Public cluster: api_server_authorized_ip_ranges must not be empty (otherwise the API server is open to the Internet)."
   }
-  # Préfixe trop large = pas de filtre (0.0.0.0/0, mais aussi 0.0.0.0/1, ::/0...) : IPv4 < /8 et IPv6 < /32
-  # refusés. Une IP seule (sans "/") est acceptée si elle est bien formée.
+  # A prefix that is too wide means no filter (0.0.0.0/0, but also 0.0.0.0/1, ::/0...): IPv4 < /8 and IPv6 < /32
+  # are rejected. A single IP (no "/") is accepted if well formed.
   validation {
     condition = alltrue([
       for c in var.api_server_authorized_ip_ranges : strcontains(c, "/")
       ? can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]), -1) >= (strcontains(c, ":") ? 32 : 8)
       : can(cidrhost("${c}/${strcontains(c, ":") ? 128 : 32}", 0))
     ])
-    error_message = "Plage IP refusée : CIDR mal formé, ou préfixe trop large (IPv4 < /8, IPv6 < /32)."
+    error_message = "IP range rejected: malformed CIDR, or prefix too wide (IPv4 < /8, IPv6 < /32)."
   }
 }
 
 variable "advanced_networking_security_enabled" {
-  description = "ACNS sécurité : filtrage FQDN du trafic sortant (CiliumNetworkPolicy toFQDNs). Payant, exige Cilium."
+  description = "ACNS security: FQDN filtering of outbound traffic (CiliumNetworkPolicy toFQDNs). Paid, requires Cilium."
   type        = bool
   default     = false
 }
 
 variable "zones" {
-  description = "Zones de disponibilité des nodes. Vide = non zonal (régions sans zones, ou lab)."
+  description = "Availability zones of the nodes. Empty = non-zonal (regions without zones, or lab)."
   type        = list(string)
   default     = []
 }
@@ -99,12 +99,12 @@ variable "apps_node_pool" {
 
   validation {
     condition     = var.apps_node_pool.min_count <= var.apps_node_pool.max_count
-    error_message = "apps_node_pool : min_count doit être <= max_count."
+    error_message = "apps_node_pool: min_count must be <= max_count."
   }
 }
 
 variable "pod_cidr" {
-  description = "CIDR des pods (overlay) : ne doit chevaucher ni le VNet ni les réseaux appairés."
+  description = "Pod CIDR (overlay): must overlap neither the VNet nor the peered networks."
   type        = string
   default     = "10.244.0.0/16"
 }
@@ -115,7 +115,7 @@ variable "service_cidr" {
 }
 
 variable "dns_service_ip" {
-  description = "IP de CoreDNS, dans service_cidr."
+  description = "CoreDNS IP, within service_cidr."
   type        = string
   default     = "10.240.0.10"
 }

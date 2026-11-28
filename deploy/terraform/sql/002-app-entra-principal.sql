@@ -1,79 +1,79 @@
--- Passwordless (db_passwordless, chart postgres.auth=entra) : rôle Postgres de l'identité managée de l'appli
--- (id-payment-<env>-frc-app), qui se connecte avec un token Entra ID au lieu du mot de passe de payment_app.
--- À exécuter APRÈS 001-app-roles.sql, hors Terraform, depuis le VNet, par un membre du GROUPE administrateur Entra du
--- serveur (postgres_entra_admin_group), connecté sous le nom du groupe avec son propre token (aucun mot de passe
--- stocké), en TLS vérifié (bundle des CA d'Azure Database for PostgreSQL, le même que la ConfigMap postgres-ca) :
+-- Passwordless (db_passwordless, chart postgres.auth=entra): Postgres role of the app managed identity
+-- (id-payment-<env>-frc-app), which logs in with an Entra ID token instead of the payment_app password.
+-- Run AFTER 001-app-roles.sql, outside Terraform, from the VNet, by a member of the server's Entra admin GROUP
+-- (postgres_entra_admin_group), logged in under the group name with their own token (no stored password), over
+-- verified TLS (Azure Database for PostgreSQL CA bundle, the same as the postgres-ca ConfigMap):
 --   export PGPASSWORD="$(az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv)"
---   psql "host=<fqdn> port=5432 dbname=postgres user=<nom du groupe> sslmode=verify-full sslrootcert=<bundle CA>" \
+--   psql "host=<fqdn> port=5432 dbname=postgres user=<group name> sslmode=verify-full sslrootcert=<CA bundle>" \
 --     -v principal_name=<output app_identity_name> -v principal_oid=<output app_identity_principal_id> \
 --     -f 002-app-entra-principal.sql
--- (token valable environ 1 h, variable de la seule session du shell : unset PGPASSWORD après usage.)
--- Rejouable : l'étape 1 est sautée si le rôle existe déjà.
+-- (The token lasts about 1 h and only lives in this shell session: unset PGPASSWORD afterwards.)
+-- Re-runnable: step 1 is skipped if the role already exists.
 --
--- Option -v disable_app_password=1 (étape 4) : payment_app devient NOLOGIN sans mot de passe. Inutile si 001 a été
--- exécuté avec -v passwordless=1 (payment_app déjà NOLOGIN). Sur un environnement qui passe du mot de passe à
--- Entra ID : d'abord 002 sans l'option, puis helm upgrade (postgres.auth=entra), puis, rollout terminé, 002 avec
--- l'option : sinon les pods encore en mode password perdent la base avant d'être remplacés.
+-- Option -v disable_app_password=1 (step 4): payment_app becomes NOLOGIN without a password. Not needed if 001 ran
+-- with -v passwordless=1 (payment_app already NOLOGIN). On an environment moving from password to Entra ID: first
+-- 002 without the option, then helm upgrade (postgres.auth=entra), then, once the rollout is done, 002 with the
+-- option; otherwise pods still in password mode lose the database before being replaced.
 --
--- Prérequis PG16 : accorder un rôle (GRANT payment_app TO ..., GRANT payment_migrator TO ...) ou le modifier exige
--- l'option ADMIN sur ce rôle, que seul son créateur reçoit d'office. Exécuter donc 001-app-roles.sql avec CE MÊME
--- groupe administrateur Entra (pas avec pgadmin) ; sinon, pgadmin doit d'abord exécuter :
---   GRANT payment_app TO "<nom du groupe>" WITH ADMIN OPTION;
---   GRANT payment_migrator TO "<nom du groupe>" WITH ADMIN OPTION;
+-- PG16 prerequisite: granting a role (GRANT payment_app TO ..., GRANT payment_migrator TO ...) or altering it
+-- requires the ADMIN option on that role, which only its creator gets automatically. So run 001-app-roles.sql with
+-- THIS SAME Entra admin group (not pgadmin); otherwise pgadmin must first run:
+--   GRANT payment_app TO "<group name>" WITH ADMIN OPTION;
+--   GRANT payment_migrator TO "<group name>" WITH ADMIN OPTION;
 --
--- Choix : le rôle Entra est MEMBRE de payment_app (GRANT payment_app TO ...) plutôt que de recevoir des droits
--- recopiés. payment_app reste l'unique définition des droits de l'appli : les droits par défaut posés par 001
--- (ALTER DEFAULT PRIVILEGES FOR ROLE payment_migrator ... TO payment_app) s'appliquent donc aussi aux tables que
--- Flyway créera plus tard. L'historique Flyway est retiré à payment_app par le callback afterMigrate de l'appli
--- (db/callback), à chaque migration ; l'étape 5 ci-dessous n'est qu'une sauvegarde.
+-- Design choice: the Entra role is a MEMBER of payment_app (GRANT payment_app TO ...) rather than getting copied
+-- rights. payment_app stays the single definition of the app's rights, so the default privileges set by 001
+-- (ALTER DEFAULT PRIVILEGES FOR ROLE payment_migrator ... TO payment_app) also apply to tables Flyway creates later.
+-- The Flyway history is revoked from payment_app by the app's afterMigrate callback (db/callback) on every
+-- migration; step 5 below is only a safety net.
 
 \set ON_ERROR_STOP on
 
--- Variables obligatoires : sinon arrêt EN ERREUR (code de sortie 3 avec ON_ERROR_STOP), pas un \quit silencieux.
+-- Mandatory variables: otherwise stop WITH AN ERROR (exit code 3 with ON_ERROR_STOP), not a silent \quit.
 \if :{?principal_name}
 \else
-  DO $$ BEGIN RAISE EXCEPTION 'Variable manquante : -v principal_name=<output app_identity_name>'; END $$;
+  DO $$ BEGIN RAISE EXCEPTION 'Missing variable: -v principal_name=<output app_identity_name>'; END $$;
 \endif
 \if :{?principal_oid}
 \else
-  DO $$ BEGIN RAISE EXCEPTION 'Variable manquante : -v principal_oid=<output app_identity_principal_id>'; END $$;
+  DO $$ BEGIN RAISE EXCEPTION 'Missing variable: -v principal_oid=<output app_identity_principal_id>'; END $$;
 \endif
 
--- 1. Rôle Postgres lié à l'object id Entra de l'identité managée ('service'), ni admin ni MFA. Le nom est celui que
---    l'appli présente (DB_USER = postgres.entra.principalName) ; l'object id lie le rôle à CETTE identité (une autre
---    identité du même nom affiché n'obtiendrait rien). Fonction de l'extension pgaadauth, base "postgres".
+-- 1. Postgres role bound to the Entra object id of the managed identity ('service'), neither admin nor MFA. The name
+--    is the one the app presents (DB_USER = postgres.entra.principalName); the object id binds the role to THIS
+--    identity (another identity with the same display name gets nothing). pgaadauth extension function, "postgres" db.
 SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'principal_name') AS principal_exists \gset
 \if :principal_exists
-  \echo 'Rôle déjà présent : étape 1 sautée.'
+  \echo 'Role already exists: step 1 skipped.'
 \else
   SELECT * FROM pgaadauth_create_principal_with_oid(:'principal_name', :'principal_oid', 'service', false, false);
 \endif
 
 \connect payment_db
 
--- 2. Option ADMIN sur payment_app et payment_migrator (voir l'en-tête) : vérifiée d'abord, pour un message clair.
+-- 2. ADMIN option on payment_app and payment_migrator (see the header): checked first, for a clear message.
 DO $$
 BEGIN
     IF NOT (pg_has_role(current_user, 'payment_app', 'MEMBER WITH ADMIN OPTION')
             AND pg_has_role(current_user, 'payment_migrator', 'MEMBER WITH ADMIN OPTION')) THEN
-        RAISE EXCEPTION 'Pas d''option ADMIN sur payment_app / payment_migrator pour % : exécuter 001-app-roles.sql avec ce groupe, ou voir l''en-tête de 002.', current_user;
+        RAISE EXCEPTION 'No ADMIN option on payment_app / payment_migrator for %: run 001-app-roles.sql as this group, or see the header of 002.', current_user;
     END IF;
 END
 $$;
 
--- 3. Droits de l'appli par appartenance. INHERIT TRUE : les droits de payment_app s'appliquent sans SET ROLE ;
---    SET FALSE : le rôle Entra ne peut pas devenir payment_app (inutile à l'appli). Idempotent.
+-- 3. App rights through membership. INHERIT TRUE: payment_app rights apply without SET ROLE;
+--    SET FALSE: the Entra role cannot become payment_app (the app does not need it). Idempotent.
 GRANT payment_app TO :"principal_name" WITH INHERIT TRUE, SET FALSE;
 
--- 4. Optionnel, APRÈS le rollout en mode entra : plus de connexion par mot de passe pour payment_app.
+-- 4. Optional, AFTER the rollout in entra mode: no more password login for payment_app.
 \if :{?disable_app_password}
   ALTER ROLE payment_app NOLOGIN PASSWORD NULL;
 \else
-  \echo 'payment_app inchangé (option -v disable_app_password=1 après le rollout entra, voir l en-tête).'
+  \echo 'payment_app unchanged (use -v disable_app_password=1 after the entra rollout, see the header).'
 \endif
 
--- 5. Sauvegarde du callback afterMigrate : historique Flyway hors de portée de l'appli. Appartenance temporaire à
---    payment_migrator, propriétaire de la table (sinon le REVOKE serait refusé).
+-- 5. Safety net for the afterMigrate callback: Flyway history out of the app's reach. Temporary membership of
+--    payment_migrator, the table owner (otherwise the REVOKE would be refused).
 GRANT payment_migrator TO CURRENT_USER;
 DO $$
 BEGIN

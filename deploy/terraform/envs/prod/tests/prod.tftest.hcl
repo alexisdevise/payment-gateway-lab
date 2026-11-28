@@ -1,6 +1,6 @@
-# Test hors ligne de la prod : les valeurs de envs/prod/main.tf passent-elles toutes les validations des modules
-# (AKS compris), et donnent-elles bien la configuration attendue ? Aucun appel à Azure.
-# Lancer : terraform -chdir=deploy/terraform/envs/prod init -backend=false ; terraform -chdir=deploy/terraform/envs/prod test
+# Offline prod test: do the values of envs/prod/main.tf pass every module validation (AKS included), and give the
+# expected configuration? No Azure call.
+# Run: terraform -chdir=deploy/terraform/envs/prod init -backend=false ; terraform -chdir=deploy/terraform/envs/prod test
 
 mock_provider "azurerm" {
   override_data {
@@ -13,8 +13,8 @@ mock_provider "azurerm" {
     }
   }
 
-  # Le vrai module AKS est évalué (ses validations s'appliquent aux valeurs de prod). On ne fixe que l'id,
-  # dont le format est vérifié par le pool "apps".
+  # The real AKS module is evaluated (its validations apply to the prod values). Only the id is set, since the
+  # "apps" pool checks its format.
   override_resource {
     target          = module.payment.module.aks.azurerm_kubernetes_cluster.this
     override_during = plan
@@ -39,8 +39,8 @@ variables {
   }
 }
 
-# Run 1 : vrai module AKS. Le rôle AcrPull attend l'identité kubelet, qu'un mock ne sait pas produire (bloc
-# calculé) : l'ACR est remplacé par ses outputs dans ce run seulement.
+# Run 1: real AKS module. The AcrPull role needs the kubelet identity, which a mock cannot produce (computed
+# block), so ACR is replaced by its outputs in this run only.
 run "la_prod_est_resiliente_et_privee" {
   command = plan
 
@@ -50,42 +50,42 @@ run "la_prod_est_resiliente_et_privee" {
       id           = "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-payment-prod-frc/providers/Microsoft.ContainerRegistry/registries/acrpaymentprodfrc"
       name         = "acrpaymentprodfrc"
       login_server = "acrpaymentprodfrc.azurecr.io"
-      sku          = "non-testé-dans-ce-run"
+      sku          = "not-tested-in-this-run"
     }
   }
 
   assert {
     condition     = output.resource_group_name == "rg-payment-prod-frc"
-    error_message = "Nommage prod inattendu : ${output.resource_group_name}."
+    error_message = "Unexpected prod naming: ${output.resource_group_name}."
   }
 
   assert {
     condition     = output.posture.aks_sku_tier == "Standard" && output.posture.aks_private_cluster && !output.posture.aks_run_command
-    error_message = "AKS prod : SKU Standard, cluster privé et run command coupée attendus."
+    error_message = "AKS prod: Standard SKU, private cluster and run command disabled expected."
   }
 
   assert {
     condition     = output.posture.aks_fqdn_filtering
-    error_message = "AKS prod : filtrage FQDN ACNS attendu (HTTPS sortant vers les seuls PSP)."
+    error_message = "AKS prod: ACNS FQDN filtering expected (outbound HTTPS to the PSPs only)."
   }
 
   assert {
     condition     = output.posture.postgres_ha && output.posture.postgres_geo_backup
-    error_message = "Postgres prod : HA zonale et sauvegardes géo-redondantes attendues."
+    error_message = "Postgres prod: zone-redundant HA and geo-redundant backups expected."
   }
 
   assert {
     condition     = !output.posture.key_vault_public_access && !output.posture.key_vault_admin_public_access
-    error_message = "Prod : les deux Key Vault sans accès public attendus."
+    error_message = "Prod: both Key Vaults expected without public access."
   }
 
   assert {
     condition     = output.posture.log_total_retention_days == 365
-    error_message = "Prod : 365 jours de rétention totale des journaux d'audit attendus."
+    error_message = "Prod: 365 days of total audit log retention expected."
   }
 }
 
-# Run 2 : vrai module ACR, AKS remplacé par ses outputs (dont l'identité kubelet).
+# Run 2: real ACR module, AKS replaced by its outputs (including the kubelet identity).
 run "la_prod_a_un_acr_premium" {
   command = plan
 
@@ -104,11 +104,11 @@ run "la_prod_a_un_acr_premium" {
 
   assert {
     condition     = output.posture.acr_sku == "Premium"
-    error_message = "Prod : ACR Premium attendu (Private Endpoint, accès public coupé)."
+    error_message = "Prod: Premium ACR expected (Private Endpoint, public access disabled)."
   }
 }
 
-# Passwordless : identité dédiée de l'appli (sans rôle Key Vault), admin Entra = groupe, mot de passe résiduel.
+# Passwordless: dedicated app identity (no Key Vault role), Entra admin = group, leftover password.
 run "prod_est_passwordless" {
   command = plan
 
@@ -118,27 +118,27 @@ run "prod_est_passwordless" {
       id           = "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-payment-prod-frc/providers/Microsoft.ContainerRegistry/registries/acrpaymentprodfrc"
       name         = "acrpaymentprodfrc"
       login_server = "acrpaymentprodfrc.azurecr.io"
-      sku          = "non-testé-dans-ce-run"
+      sku          = "not-tested-in-this-run"
     }
   }
 
   assert {
     condition     = output.posture.db_passwordless && output.posture.postgres_entra_auth
-    error_message = "prod : l'appli doit se connecter à Postgres avec un token Entra (db_passwordless)."
+    error_message = "prod: the app must connect to Postgres with an Entra token (db_passwordless)."
   }
 
   assert {
     condition     = output.app_identity_name == "id-payment-prod-frc-app"
-    error_message = "prod : identité de l'appli id-payment-prod-frc-app attendue (= rôle Postgres et DB_USER du chart)."
+    error_message = "prod: app identity id-payment-prod-frc-app expected (= Postgres role and the chart's DB_USER)."
   }
 
   assert {
     condition     = output.posture.key_vault_role_keys == tolist(["deployer", "eso"])
-    error_message = "prod : l'identité de l'appli ne doit avoir aucun rôle sur Key Vault (seuls deployer et eso)."
+    error_message = "prod: the app identity must have no Key Vault role (only deployer and eso)."
   }
 
   assert {
     condition     = output.posture.postgres_password_auth
-    error_message = "prod : résiduel attendu, auth par mot de passe encore active (migrateur, pgadmin)."
+    error_message = "prod: expected residual, password auth still enabled (migrator, pgadmin)."
   }
 }

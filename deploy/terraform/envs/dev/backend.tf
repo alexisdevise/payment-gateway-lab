@@ -1,11 +1,11 @@
-# State distant dans le compte de stockage créé par ../../bootstrap.
-# Un conteneur par environnement (tfstate-dev), RBAC par conteneur : voir ../../bootstrap.
-# Configuration partielle : les valeurs sont dans backend.hcl (voir backend.hcl.example), passées à l'init :
+# Remote state in the storage account created by ../../bootstrap.
+# One container per environment (tfstate-dev), RBAC per container: see ../../bootstrap.
+# Partial configuration: the values are in backend.hcl (see backend.hcl.example), passed at init:
 #   terraform init -backend-config=backend.hcl
-# Un backend ne peut pas lire de variables : c'est la façon standard de garder le code identique entre envs.
+# A backend cannot read variables: this is the standard way to keep the code identical across envs.
 terraform {
   backend "azurerm" {
-    key              = "payment/dev.tfstate" # un state par environnement : un apply en dev ne touche jamais la prod
-    use_azuread_auth = true                  # accès au blob via Entra ID (les clés du compte sont désactivées)
+    key              = "payment/dev.tfstate" # one state per environment: an apply in dev never touches prod
+    use_azuread_auth = true                  # blob access through Entra ID (account keys are disabled)
   }
 }

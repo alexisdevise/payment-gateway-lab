@@ -20,7 +20,7 @@ variable "log_analytics_workspace_id" {
 
 variable "postgres_version" {
   type    = string
-  default = "16" # même version majeure qu'en local (postgres:16-alpine)
+  default = "16" # same major version as locally (postgres:16-alpine)
 }
 
 variable "sku_name" {
@@ -49,7 +49,7 @@ variable "delegated_subnet_id" {
 }
 
 variable "private_dns_zone_id" {
-  description = "Zone DNS privée se terminant par .postgres.database.azure.com, déjà liée au VNet."
+  description = "Private DNS zone ending in .postgres.database.azure.com, already linked to the VNet."
   type        = string
 }
 
@@ -59,7 +59,7 @@ variable "backup_retention_days" {
 
   validation {
     condition     = var.backup_retention_days >= 7 && var.backup_retention_days <= 35
-    error_message = "backup_retention_days : entre 7 et 35."
+    error_message = "backup_retention_days: between 7 and 35."
   }
 }
 
@@ -69,13 +69,13 @@ variable "geo_redundant_backup_enabled" {
 }
 
 variable "high_availability" {
-  description = "HA zonale. Non disponible avec un SKU burstable (B_)."
+  description = "Zone-redundant HA. Not available with a burstable SKU (B_)."
   type        = bool
   default     = false
 
   validation {
     condition     = !(var.high_availability && startswith(var.sku_name, "B_"))
-    error_message = "La HA n'est pas disponible avec un SKU burstable (B_) : prendre un GP_ ou MO_."
+    error_message = "HA is not available with a burstable SKU (B_): use a GP_ or MO_ SKU."
   }
 }
 
@@ -85,14 +85,14 @@ variable "administrator_login" {
 }
 
 variable "administrator_password" {
-  description = "Mot de passe admin, valeur éphémère : jamais stockée dans le state."
+  description = "Admin password, ephemeral value: never stored in the state."
   type        = string
   sensitive   = true
   ephemeral   = true
 }
 
 variable "administrator_password_version" {
-  description = "À incrémenter pour pousser un nouveau mot de passe (rotation)."
+  description = "Increment to push a new password (rotation)."
   type        = number
   default     = 1
 }
@@ -103,7 +103,7 @@ variable "database_name" {
 }
 
 variable "entra_administrators" {
-  description = "Administrateurs Entra ID : nom affiché => { object_id, principal_type (User, Group, ServicePrincipal) }."
+  description = "Entra ID administrators: display name => { object_id, principal_type (User, Group, ServicePrincipal) }."
   type = map(object({
     object_id      = string
     principal_type = string
@@ -116,7 +116,7 @@ variable "entra_administrators" {
       can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", a.object_id))
       && contains(["User", "Group", "ServicePrincipal"], a.principal_type)
     ])
-    error_message = "entra_administrators : object_id = UUID Entra, principal_type = User, Group ou ServicePrincipal."
+    error_message = "entra_administrators: object_id = Entra UUID, principal_type = User, Group or ServicePrincipal."
   }
 }
 

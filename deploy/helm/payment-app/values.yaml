@@ -1,32 +1,32 @@
-# Valeurs par défaut = cluster LOCAL (kind / Docker Desktop).
+# Defaults = LOCAL cluster (kind / Docker Desktop).
 #
-# ATTENTION : ce chart REMPLACE les objets de l'appli de deploy/k8s/k8s-local.yml (Deployment, Service, HPA, PDB,
-# NetworkPolicy payment-app-http). Ne pas appliquer les deux : mêmes noms, ils s'écraseraient.
-# Postgres en local avec le chart : voir README.md (docker compose, ou la seule section StatefulSet de k8s-local.yml).
-# Sur Azure : surcharger avec values-azure-dev.yaml / values-azure-prod.yaml (valeurs issues des outputs Terraform).
+# WARNING: this chart REPLACES the app objects of deploy/k8s/k8s-local.yml (Deployment, Service, HPA, PDB,
+# NetworkPolicy payment-app-http). Do not apply both: same names, they would overwrite each other.
+# Local Postgres with the chart: see README.md (docker compose, or only the StatefulSet section of k8s-local.yml).
+# On Azure: override with values-azure-dev.yaml / values-azure-prod.yaml (values from the Terraform outputs).
 
-# true = PROD : active tous les garde-fous de prod d'un coup (digest, pas de profil local, pas de placeholder, TLS
-# Postgres vérifié, default deny, egress FQDN, Postgres en Entra ID) et exige image.requireDigest. Activé dans
+# true = PROD: turns on every prod guard at once (digest, no local profile, no placeholder, verified Postgres TLS,
+# default deny, FQDN egress, Entra ID auth to Postgres) and requires image.requireDigest. Set in
 # values-azure-prod.yaml.
 strict: false
 
 image:
   repository: payment-gateway-lab
   tag: local
-  # sha256:... : prioritaire sur le tag. Recommandé hors local (un tag peut être réécrit, pas un digest).
+  # sha256:..., takes precedence over the tag. Recommended outside local (a tag can be overwritten, a digest cannot).
   digest: ""
-  # true : refus de rendre le chart sans digest valide (sha256:<64 hex>). Activé en prod.
+  # true: refuse to render without a valid digest (sha256:<64 hex>). On in prod.
   requireDigest: false
-  pullPolicy: Never # image importée dans les nodes par launchK8s.cmd, sans registry
+  pullPolicy: Never # image imported into the nodes by the launch scripts, no registry
 
-# Configuration non sensible (ConfigMap, lue par envFrom).
+# Non-sensitive configuration (ConfigMap, read through envFrom).
 config:
-  springProfilesActive: local # DEV ONLY : seed de données et CORS des pages de démo
-  # Garde-fou : le chart refuse un profil contenant "local" si false (prod).
+  springProfilesActive: local # DEV ONLY: seed data and CORS for the demo pages
+  # Guard: when false (prod), the chart refuses a profile containing "local".
   allowLocalProfile: true
-  dbUrl: jdbc:postgresql://postgres:5432/payment_db # Service headless du StatefulSet local
+  dbUrl: jdbc:postgresql://postgres:5432/payment_db # headless Service of the local StatefulSet
 
-# Attente de Postgres avant de démarrer (équivalent du depends_on: service_healthy). Inutile avec un Postgres managé.
+# Wait for Postgres before starting (like compose's depends_on: service_healthy). Not needed with managed Postgres.
 waitForPostgres:
   enabled: true
   host: postgres
@@ -34,23 +34,23 @@ waitForPostgres:
   image: busybox:1.36
 
 serviceAccount:
-  name: payment-app # = sujet de l'identité fédérée Terraform : system:serviceaccount:payment:payment-app
-  # Workload Identity de l'APPLI (identité id-...-app, sans aucun rôle Key Vault) : le pod reçoit un token Entra
-  # pour se connecter à Postgres (postgres.auth: entra). Jamais l'identité d'External Secrets (garde-fou).
+  name: payment-app # = subject of the Terraform federated identity: system:serviceaccount:payment:payment-app
+  # Workload Identity of the APP (id-...-app, no Key Vault role): the pod gets an Entra token to connect to Postgres
+  # (postgres.auth: entra). Never the External Secrets identity (guarded).
   workloadIdentity:
     enabled: false
-    clientId: "" # output Terraform app_identity_client_id
-    tenantId: "" # output Terraform tenant_id
+    clientId: "" # Terraform output app_identity_client_id
+    tenantId: "" # Terraform output tenant_id
 
-# Secret "payment-secrets" lu par le Deployment, monté en FICHIERS sous /run/secrets/payment et lu par Spring
-# (configtree : nom du fichier = nom de la propriété), jamais en variables d'environnement.
+# "payment-secrets" Secret read by the Deployment, mounted as FILES under /run/secrets/payment and read by Spring
+# (configtree: file name = property name), never as environment variables.
 secrets:
   name: payment-secrets
-  # Mode des fichiers : lecture pour le propriétaire (root) et le groupe fsGroup 10001 de l'appli, rien pour les autres.
+  # Readable by the owner (root) and the app fsGroup 10001, nothing for others.
   fileMode: 0440
-  # Clé du Secret -> nom du fichier (= propriété Spring), et seules ces clés sont montées. Vide = toutes les clés.
-  # En local, le Secret vient de .env (clés POSTGRES_*, celles du conteneur Postgres) : on renomme.
-  # Sur Azure (ExternalSecret), les clés du Secret sont déjà les noms de fichiers : liste vide.
+  # Secret key -> file name (= Spring property); only these keys are mounted. Empty = every key.
+  # Locally the Secret comes from .env (POSTGRES_* keys, those of the Postgres container), hence the renaming.
+  # On Azure (ExternalSecret) the Secret keys already are the file names: empty list.
   files:
     - key: POSTGRES_USER
       path: DB_USER
@@ -64,45 +64,45 @@ secrets:
       path: API_KEY_SHA256_MERCHANT_BACKOFFICE
     - key: API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE
       path: API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE
-  # false : le Secret est créé à part (launchK8s.cmd depuis .env).
-  # true  : External Secrets Operator le crée à partir de Key Vault (nécessite ESO installé dans le cluster).
+  # false: the Secret is created separately (launch scripts, from .env).
+  # true:  External Secrets Operator creates it from Key Vault (ESO must be installed in the cluster).
   externalSecrets:
     enabled: false
-    vaultUrl: "" # output Terraform key_vault_uri
+    vaultUrl: "" # Terraform output key_vault_uri
     refreshInterval: 1h
-    # ServiceAccount dédié au SecretStore de l'appli (aucun pod ne tourne avec) et identité ESO (id-...-eso, rôle
-    # "Key Vault Secrets User"). Distincts du ServiceAccount et de l'identité de l'appli : un pod de l'appli ne peut
-    # pas obtenir de token Key Vault. Nom = sujet de l'identité fédérée Terraform (k8s_eso_service_account).
+    # Dedicated ServiceAccount for the app SecretStore (no pod runs as it) and ESO identity (id-...-eso, "Key Vault
+    # Secrets User"). Separate from the app ServiceAccount and identity, so an app pod cannot get a Key Vault token.
+    # Name = subject of the Terraform federated identity (k8s_eso_service_account).
     serviceAccountName: payment-eso
     workloadIdentity:
-      clientId: "" # output Terraform eso_identity_client_id
-      tenantId: "" # vide = serviceAccount.workloadIdentity.tenantId
-    # clé du Secret Kubernetes (= nom du fichier) => nom du secret dans Key Vault. Voir values-azure-dev.yaml.
+      clientId: "" # Terraform output eso_identity_client_id
+      tenantId: "" # empty = serviceAccount.workloadIdentity.tenantId
+    # Kubernetes Secret key (= file name) => Key Vault secret name. See values-azure-dev.yaml.
     data: {}
 
-    # Secrets du rôle de migration (payment_migrator), dans Key Vault.
+    # Key Vault secrets of the migration role (payment_migrator).
     migratorKeys:
       user: DB-MIGRATOR-USER
       password: DB-MIGRATOR-PASSWORD
 
-  # Mode 1 (simple) : Flyway tourne dans le pod de l'appli avec le rôle payment_migrator : l'ExternalSecret ajoute les
-  # fichiers spring.flyway.user / spring.flyway.password (configtree). Exige externalSecrets.enabled (garde-fou).
-  # Inconvénient : les identifiants DDL sont dans chaque pod de l'appli. false en local (.env ne les contient pas).
+  # Mode 1 (simple): Flyway runs in the app pod as payment_migrator; the ExternalSecret adds the
+  # spring.flyway.user / spring.flyway.password files (configtree). Requires externalSecrets.enabled (guarded).
+  # Downside: the DDL credentials are in every app pod. false locally (.env does not hold them).
   flywayUser:
     enabled: false
 
-# Mode 2 (cible) : Flyway dans un Job à part (hook Helm), seul détenteur des identifiants du migrateur ; l'appli
-# démarre avec SPRING_FLYWAY_ENABLED=false et ne voit jamais ces identifiants. Exclusif avec secrets.flywayUser.
-# Le Job lance l'image de l'appli en mode "migrate-only" (PAYMENT_MIGRATE_ONLY=true) : contexte Spring minimal
-# (DataSource + Flyway), sans serveur web, ni clés, ni consommateurs ; code de sortie 0 / 1. Vérifié par
-# MigrateOnlyApplicationTest et sur kind. Désactivé ici (exige External Secrets), activé dans values-azure-*.yaml.
+# Mode 2 (target): Flyway in a separate Job (Helm hook), the only holder of the migrator credentials; the app starts
+# with SPRING_FLYWAY_ENABLED=false and never sees them. Mutually exclusive with secrets.flywayUser.
+# The Job runs the app image in "migrate-only" mode (PAYMENT_MIGRATE_ONLY=true): minimal Spring context (DataSource +
+# Flyway), no web server, keys or consumers; exit code 0 / 1. Covered by MigrateOnlyApplicationTest and on kind.
+# Off here (needs External Secrets), on in values-azure-*.yaml.
 migrations:
   job:
     enabled: false
-    # Un pod en attente du Secret (synchronisation External Secrets) n'est pas un échec : backoffLimit ne compte que
-    # les vraies erreurs (base injoignable, migration en erreur). activeDeadlineSeconds borne l'attente totale.
+    # A pod waiting for the Secret (External Secrets sync) is not a failure: backoffLimit only counts real errors
+    # (database unreachable, failed migration). activeDeadlineSeconds bounds the total wait.
     backoffLimit: 4
-    activeDeadlineSeconds: 900 # attente du Secret + migration ; helm --timeout doit être supérieur
+    activeDeadlineSeconds: 900 # Secret wait + migration; helm --timeout must be longer
     resources:
       requests:
         memory: 384Mi
@@ -110,48 +110,48 @@ migrations:
       limits:
         memory: 768Mi
 
-# Consommateurs (id, canal, marchand : non secrets), rendus dans /etc/payment/config/consumers.yml (ConfigMap).
-# apiKeyFile = nom du fichier de secrets qui contient le SHA-256 de leur clé API.
-# Vide = déclarés par le profil Spring (local : application-local.yml).
+# Consumers (id, channel, merchant: not secret), rendered to /etc/payment/config/consumers.yml (ConfigMap).
+# apiKeyFile = name of the secret file holding the SHA-256 of their API key.
+# Empty = declared by the Spring profile (local: application-local.yml).
 consumers: []
 
-# Actuator (health, prometheus) sur un port à part : jamais sur 8080 (l'API exposée).
+# Actuator (health, prometheus) on its own port, never on 8080 (the exposed API).
 management:
   port: 8081
 
 postgres:
-  # Authentification de l'APPLI à Postgres (le Job de migration garde le mot de passe de payment_migrator) :
-  # - password : fichiers DB_USER / DB_PASSWORD (local : .env ; Azure : Key Vault) ;
-  # - entra    : token Entra de l'identité de l'appli (Workload Identity), AUCUN mot de passe. L'URL JDBC reçoit le
-  #   plugin pgjdbc d'azure-identity-extensions, DB_USER = postgres.entra.principalName (ConfigMap, pas un secret),
-  #   le pod porte le label azure.workload.identity/use et l'egress FQDN ajoute login.microsoftonline.com.
-  #   Obligatoire en prod (strict). Rôle Postgres : deploy/terraform/sql/002-app-entra-principal.sql.
+  # How the APP authenticates to Postgres (the migration Job keeps the payment_migrator password):
+  # - password: DB_USER / DB_PASSWORD files (local: .env; Azure: Key Vault);
+  # - entra:    Entra token of the app identity (Workload Identity), NO password. The JDBC URL gets the pgjdbc plugin
+  #   from azure-identity-extensions, DB_USER = postgres.entra.principalName (ConfigMap, not a secret), the pod gets
+  #   the azure.workload.identity/use label and FQDN egress adds login.microsoftonline.com.
+  #   Required in prod (strict). Postgres role: deploy/terraform/sql/002-app-entra-principal.sql.
   auth: password
   entra:
-    principalName: "" # output Terraform app_identity_name (= nom du rôle Postgres créé par 002)
-  # TLS Postgres vérifié (sslmode=verify-full) : nom d'une ConfigMap (créée par l'équipe plateforme) qui contient
-  # root.crt. Vide = URL JDBC inchangée (sslmode=require de Terraform : chiffré, certificat non vérifié).
+    principalName: "" # Terraform output app_identity_name (= name of the Postgres role created by 002)
+  # Verified Postgres TLS (sslmode=verify-full): name of a ConfigMap (created by the platform team) holding root.crt.
+  # Empty = JDBC URL unchanged (Terraform's sslmode=require: encrypted, certificate not verified).
   tls:
     caConfigMap: ""
-    # true : refus de rendre le chart sans caConfigMap (prod : TLS vérifié obligatoire).
+    # true: refuse to render without caConfigMap (prod: verified TLS is mandatory).
     required: false
-    # Ajouté à l'URL verify-full : SCRAM avec channel binding (pgjdbc >= 42.7.4, version du pom), contre un
-    # intermédiaire TLS. "" = paramètre absent. Exige l'authentification SCRAM-SHA-256 côté serveur (Azure : défaut).
-    # Mot de passe seulement : avec postgres.auth=entra, l'URL de l'APPLI ne le porte pas (le token Entra est envoyé
-    # en clair dans TLS, pas en SCRAM : rien à lier ; libpq refuse même channel_binding=require hors SCRAM). Le Job
-    # de migration (SCRAM, payment_migrator) le garde.
+    # Appended to the verify-full URL: SCRAM with channel binding (pgjdbc >= 42.7.4, the pom version), against a TLS
+    # man-in-the-middle. "" = parameter left out. Needs SCRAM-SHA-256 on the server (Azure default).
+    # Password auth only: with postgres.auth=entra the APP URL does not carry it (the Entra token is sent in clear
+    # inside TLS, not through SCRAM, so there is nothing to bind; libpq even rejects channel_binding=require without
+    # SCRAM). The migration Job (SCRAM, payment_migrator) keeps it.
     channelBinding: require
 
 service:
-  # LoadBalancer en local : Docker Desktop publie le port sur localhost:8080.
+  # LoadBalancer locally: Docker Desktop publishes the port on localhost:8080.
   type: LoadBalancer
   port: 8080
   annotations: {}
-  # Port 8081 (actuator/prometheus) sur le Service : seulement pour un scrape par Service (sinon par pod).
+  # Port 8081 (actuator/prometheus) on the Service: only for scraping through the Service (otherwise per pod).
   metricsPort:
     enabled: false
 
-# Le HPA calcule son % de CPU par rapport à requests.cpu.
+# The HPA computes its CPU % against requests.cpu.
 resources:
   requests:
     memory: 512Mi
@@ -164,12 +164,12 @@ autoscaling:
   minReplicas: 3
   maxReplicas: 6
   targetCPUUtilizationPercentage: 70
-  scaleDownStabilizationWindowSeconds: 300 # évite le yo-yo
+  scaleDownStabilizationWindowSeconds: 300 # avoids flapping
 
 podDisruptionBudget:
   minAvailable: 2
 
-# Répartition des pods : par node toujours, et par zone de disponibilité si zoneSpread (cluster zonal).
+# Pod spread: always per node, and per availability zone when zoneSpread (zonal cluster).
 topologySpread:
   zoneSpread: false
 
@@ -178,22 +178,22 @@ tolerations: []
 
 networkPolicy:
   enabled: true
-  # Refus de tout trafic entrant ET sortant dans le namespace, sauf ce qui est autorisé ensuite.
-  # Laisser à false si une autre ressource (équipe plateforme) le pose déjà.
+  # Deny all ingress AND egress in the namespace, except what is allowed below.
+  # Leave false if another resource (platform team) already sets it.
   defaultDeny: false
   ingress:
-    # Namespaces autorisés à joindre l'API sur 8080 (ex. celui de l'ingress controller).
-    # Vide = de partout (local : le LoadBalancer de Docker Desktop n'a pas de namespace source).
+    # Namespaces allowed to reach the API on 8080 (e.g. the ingress controller's).
+    # Empty = from anywhere (locally, the Docker Desktop LoadBalancer has no source namespace).
     fromNamespaces: []
-    # Namespaces autorisés sur le port management (8081), ex. celui de Prometheus. Vide = personne.
+    # Namespaces allowed on the management port (8081), e.g. Prometheus. Empty = nobody.
     monitoringNamespaces: []
   egress:
     postgres:
-      # CIDR du sous-réseau Postgres (Azure). Vide = pod Postgres local (label app.kubernetes.io/name=postgres).
+      # Postgres subnet CIDR (Azure). Empty = local Postgres pod (label app.kubernetes.io/name=postgres).
       cidr: ""
       port: 5432
-    # Appels sortants HTTPS (PSP). Internet seulement : les plages privées et l'IMDS (169.254.0.0/16) sont exclues.
-    # Ignoré si fqdn.enabled (remplacé par le filtrage par nom). Sur AKS, voir fqdn ci-dessous.
+    # Outbound HTTPS (PSPs). Internet only: private ranges and IMDS (169.254.0.0/16) are excluded.
+    # Ignored when fqdn.enabled (replaced by name-based filtering). On AKS, see fqdn below.
     https:
       enabled: true
       exceptCidrs:
@@ -201,30 +201,30 @@ networkPolicy:
         - 172.16.0.0/12
         - 192.168.0.0/16
         - 169.254.0.0/16
-    # HTTPS sortant limité aux FQDN des PSP : CiliumNetworkPolicy toFQDNs (templates/ciliumnetworkpolicy.yaml).
-    # Exige Cilium avec filtrage FQDN (AKS : ACNS sécurité, aks_fqdn_filtering_enabled de Terraform). Désactivé en
-    # local (pas de CRD Cilium sur kind). Activé, la règle https (0.0.0.0/0:443) ci-dessus n'est plus rendue.
-    # Source de la liste : les hôtes appelés par les connecteurs PSP (src/main/java/.../adapter/out/psp). Aujourd'hui
-    # le seul PSP, SANDBOX, est simulé dans le processus (SimulatedSandboxPspApi) : aucun appel sortant, liste vide.
-    # Chaque nouveau connecteur HTTP ajoute ici le nom d'hôte de son URL d'API.
+    # Outbound HTTPS limited to the PSP FQDNs: CiliumNetworkPolicy toFQDNs (templates/ciliumnetworkpolicy.yaml).
+    # Needs Cilium with FQDN filtering (AKS: ACNS security, Terraform aks_fqdn_filtering_enabled). Off locally (no
+    # Cilium CRDs on kind). When on, the https rule above (0.0.0.0/0:443) is no longer rendered.
+    # Source of the list: the hosts called by the PSP connectors (src/main/java/.../adapter/out/psp). Today the only
+    # PSP, SANDBOX, is simulated in-process (SimulatedSandboxPspApi): no outbound call, empty list.
+    # Each new HTTP connector adds the host name of its API URL here.
     fqdn:
       enabled: false
-      # Noms exacts (matchName), en minuscules, sans joker. Ex. : api.<psp>.com
+      # Exact names (matchName), lower case, no wildcard. E.g. api.<psp>.com
       fqdns: []
-      # Motifs (matchPattern) : à n'utiliser que délibérément (un PSP aux sous-domaines par marchand, par exemple).
-      # Forme acceptée : "*.<domaine>.<tld>" ; "*", "*.com" ou un joker au milieu sont refusés. En prod (strict),
-      # exige allowPatterns: true. Jamais sous un domaine mutualisé (*.blob.core.windows.net, *.cloudfront.net...).
+      # Patterns (matchPattern): only on purpose (e.g. a PSP with per-merchant subdomains).
+      # Accepted form: "*.<domain>.<tld>"; "*", "*.com" or a wildcard in the middle are rejected. In prod (strict),
+      # requires allowPatterns: true. Never under a shared domain (*.blob.core.windows.net, *.cloudfront.net...).
       patterns: []
       allowPatterns: false
-      # Punycode (labels xn--, risque d'homographe) : refusé en prod (strict) sauf allowPunycode: true.
+      # Punycode (xn-- labels, homograph risk): rejected in prod (strict) unless allowPunycode: true.
       allowPunycode: false
-      # Le DNS passe par le proxy DNS de Cilium et seuls ces noms se résolvent : fqdns, patterns, extraDnsNames,
-      # l'hôte de config.dbUrl (Postgres, une seule URL à un seul hôte) et clusterDnsNames. Le reste : REFUSED.
-      # Noms exacts supplémentaires à résoudre sans HTTPS, pour l'appli seulement (pas le Job de migration).
-      # login.microsoftonline.com n'est PAS à mettre ici : postgres.auth=entra l'ajoute seul (DNS et 443).
+      # DNS goes through the Cilium DNS proxy and only these names resolve: fqdns, patterns, extraDnsNames, the
+      # config.dbUrl host (Postgres, a single URL with a single host) and clusterDnsNames. Anything else: REFUSED.
+      # Extra exact names to resolve without HTTPS, for the app only (not the migration Job).
+      # Do NOT put login.microsoftonline.com here: postgres.auth=entra adds it by itself (DNS and 443).
       extraDnsNames: []
-      # Noms du cluster autorisés (appli ET Job) : noms exacts sous .cluster.local, ou "*.<ns>.svc.cluster.local".
-      # Vide par défaut : sur Azure, l'appli ne résout aucun nom du cluster, et un Service ExternalName ferait
-      # suivre à CoreDNS un nom quelconque vers l'extérieur. Un nom court (sans point) n'est résolu que si
-      # "*.<namespace>.svc.cluster.local" est listé (premier domaine de recherche, ndots "1").
+      # Allowed cluster names (app AND Job): exact names under .cluster.local, or "*.<ns>.svc.cluster.local".
+      # Empty by default: on Azure the app resolves no cluster name, and an ExternalName Service would make CoreDNS
+      # forward any name outside. A short name (no dot) only resolves if "*.<namespace>.svc.cluster.local" is listed
+      # (first search domain, ndots "1").
       clusterDnsNames: []

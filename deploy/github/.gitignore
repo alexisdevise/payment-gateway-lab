@@ -2,4 +2,4 @@
 *.tfstate
 *.tfstate.*
 *.tfplan
-# .terraform.lock.hcl est versionné
+# .terraform.lock.hcl is committed

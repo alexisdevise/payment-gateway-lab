@@ -7,8 +7,7 @@ metadata:
   labels:
     {{- include "payment-app.labels" . | nindent 4 }}
 spec:
-  # Pas de "replicas" : c'est le HPA qui fixe le nombre de pods. Avec un replicas ici, chaque helm upgrade
-  # écraserait la décision du HPA.
+  # No "replicas": the HPA owns the pod count; a value here would be reset by every helm upgrade.
   selector:
     matchLabels:
       {{- include "payment-app.selectorLabels" . | nindent 6 }}
@@ -17,28 +16,28 @@ spec:
       labels:
         {{- include "payment-app.labels" . | nindent 8 }}
         {{- if eq .Values.postgres.auth "entra" }}
-        # Webhook Workload Identity : injecte le token fédéré du ServiceAccount (volume projeté, audience
-        # api://AzureADTokenExchange) et AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_FEDERATED_TOKEN_FILE /
-        # AZURE_AUTHORITY_HOST, lus par le plugin JDBC (WorkloadIdentityCredential). Identité = celle de l'appli
-        # (annotation du ServiceAccount), jamais celle d'External Secrets. Indépendant d'automountServiceAccountToken.
+        # Workload Identity webhook: injects the ServiceAccount federated token (projected volume, audience
+        # api://AzureADTokenExchange) and AZURE_CLIENT_ID / AZURE_TENANT_ID / AZURE_FEDERATED_TOKEN_FILE /
+        # AZURE_AUTHORITY_HOST, read by the JDBC plugin (WorkloadIdentityCredential). Identity = the app's
+        # (ServiceAccount annotation), never External Secrets'. Independent of automountServiceAccountToken.
         azure.workload.identity/use: "true"
         {{- else }}
-        # Pas de label azure.workload.identity/use : en mode password, l'appli n'appelle pas Entra ID.
+        # No azure.workload.identity/use label: in password mode the app never calls Entra ID.
         {{- end }}
       annotations:
-        # Un changement de ConfigMap redémarre les pods (un pod ne relit ses variables qu'au démarrage).
+        # A ConfigMap change restarts the pods (env vars are only read at pod start).
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         checksum/consumers: {{ include (print $.Template.BasePath "/consumers-configmap.yaml") . | sha256sum }}
         checksum/secrets: {{ include "payment-app.secretsChecksum" . }}
     spec:
       serviceAccountName: {{ .Values.serviceAccount.name }}
       {{- if and .Values.networkPolicy.enabled .Values.networkPolicy.egress.fqdn.enabled }}
-      # Filtrage FQDN : ndots "1" est OBLIGATOIRE, pas une optimisation. Le proxy DNS de Cilium répond REFUSED à
-      # tout nom non autorisé, et glibc arrête la liste de recherche sur REFUSED. Avec ndots 5 (défaut Kubernetes),
-      # psql-x.postgres.database.azure.com serait d'abord demandé en psql-x...azure.com.payment.svc.cluster.local :
-      # REFUSED, et le vrai nom ne serait jamais résolu. Avec ndots 1, un nom qui contient un point est demandé tel
-      # quel. Seuls marchent : les FQDN autorisés, et les noms courts d'un namespace listé dans clusterDnsNames
-      # ("*.<ns>.svc.cluster.local", le premier domaine de recherche).
+      # FQDN filtering: ndots "1" is REQUIRED, not an optimisation. The Cilium DNS proxy answers REFUSED for any name
+      # not allowed, and glibc stops walking the search list on REFUSED. With ndots 5 (Kubernetes default),
+      # psql-x.postgres.database.azure.com would first be queried as psql-x...azure.com.payment.svc.cluster.local:
+      # REFUSED, and the real name would never resolve. With ndots 1, a name containing a dot is queried as is.
+      # Only allowed FQDNs work, plus short names of a namespace listed in clusterDnsNames
+      # ("*.<ns>.svc.cluster.local", the first search domain).
       dnsConfig:
         options:
           - name: ndots
@@ -47,13 +46,13 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
-        runAsUser: 10001 # = USER 10001 du Dockerfile
+        runAsUser: 10001 # = USER 10001 in the Dockerfile
         runAsGroup: 10001
-        fsGroup: 10001 # les fichiers de secrets (volume) appartiennent à ce groupe : lisibles par l'appli
+        fsGroup: 10001 # owns the secret files (volume), so the app can read them
         seccompProfile:
           type: RuntimeDefault
-      # Jamais plus d'1 pod d'écart entre deux nodes (et entre deux zones si zoneSpread) : la perte d'un node
-      # ou d'une zone ne coupe pas tout.
+      # At most 1 pod of difference between nodes (and zones with zoneSpread): losing a node or a zone does not
+      # take everything down.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -61,9 +60,9 @@ spec:
           labelSelector:
             matchLabels:
               {{- include "payment-app.selectorLabels" . | nindent 14 }}
-          nodeTaintsPolicy: Honor # ignore les nodes tainted (control-plane en local, pool system sur AKS)
+          nodeTaintsPolicy: Honor # skip tainted nodes (control plane locally, system pool on AKS)
           matchLabelKeys:
-            - pod-template-hash # pendant un rolling update, ne compter que la nouvelle version
+            - pod-template-hash # during a rolling update, only count the new revision
         {{- if .Values.topologySpread.zoneSpread }}
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
@@ -84,7 +83,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- if .Values.waitForPostgres.enabled }}
-      # Équivalent du depends_on: service_healthy (Postgres local dans le cluster).
+      # Equivalent of compose's depends_on: service_healthy (local in-cluster Postgres).
       initContainers:
         - name: wait-for-postgres
           image: {{ .Values.waitForPostgres.image }}
@@ -100,37 +99,37 @@ spec:
       {{- end }}
       containers:
         - name: app
-          # Digest (immuable, ce qui a été scanné / signé) si fourni, sinon tag.
+          # Digest (immutable: what was scanned / signed) when set, otherwise tag.
           image: {{ include "payment-app.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: http
               containerPort: 8080
-            # Actuator sur un port à part : jamais exposé par le Service ni par l'ingress, filtré par NetworkPolicy.
+            # Actuator on its own port: never exposed by the Service or the ingress, filtered by NetworkPolicy.
             - name: management
               containerPort: {{ .Values.management.port }}
           securityContext:
             allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true # Tomcat / JVM n'écrivent que dans /tmp (emptyDir ci-dessous)
+            readOnlyRootFilesystem: true # Tomcat / the JVM only write to /tmp (emptyDir below)
             capabilities:
               drop: ["ALL"]
           envFrom:
             - configMapRef:
                 name: payment-app-config
-          # Aucun secret en variable d'environnement : ils sont lus en fichiers (volume "secrets" ci-dessous).
+          # No secret in environment variables: they are read from files ("secrets" volume below).
           env:
-            # Défense en profondeur : Container Insights ne collecte pas les variables de ce conteneur (il n'y a plus
-            # de secret dedans, mais une variable ajoutée plus tard pourrait en contenir).
+            # Defence in depth: Container Insights does not collect this container's variables (none holds a secret
+            # today, but one added later might).
             - name: AZMON_COLLECT_ENV
               value: "false"
-            # Spring lit chaque fichier du dossier comme une propriété (nom du fichier = nom de la propriété) :
-            # les ${DB_PASSWORD}, ${PAYMENT_CRYPTO_KEY_DEV}... des application*.yml se résolvent sans changer src/.
+            # Spring reads each file of the directory as a property (file name = property name), so the
+            # ${DB_PASSWORD}, ${PAYMENT_CRYPTO_KEY_DEV}... of application*.yml resolve without changing src/.
             - name: SPRING_CONFIG_IMPORT
               value: {{ include "payment-app.configImport" . | quote }}
             - name: MANAGEMENT_SERVER_PORT
               value: {{ .Values.management.port | quote }}
             {{- if .Values.migrations.job.enabled }}
-            # Schéma migré par le Job payment-migrations (hook Helm) : l'appli ne lance pas Flyway.
+            # Schema migrated by the payment-migrations Job (Helm hook): the app does not run Flyway.
             - name: SPRING_FLYWAY_ENABLED
               value: "false"
             {{- end }}
@@ -150,11 +149,11 @@ spec:
               mountPath: /etc/postgres-ca
               readOnly: true
             {{- end }}
-          # Exploitée par JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75" du Dockerfile. Le HPA se base sur requests.cpu.
+          # The heap is sized from limits.memory (MaxRAMPercentage=75 in the Dockerfile); the HPA uses requests.cpu.
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          # Probes sur le port management. Les probes du kubelet ne sont pas soumises aux NetworkPolicy.
-          # startup : jusqu'à 150 s pour démarrer (Flyway...). Readiness et liveness attendent qu'elle réussisse.
+          # Probes on the management port (kubelet probes are not subject to NetworkPolicies).
+          # Up to 150 s to start (Flyway...); readiness and liveness wait for the startup probe.
           startupProbe:
             httpGet:
               path: /actuator/health/liveness
@@ -166,7 +165,7 @@ spec:
               path: /actuator/health/readiness
               port: management
             periodSeconds: 10
-          # Le groupe liveness de Spring ne vérifie pas la DB : une panne Postgres ne redémarre pas les pods.
+          # The Spring liveness group does not check the DB: a Postgres outage does not restart the pods.
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
@@ -177,14 +176,14 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 256Mi
-        # Secrets en fichiers, en lecture seule : un fichier par propriété Spring. "items" renomme les clés du Secret
-        # (mêmes clés qu'en local : POSTGRES_USER...) en noms de propriétés (DB_USER...) et n'expose que celles-ci.
+        # Read-only secret files, one per Spring property. "items" renames the Secret keys (same keys as locally:
+        # POSTGRES_USER...) to property names (DB_USER...) and exposes only those.
         - name: secrets
           secret:
             secretName: {{ .Values.secrets.name }}
             defaultMode: {{ .Values.secrets.fileMode }}
             {{- with .Values.secrets.files }}
-            # Seules ces clés sont montées, renommées en noms de propriétés (ex. POSTGRES_USER -> DB_USER).
+            # Only these keys are mounted, renamed to property names (e.g. POSTGRES_USER -> DB_USER).
             items:
               {{- range . }}
               - key: {{ .key }}

@@ -1,6 +1,6 @@
 apiVersion: v2
 name: payment-app
-description: API payment-gateway-lab (proxy de paiement zero-trust). L'appli seule ; Postgres et les secrets sont fournis à côté.
+description: payment-gateway-lab API (zero-trust payment proxy). The app only; Postgres and the secrets are provided separately.
 type: application
 version: 0.1.0
 appVersion: "0.0.1-SNAPSHOT"

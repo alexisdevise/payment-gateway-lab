@@ -7,13 +7,13 @@ output "name" {
 }
 
 output "oidc_issuer_url" {
-  description = "Émetteur des tokens de ServiceAccount, référencé par les identités fédérées."
+  description = "Issuer of the ServiceAccount tokens, referenced by the federated identities."
   value       = azurerm_kubernetes_cluster.this.oidc_issuer_url
 }
 
 output "kubelet_object_id" {
-  description = "Identité des nodes : c'est elle qui tire les images de l'ACR."
-  # one() plutôt que [0] : null au lieu d'une erreur tant que le bloc n'est pas connu (ex. provider simulé en test).
+  description = "Node identity: the one that pulls images from the ACR."
+  # one() rather than [0]: null instead of an error while the block is unknown (e.g. mocked provider in tests).
   value = one(azurerm_kubernetes_cluster.this.kubelet_identity[*].object_id)
 }
 
@@ -30,6 +30,6 @@ output "run_command_enabled" {
 }
 
 output "advanced_networking_security_enabled" {
-  description = "Filtrage FQDN (ACNS sécurité) actif sur le cluster."
+  description = "FQDN filtering (ACNS security) enabled on the cluster."
   value       = coalesce(one(azurerm_kubernetes_cluster.this.network_profile[0].advanced_networking[*].security_enabled), false)
 }

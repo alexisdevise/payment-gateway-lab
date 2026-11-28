@@ -2,12 +2,11 @@
 {{- if and $np.enabled $np.egress.fqdn.enabled }}
 {{- $fqdn := $np.egress.fqdn }}
 {{- /*
-HTTPS sortant limité aux FQDN des PSP (AKS : Azure CNI Overlay + Cilium + ACNS sécurité, voir modules/aks).
-Les politiques s'ADDITIONNENT (union des autorisations, NetworkPolicy et CiliumNetworkPolicy confondues) : quand
-cette politique est rendue, la NetworkPolicy payment-app ne contient plus la règle 0.0.0.0/0:443, sinon le
-filtrage par nom ne servirait à rien ; pour la même raison, le DNS n'est autorisé que par cette politique.
-Postgres reste autorisé par la NetworkPolicy.
-Exige la CRD cilium.io/v2 : désactivé par défaut (kind local n'a pas Cilium).
+Outbound HTTPS limited to the PSP FQDNs (AKS: Azure CNI Overlay + Cilium + ACNS security, see modules/aks).
+Policies are ADDITIVE (union of allows across NetworkPolicy and CiliumNetworkPolicy): when this policy is rendered,
+the payment-app NetworkPolicy drops its 0.0.0.0/0:443 rule, otherwise name filtering would be pointless; for the
+same reason, DNS is only allowed by this policy. Postgres stays allowed by the NetworkPolicy.
+Needs the cilium.io/v2 CRD: off by default (local kind has no Cilium).
 */}}
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
@@ -17,16 +16,15 @@ metadata:
   labels:
     {{- include "payment-app.labels" . | nindent 4 }}
 spec:
-  description: "payment-app : HTTPS sortant vers les seuls FQDN des PSP"
+  description: "payment-app: outbound HTTPS to the PSP FQDNs only"
   endpointSelector:
     matchLabels:
       {{- include "payment-app.selectorLabels" . | nindent 6 }}
   egress:
-    # DNS vers CoreDNS, par le proxy DNS de Cilium : c'est lui qui apprend les IP des noms autorisés ci-dessous.
-    # Seuls ces noms peuvent être résolus (PSP, extraDnsNames, Entra ID en mode entra, hôte Postgres de config.dbUrl,
-    # clusterDnsNames) ;
-    # le reste reçoit REFUSED (pas d'exfiltration par DNS ; d'où ndots "1" obligatoire, voir deployment.yaml).
-    # La NetworkPolicy n'autorise plus le port 53 dans ce mode.
+    # DNS to CoreDNS through the Cilium DNS proxy, which learns the IPs of the names allowed below.
+    # Only these names resolve (PSPs, extraDnsNames, Entra ID in entra mode, the config.dbUrl Postgres host,
+    # clusterDnsNames); anything else gets REFUSED (no DNS exfiltration, hence ndots "1", see deployment.yaml).
+    # The NetworkPolicy no longer allows port 53 in this mode.
     - toEndpoints:
         - matchLabels:
             k8s:io.kubernetes.pod.namespace: kube-system
@@ -42,11 +40,11 @@ spec:
               {{- include "payment-app.dnsRulesBlock" (dict "root" . "psp" true) | nindent 14 }}
     {{- $entra := eq .Values.postgres.auth "entra" }}
     {{- if or $fqdn.fqdns $fqdn.patterns $entra }}
-    # PSP : HTTPS uniquement, vers les IP résolues pour ces noms exacts (matchName), et vers les motifs
-    # explicitement autorisés (matchPattern, liste à part et vérifiée par les garde-fous).
-    # postgres.auth=entra : plus Entra ID (login.microsoftonline.com, nom exact), où le plugin JDBC échange le token
-    # du ServiceAccount contre un token Postgres. Workload Identity n'utilise PAS l'IMDS (169.254.169.254, celui des
-    # identités managées du node, qui reste bloqué) : seul ce nom est nécessaire.
+    # PSPs: HTTPS only, to the IPs resolved for these exact names (matchName) and for the explicitly allowed
+    # patterns (matchPattern, separate list checked by the guards).
+    # postgres.auth=entra: plus Entra ID (login.microsoftonline.com, exact name), where the JDBC plugin exchanges the
+    # ServiceAccount token for a Postgres token. Workload Identity does NOT use IMDS (169.254.169.254, the node's
+    # managed identities, which stays blocked): this name is all it needs.
     - toFQDNs:
         {{- if $entra }}
         - matchName: {{ include "payment-app.entraAuthorityHost" . | quote }}

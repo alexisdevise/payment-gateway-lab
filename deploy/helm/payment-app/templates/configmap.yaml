@@ -1,4 +1,4 @@
-# Configuration non sensible. Les secrets sont dans le Secret {{ .Values.secrets.name }}.
+# Non-sensitive configuration. Secrets live in the {{ .Values.secrets.name }} Secret.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -10,10 +10,10 @@ data:
   SPRING_PROFILES_ACTIVE: {{ .Values.config.springProfilesActive | quote }}
   DB_URL: {{ include "payment-app.dbUrl" (dict "root" . "app" true) | quote }}
   {{- if eq .Values.postgres.auth "entra" }}
-  # Nom du rôle Postgres de l'identité de l'appli (pas un secret) : le mot de passe est le token Entra fourni par le
-  # plugin de l'URL ci-dessus. Aucun fichier DB_USER / DB_PASSWORD n'est monté dans ce mode (garde-fous).
+  # Postgres role name of the app identity (not a secret): the password is the Entra token supplied by the plugin
+  # in the URL above. No DB_USER / DB_PASSWORD file is mounted in this mode (guarded).
   DB_USER: {{ .Values.postgres.entra.principalName | quote }}
-  # DefaultAzureCredential limité à Workload Identity : pas de repli silencieux vers l'IMDS du node
-  # (ManagedIdentityCredential, bloqué par la NetworkPolicy de toute façon) ni vers une CLI.
+  # DefaultAzureCredential restricted to Workload Identity: no silent fallback to the node IMDS
+  # (ManagedIdentityCredential, blocked by the NetworkPolicy anyway) or to a CLI.
   AZURE_TOKEN_CREDENTIALS: WorkloadIdentityCredential
   {{- end }}

@@ -1,5 +1,5 @@
-# Copier en backend.hcl avec les valeurs de : terraform -chdir=../../bootstrap output backend_config
-# Un conteneur par environnement : les droits (RBAC) se donnent par conteneur, l'identité dev ne lit pas le state prod.
+# Copy to backend.hcl with the values from: terraform -chdir=../../bootstrap output backend_config
+# One container per environment: RBAC is granted per container, so the dev identity cannot read the prod state.
 resource_group_name  = "rg-tfstate-frc"
 storage_account_name = "sttfstatefrcxxxxx"
 container_name       = "tfstate-dev"

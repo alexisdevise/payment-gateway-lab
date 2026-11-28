@@ -1,20 +1,20 @@
-# Dossier de travail (providers, modules téléchargés)
+# Working directory (providers, downloaded modules)
 .terraform/
-# State local (bootstrap) et ses sauvegardes : peut contenir des données sensibles, jamais dans git
+# Local state (bootstrap) and its backups: may hold sensitive data, never in git
 *.tfstate
 *.tfstate.*
-# Plans sauvegardés (terraform plan -out) : binaires, contiennent les valeurs
+# Saved plans (terraform plan -out): binary, contain the values
 *.tfplan
 crash.log
 crash.*.log
-# Config du backend propre à chacun (voir backend.hcl.example)
+# Per-user backend config (see backend.hcl.example)
 backend.hcl
-# Surcharges locales
+# Local overrides
 override.tf
 override.tf.json
 *_override.tf
 *_override.tf.json
-# .terraform.lock.hcl est volontairement versionné
-# Les modules ne sont pas des racines : leur lock file (créé par init pour les tests) ne sert à rien
+# .terraform.lock.hcl is committed on purpose for the root modules.
+# Modules are not roots: their lock file (created by init for the tests) is useless.
 modules/**/.terraform.lock.hcl
 stacks/**/.terraform.lock.hcl
