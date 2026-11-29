@@ -6,7 +6,11 @@ import com.alexis.payment.adapter.out.crypto.AesGcmPayloadCipher;
 import com.alexis.payment.adapter.out.psp.MeteredPspAdapter;
 import com.alexis.payment.adapter.out.psp.PspConnector;
 import com.alexis.payment.adapter.out.psp.RoutingPspAdapter;
+import com.alexis.payment.adapter.in.scheduling.ReconciliationProperties;
+import com.alexis.payment.adapter.out.psp.sandbox.HttpSandboxPspApi;
+import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspApi;
 import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspConnector;
+import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspProperties;
 import com.alexis.payment.adapter.out.psp.sandbox.SimulatedSandboxPspApi;
 import com.alexis.payment.application.PaymentService;
 import com.alexis.payment.application.ReconciliationService;
@@ -14,6 +18,7 @@ import com.alexis.payment.domain.port.out.PaymentRepositoryPort;
 import com.alexis.payment.domain.port.out.PspAdapterPort;
 import com.alexis.payment.domain.port.out.PspContractPort;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -53,14 +58,33 @@ class PaymentConfiguration {
         return new AesGcmPayloadCipher(properties.keys());
     }
 
+    /** Default ({@code payment.psp.sandbox.mode=simulated} or unset): the PSP runs in-process, no network. */
     @Bean
-    SimulatedSandboxPspApi sandboxPspApi() {
+    @ConditionalOnProperty(name = "payment.psp.sandbox.mode", havingValue = "simulated", matchIfMissing = true)
+    SimulatedSandboxPspApi simulatedSandboxPspApi() {
         return new SimulatedSandboxPspApi();
     }
 
+    /**
+     * {@code payment.psp.sandbox.mode=http}: the sandbox PSP over HTTP. Fails the startup if the call timeout is not
+     * well below the reconciliation min-age (ADR-0004) or if the API key file cannot be read. Closed on shutdown
+     * (inferred close()).
+     */
+    @Bean
+    @ConditionalOnProperty(name = "payment.psp.sandbox.mode", havingValue = "http")
+    HttpSandboxPspApi httpSandboxPspApi(SandboxPspProperties sandbox, ReconciliationProperties reconciliation) {
+        sandbox.requireCallTimeoutWellBelow(reconciliation.minAge());
+        return new HttpSandboxPspApi(sandbox.baseUrl(), sandbox.connectTimeout(), sandbox.readTimeout(),
+                sandbox.readApiKey());
+    }
+
+    /**
+     * {@code sandbox} is injected so the properties are always bound and validated: a mistyped mode (neither bean
+     * above) fails the startup with the binding error rather than with a missing SandboxPspApi bean.
+     */
     @Bean
     SandboxPspConnector sandboxPspConnector(AesGcmPayloadCipher cipher, JsonMapper jsonMapper,
-                                            SimulatedSandboxPspApi sandboxPspApi) {
+                                            SandboxPspProperties sandbox, SandboxPspApi sandboxPspApi) {
         return new SandboxPspConnector(cipher, jsonMapper, sandboxPspApi);
     }
 

@@ -51,6 +51,16 @@ payment:
   crypto:
     keys: {}
   consumers: []
+  # Sandbox PSP transport (SandboxPspProperties, validated at startup).
+  psp:
+    sandbox:
+      mode: simulated      # simulated: in-process, no network (demo, tests) | http: HttpSandboxPspApi (wire format in its javadoc)
+      # http mode only:
+      # base-url: https://psp-sandbox.example.invalid   # https required; plain http only for localhost / 127.0.0.1
+      connect-timeout: 2s  # TCP + TLS: a sub-limit inside read-timeout
+      read-timeout: 10s    # total deadline of one call (connect, send, headers, body: Spring 7.1 starts it at send)
+      # connect-timeout + read-timeout must be <= 1/4 of payment.reconciliation.min-age (ADR-0004)
+      # api-key-file: /var/run/secrets/psp/sandbox-api-key   # config-tree style mounted Secret; never an env var, never logged
   # Background job resolving payments left INITIATED or with a pending capture / void / refund (client never retried).
   # Safe on several replicas (optimistic lock + PSP idempotency keys, ADR-0004). Never runs in migrate-only mode.
   reconciliation:

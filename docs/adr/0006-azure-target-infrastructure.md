@@ -99,7 +99,11 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
   `allowPatterns`, no multi-tenant domain); `strict` also carries every other prod guard and requires
   `image.requireDigest`. The list is driven by the PSP
   connectors: today the only PSP (`SANDBOX`) is simulated in-process, so the app calls no external host, the dev list
-  is empty and the prod list must be filled with the real PSP API hosts before deployment.
+  is empty and the prod list must be filled with the real PSP API hosts before deployment. The sandbox connector
+  also has an HTTP transport (`payment.psp.sandbox.mode=http`, default `simulated`): when a sandbox stub is deployed
+  for dev, its host joins the dev FQDN list (443/TCP, https required by the app outside localhost) and its API key
+  file is mounted from Key Vault through ESO like the other secrets. No Helm or Terraform change was made for it
+  yet: the chart still runs the simulated mode.
 
 - **Passwordless Postgres for the app** (`db_passwordless`, default `true`; chart `postgres.auth: entra`, required
   by `strict`). Dedicated user-assigned identity `id-<env>-app`, federated with

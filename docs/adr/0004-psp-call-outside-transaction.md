@@ -60,7 +60,12 @@ follow-up blocks every other follow-up on that payment.
 What is never replayed:
 - **`min-age`** (default 5 min): a payment touched recently may still have a request in flight. It must stay well
   above the PSP call timeout. Breaking it is not a correctness problem (same key, optimistic lock), only a
-  `409 concurrent_update` for the slow client.
+  `409 concurrent_update` for the slow client. Enforced for the HTTP sandbox transport
+  (`payment.psp.sandbox.mode=http`): the app refuses to start unless `connect-timeout + read-timeout` (defaults
+  2 s + 10 s; `read-timeout` is the total call deadline, connect included) is at most `min-age / 4`
+  (`SandboxPspProperties.requireCallTimeoutWellBelow`). Every failure of that client (timeout, connection error,
+  5xx, 429, unreadable body, unexpected 3xx / 4xx, any exception of the call) is `Unavailable`, and its lookup
+  answers `NotFound` only for a 404 whose body says `not_found`, on the account sent in the query.
 - **`max-age`** (default 24 h), counted from the **first** PSP attempt (`created_at` for an authorization,
   `pending_op_started_at` for a follow-up; `updated_at` moves on every client retry): past the PSP's
   idempotency-key retention a replay could execute the operation a second time (a second refund). Such payments

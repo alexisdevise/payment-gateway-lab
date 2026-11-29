@@ -50,7 +50,7 @@ com.alexis.payment
 │   ├── in/web      REST controllers per channel, API-key filter, RFC 7807 errors
 │   └── out
 │       ├── persistence   JPA entities + adapter (Flyway owns the schema)
-│       ├── psp           RoutingPspAdapter + one connector per PSP (Sandbox simulated)
+│       ├── psp           RoutingPspAdapter + one connector per PSP (Sandbox: simulated in-process, or HTTP)
 │       └── crypto        AES-256-GCM key ring
 └── config          composition root
 ```
@@ -116,6 +116,22 @@ curl -s -X POST localhost:8080/api/v1/merchant/payments/<payment_id>/refund \
 Sandbox PSP behaviour: token `tok_sandbox_decline` → `FAILED / card_declined`; `tok_sandbox_unavailable` →
 `503 + Retry-After`, payment stays `INITIATED` until retried with the same key.
 
+**Sandbox PSP transport** (`payment.psp.sandbox.*`, `SandboxPspProperties`, validated at startup):
+- `mode: simulated` (default): the PSP runs in-process, no network; the demo and most tests use it.
+- `mode: http`: `HttpSandboxPspApi` (Spring `RestClient` on the JDK `HttpClient`, wire format in its javadoc).
+  `base-url` must be https (plain http only for `localhost` / `127.0.0.1`). `read-timeout` (default 10 s) is the
+  total deadline of one call (connect, send, headers and body: Spring 7.1 starts it when the request is sent);
+  `connect-timeout` (default 2 s) is a sub-limit inside it. `connect-timeout + read-timeout` must stay at most 1/4
+  of `payment.reconciliation.min-age` (ADR-0004), or the app refuses to start. No JVM proxy setting is picked up
+  (an egress proxy would be explicit config). The PSP API key is read once at startup from `api-key-file` (a
+  mounted Secret, config-tree style; 16..512 printable ASCII characters; a rotation needs a restart), never from an
+  environment variable, and is never logged.
+- Mapping: 2xx approved / refused as before; lookup 404 with `{"status":"not_found"}` → not found (a bare 404
+  proves nothing); 5xx, 429, timeouts (a body stalling after the headers included), connection errors, unreadable
+  bodies, a `psp_reference` outside `[A-Za-z0-9_.:-]{1,128}` and other 3xx / 4xx → `Unavailable`
+  (outcome unknown, same PSP key replayed later; a 4xx is logged at WARN with its HTTP status only, never a
+  decline). Logs never carry a body, a header value or a URI.
+
 ### Browser demo pages (dev only)
 
 Two plain HTML/JS pages in [`tools/demo/`](./tools/demo) play the consumer apps: a **checkout** (`ECOMMERCE`) that
@@ -147,9 +163,11 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 | `PaymentServiceTest` | idempotent replay, key reuse conflict, PSP timeout + resumed retry, concurrent follow-up refused before the PSP, lost insert race, optimistic lock |
 | `ReconciliationServiceTest` | reconciliation job: approved / declined / still unavailable, concurrent update skipped, too recent ignored, batch order; too old: PSP status lookup (found, not found → expired, unavailable, unsupported → manual review), fruitless lookups deferred so they cannot starve newer payments, lookups and follow-ups on the PSP account stored with the payment |
 | `MeteredPspAdapterTest`, `ReconciliationSchedulerTest` | metric names as Prometheus scrapes them, tags (no payment id, no PSP reason), amounts counted only when approved, manual-review gauge of the last run, stale backlog gauge, failed run logged by exception class only |
-| `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit) |
+| `HttpSandboxPspApiTest`, `SandboxPspPropertiesTest` | HTTP transport against a JDK `HttpServer` stub: approved / refused for the four operations, `Idempotency-Key` and API key headers, shopper data only in the authorization body, lookup found / scoped not found / bare 404 and 5xx → unavailable, 5xx / 429 / 4xx / redirects / malformed body / connection refused → `Unavailable`, read timeout after the PSP processed the call then replay with the same key → memoized answer (refunded once), logs without body, PII or API key; startup validation (https, timeouts vs `min-age`, key file) |
+| `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit), only `SandboxPspConnector` decrypts among the PSP adapters |
 | `MigrateOnlyApplicationTest`, `AzureEntraAuthenticationTest` | migrate-only mode used by the Helm migration Job; passwordless (Entra token) login to PostgreSQL |
 | `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, old never-processed authorization expired, lookup on the stored PSP account after a contract correction, lookup deferral without version bump, rejected API keys logged without the key (`uri="UNKNOWN"` metric), actuator only on the management port, channel isolation, **raw DB row contains no customer data** |
+| `HttpSandboxPspIntegrationTest` | real PostgreSQL + `mode=http` against the stub: authorize → capture → refund through the REST API, PSP keys `<id>:authorize`, `<id>:capture:<amount>`, `<id>:refund:<key>`, no in-process PSP bean left |
 
 ## Observability
 
@@ -204,9 +222,9 @@ small batch, in order. Revised 2026-11-29: Java first, each item lists what it n
   ADRs). Why: orders the items below by risk.
 
 ### Phase 1 — Real PSP integration (Java)
-- [ ] HTTP transport for the sandbox PSP: `RestClient`, explicit connect / read timeouts, error → `Unavailable`,
-  WireMock contract tests. Why: the PSP is in-process today, so timeouts, egress and load tests have nothing real
-  to act on.
+- [x] HTTP transport for the sandbox PSP: `RestClient`, explicit connect / read timeouts, error → `Unavailable`,
+  contract tests against a JDK `HttpServer` stub (WireMock not used: no new dependency). Default mode stays
+  `simulated`; no Helm / Terraform change yet (the stub host joins the dev egress list when deployed, ADR-0006).
 - [ ] Resilience per PSP: circuit breaker (open → `Unavailable` → 503, never a decline) + bulkhead + metrics.
   Needs: HTTP transport.
 - [ ] Second connector modelled on a public PSP API (manual capture, `Idempotency-Key`, lookup by merchant

@@ -34,6 +34,13 @@ class HexagonalArchitectureTest {
             .that().resideOutsideOfPackages("..adapter.out.psp..", "..adapter.out.crypto..", "..config..")
             .should().dependOnClassesThat().haveSimpleName("AesGcmPayloadCipher");
 
+    /** Inside the PSP adapters, only the connector (anti-corruption layer) decrypts: never a transport. */
+    @ArchTest
+    static final ArchRule only_the_connector_decrypts_among_psp_adapters = noClasses()
+            .that().resideInAPackage("..adapter.out.psp..")
+            .and().doNotHaveSimpleName("SandboxPspConnector")
+            .should().dependOnClassesThat().haveSimpleName("AesGcmPayloadCipher");
+
     @ArchTest
     static final ArchRule no_floating_point_money = noClasses()
             .that().resideInAPackage("..domain.model..")
