@@ -163,7 +163,7 @@ class ReconciliationServiceTest {
     }
 
     @Test
-    void still_unavailable_writes_nothing_and_the_next_run_retries() {
+    void still_unavailable_writes_nothing_and_is_replayed_again_after_the_retry_backoff() {
         PaymentId id = capturedPayment("order-0001", 10_00);
         refundWithUnknownOutcome(id, 4_00, "refund-0001");
         PaymentTransaction before = payments.rows.get(id);
@@ -178,9 +178,34 @@ class ReconciliationServiceTest {
         assertThat(after.updatedAt()).isEqualTo(before.updatedAt());
         assertThat(after.pendingOperation()).isEqualTo(before.pendingOperation());
 
+        int refundCalls = psp.refundKeys.size();
         clock.advance(Duration.ofMinutes(1));
+        assertThat(reconciliation.reconcile(COMMAND).outcomes()).as("deferred: not replayed on every run").isEmpty();
+        assertThat(psp.refundKeys).hasSize(refundCalls);
+
+        clock.advance(RETRY_BACKOFF);
         assertThat(reconciliation.reconcile(COMMAND).outcomes()).extracting(Outcome::resolution)
                 .containsExactly(Resolution.APPROVED);
+    }
+
+    @Test
+    void payments_still_unavailable_do_not_head_every_batch() {
+        // Two payments the PSP keeps answering "unavailable" for (rejected request, or circuit open), one per run.
+        PaymentId poisoned = capturedPayment("order-0001", 10_00);
+        refundWithUnknownOutcome(poisoned, 4_00, "refund-0001");
+        clock.advance(Duration.ofSeconds(1));
+        PaymentId behind = capturedPayment("order-0002", 10_00);
+        refundWithUnknownOutcome(behind, 4_00, "refund-0002");
+        clock.advance(Duration.ofMinutes(10));
+        ReconcileCommand onePerRun = command(1);
+        psp.next(new PspResponse.Unavailable("psp_http_400"));
+
+        assertThat(reconciliation.reconcile(onePerRun).outcomes()).extracting(Outcome::paymentId)
+                .containsExactly(poisoned);
+        clock.advance(Duration.ofMinutes(1));
+        assertThat(reconciliation.reconcile(onePerRun).outcomes())
+                .as("the next run gets to the payment behind it").extracting(Outcome::paymentId, Outcome::resolution)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple(behind, Resolution.APPROVED));
     }
 
     @Test

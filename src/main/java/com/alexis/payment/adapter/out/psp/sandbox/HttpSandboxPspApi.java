@@ -48,7 +48,9 @@ import java.util.regex.Pattern;
  * body, approved without a {@code psp_reference} matching {@code [A-Za-z0-9_.:-]{1,128}}, a lookup 404
  * without the {@code not_found} body (a wrong path or a proxy must never expire a real authorization), and any
  * other 3xx / 4xx, logged at WARN with the HTTP status only: a validation bug must never look like a card decline.
- * Unknown 2xx statuses (pending...) pass through: the connector maps them to Unavailable.
+ * Unknown 2xx statuses (pending...) pass through: the connector maps them to Unavailable. Only 5xx, 429 and
+ * timeouts / transport errors are flagged {@code pspDown} (counted by the circuit breaker): a 3xx / 4xx, a bad body
+ * or a pending status can be provoked by one caller's own requests and must not cut the PSP off for everyone.
  *
  * <p>Logs carry the operation name, the HTTP status and exception class names only: never a body, a header value,
  * the API key, a URI (it holds the PSP reference) or an exception message.
@@ -208,7 +210,7 @@ public class HttpSandboxPspApi implements SandboxPspApi, AutoCloseable {
         }
         if (response.status().is5xxServerError() || status == 429) {
             log.warn("Sandbox PSP {} answered HTTP {}: outcome unknown", operation, status);
-            return error("psp_http_" + status);
+            return pspDown("psp_http_" + status);
         }
         // 3xx / other 4xx: our request is wrong (or the PSP contract changed). Never a decline.
         log.warn("Sandbox PSP {} rejected the request with HTTP {}", operation, status);
@@ -222,14 +224,20 @@ public class HttpSandboxPspApi implements SandboxPspApi, AutoCloseable {
 
     /**
      * Any failure of the call itself: outcome unknown. A body that breaks off after the headers (read-timeout reached
-     * while reading it, or connection reset) counts as a timeout: the PSP received the request.
+     * while reading it, or connection reset) counts as a timeout: the PSP received the request. Only an I/O failure
+     * (timeout, refused or reset connection...) is a PSP fault; anything else thrown by the client (a header value it
+     * rejects, a bug of ours) is our own problem and never counted against the PSP.
      */
     private static SandboxResult transportError(String operation, RuntimeException e) {
         boolean timeout = hasCause(e, HttpTimeoutException.class) || hasCause(e, BodyReadException.class);
+        boolean io = timeout || hasCause(e, IOException.class);
         // Exception class names only: messages quote the URI, which holds the PSP reference.
-        log.warn("Sandbox PSP {} failed: {} ({})", operation, timeout ? "timeout" : "transport error",
-                rootCause(e).getClass().getSimpleName());
-        return error(timeout ? "psp_timeout" : "psp_unreachable");
+        log.warn("Sandbox PSP {} failed: {} ({})", operation,
+                timeout ? "timeout" : io ? "transport error" : "client error", rootCause(e).getClass().getSimpleName());
+        if (!io) {
+            return error("psp_client_error");
+        }
+        return pspDown(timeout ? "psp_timeout" : "psp_unreachable");
     }
 
     private static WireResult parse(byte[] body) {
@@ -252,8 +260,14 @@ public class HttpSandboxPspApi implements SandboxPspApi, AutoCloseable {
         return reason != null && REFUSAL_REASON.matcher(reason).matches() ? reason : UNSPECIFIED_REFUSAL;
     }
 
+    /** Our request or the answer is the problem (3xx / 4xx, unreadable body...): never counted against the PSP. */
     private static SandboxResult error(String reason) {
-        return new SandboxResult("error", null, reason);
+        return new SandboxResult("error", null, reason, false);
+    }
+
+    /** The PSP is down or overloaded (5xx, 429, timeout, transport): counted by the circuit breaker. */
+    private static SandboxResult pspDown(String reason) {
+        return new SandboxResult("error", null, reason, true);
     }
 
     private static boolean hasCause(Throwable e, Class<? extends Throwable> type) {

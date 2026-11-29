@@ -102,7 +102,8 @@ public class SandboxPspConnector implements PspConnector {
             return new PspLookup.NotFound();
         }
         return switch (toResponse(result)) {
-            case PspResponse.Unavailable unavailable -> new PspLookup.Unavailable(unavailable.reason());
+            case PspResponse.Unavailable unavailable ->
+                    new PspLookup.Unavailable(unavailable.reason(), unavailable.pspFault());
             case PspResponse outcome -> new PspLookup.Found(outcome);
         };
     }
@@ -119,12 +120,13 @@ public class SandboxPspConnector implements PspConnector {
 
     private static PspResponse toResponse(SandboxResult result) {
         if (result == null) {
-            return new PspResponse.Unavailable("empty_response");
+            return new PspResponse.Unavailable("empty_response"); // our transport's fault, not the PSP's
         }
         return switch (result.status()) {
             case "approved" -> new PspResponse.Approved(new PspReference(result.pspReference()));
             case "refused" -> new PspResponse.Declined(result.refusalReason());
-            default -> new PspResponse.Unavailable(result.refusalReason());
+            // "error" (pspDown set by the transport for 5xx / 429 / timeout / transport only), pending, anything new
+            default -> new PspResponse.Unavailable(result.refusalReason(), null, result.pspDown());
         };
     }
 }

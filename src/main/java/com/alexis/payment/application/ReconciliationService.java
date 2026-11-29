@@ -23,8 +23,10 @@ import java.util.List;
  * Exactly what a client retry would do, through the same {@link PspCalls}. Payments whose first attempt is older than
  * {@code maxAge} are never sent again: the PSP is asked for the status of that first attempt instead.
  *
- * <p>A lookup that resolves nothing defers the payment ({@code retryBackoff} / {@code manualReviewBackoff}); the
- * deferral is job metadata, written without touching the aggregate or its version.
+ * <p>A replay or a lookup that resolves nothing defers the payment ({@code retryBackoff} / {@code manualReviewBackoff});
+ * the deferral is job metadata, written without touching the aggregate or its version. Without it, payments the PSP
+ * keeps answering "unavailable" for (a request it rejects, or a PSP down with its circuit open) would be replayed
+ * first on every run, starving the others and re-opening the circuit breaker of the PSP for every merchant.
  *
  * <p>No claim of its own: the payment is saved with the version loaded before the PSP call, so if a client retry or
  * another replica got there first the save fails ({@link ConcurrentPaymentUpdateException}) and the payment is
@@ -74,7 +76,10 @@ public class ReconciliationService implements ReconcilePaymentsUseCase {
                     ? pspCalls.authorize(payment, pspCalls.contractOf(payment))
                     : pspCalls.resumePending(payment);
             if (response instanceof PspResponse.Unavailable) {
-                return outcome(payment, operation, Resolution.UNAVAILABLE, null); // nothing written, next run retries
+                // Payment unchanged; deferred (job metadata only) so the same rows cannot head every batch and keep
+                // hitting a PSP that rejects them or keep re-tripping its circuit breaker.
+                defer(payment, command.retryBackoff());
+                return outcome(payment, operation, Resolution.UNAVAILABLE, null);
             }
             payments.update(payment); // optimistic lock: version loaded before the PSP call
             Resolution resolution = response instanceof PspResponse.Approved ? Resolution.APPROVED : Resolution.DECLINED;
@@ -83,6 +88,7 @@ public class ReconciliationService implements ReconcilePaymentsUseCase {
             return outcome(payment, operation, Resolution.CONCURRENT_UPDATE, null);
         } catch (RuntimeException e) {
             // One broken payment must not stop the batch. Class name only: messages are not ours to log.
+            defer(payment, command.retryBackoff());
             return outcome(payment, operation, Resolution.ERROR, e.getClass().getSimpleName());
         }
     }

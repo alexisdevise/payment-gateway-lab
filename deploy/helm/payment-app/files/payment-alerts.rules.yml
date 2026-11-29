@@ -1,8 +1,11 @@
 # Alert rules of payment-gateway-lab, in plain Prometheus rule-file format (promtool check rules <this file>).
 # Rendered as the spec of a PrometheusRule by templates/monitoring.yaml (monitoring.prometheusRule.enabled, which
 # requires monitoring.podMonitor.enabled: PaymentMetricsAbsent matches the PodMonitor's job label).
-# Metrics: MeteredPspAdapter (payment_psp_*), ReconciliationScheduler (payment_reconciliation_*), Spring MVC
+# Metrics: MeteredPspAdapter (payment_psp_requests_*, payment_psp_approved_*), ResilientPspAdapter
+# (payment_psp_circuit_*), ReconciliationScheduler (payment_reconciliation_*), Spring MVC
 # (http_server_requests_*). Labels carry no payment id, merchant or amount of a single payment.
+# Outcomes circuit_open / bulkhead_full: rejected by ResilientPspAdapter WITHOUT calling the PSP (near-zero time). They
+# are left out of the PSP ratios and latency below and have their own rules (PaymentPspCircuitOpen, -BulkheadFull).
 groups:
   - name: payment-scrape
     rules:
@@ -32,19 +35,44 @@ groups:
     rules:
       - alert: PaymentPspUnavailableRatioHigh
         # Outcome unknown at the PSP: payments stay INITIATED / claimed until a retry or the reconciliation job.
+        # Calls that really reached the PSP only: short-circuited ones would dilute the ratio while the circuit is open.
         expr: |
           sum by (psp) (rate(payment_psp_requests_seconds_count{operation!="lookup", outcome=~"unavailable|error"}[5m]))
-            / sum by (psp) (rate(payment_psp_requests_seconds_count{operation!="lookup"}[5m])) > 0.05
+            / sum by (psp) (rate(payment_psp_requests_seconds_count{operation!="lookup", outcome!~"circuit_open|bulkhead_full"}[5m])) > 0.05
         for: 5m
         labels:
           severity: critical
         annotations:
           summary: "PSP {{ $labels.psp }}: {{ $value | humanizePercentage }} of calls with an unknown outcome"
           description: "Timeouts, 5xx or connector errors. Check the PSP status page and the egress (FQDN policy)."
+      - alert: PaymentPspCircuitOpen
+        # The breaker of this PSP was open on at least one replica AND rejected calls: payments get 503 (nothing sent,
+        # retried with the same key, ADR-0004) until a trial call succeeds. max_over_time: during a timeout outage the
+        # state flaps open -> half-open -> open, and a plain "== 2" would reset the "for" at each trial. The second
+        # condition: the state only leaves open on the next call, so a replica without traffic could show "open" long
+        # after the PSP recovered.
+        expr: |
+          max by (psp) (max_over_time(payment_psp_circuit_state[5m])) == 2
+          and sum by (psp) (increase(payment_psp_requests_seconds_count{outcome="circuit_open"}[5m])) > 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PSP {{ $labels.psp }}: circuit open, calls rejected without being sent"
+          description: "The PSP kept answering with unknown outcomes (timeouts, 5xx). Check its status page and the egress; unresolved payments are replayed by the reconciliation job once it closes."
+      - alert: PaymentPspBulkheadFull
+        # Too many calls in flight to this PSP on a replica (payment.psp.resilience.bulkhead-max-concurrent-calls):
+        # usually a slow PSP before the breaker opens (see PaymentPspLatencyHigh), or a traffic peak.
+        expr: sum by (psp) (increase(payment_psp_requests_seconds_count{outcome="bulkhead_full"}[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "PSP {{ $labels.psp }}: {{ $value | humanize }} calls rejected by the bulkhead in 10 min"
+          description: "Payments got 503 without the PSP being called. Check the PSP latency, then the bulkhead size against the replica count."
       - alert: PaymentPspLatencyHigh
         expr: |
           histogram_quantile(0.95, sum by (psp, operation, le) (
-            rate(payment_psp_requests_seconds_bucket{operation!="lookup"}[5m]))) > 2
+            rate(payment_psp_requests_seconds_bucket{operation!="lookup", outcome!~"circuit_open|bulkhead_full"}[5m]))) > 2
         for: 10m
         labels:
           severity: warning
@@ -60,11 +88,11 @@ groups:
           summary: "{{ $value | humanize }} authorizations rejected for an undecryptable consumer payload"
           description: "Usually a key rotation problem: a consumer encrypts with a key id not configured here (ADR-0002)."
       - alert: PaymentAuthorizationDeclineRatioHigh
-        # Denominator without invalid_payload: those never reach the PSP (PaymentConsumerPayloadRejected).
+        # Denominator without invalid_payload, circuit_open, bulkhead_full: those never reach the PSP.
         expr: |
           sum by (psp) (rate(payment_psp_requests_seconds_count{operation="authorize", outcome="declined"}[15m]))
-            / sum by (psp) (rate(payment_psp_requests_seconds_count{operation="authorize", outcome!="invalid_payload"}[15m])) > 0.3
-          and sum by (psp) (increase(payment_psp_requests_seconds_count{operation="authorize"}[15m])) > 20
+            / sum by (psp) (rate(payment_psp_requests_seconds_count{operation="authorize", outcome!~"invalid_payload|circuit_open|bulkhead_full"}[15m])) > 0.3
+          and sum by (psp) (increase(payment_psp_requests_seconds_count{operation="authorize", outcome!~"invalid_payload|circuit_open|bulkhead_full"}[15m])) > 20
         for: 15m
         labels:
           severity: warning
@@ -77,8 +105,8 @@ groups:
         # would expire real authorizations and release refunds already paid back (ADR-0004).
         expr: |
           sum by (psp) (increase(payment_psp_requests_seconds_count{operation="lookup", outcome="not_found"}[1h]))
-            / sum by (psp) (increase(payment_psp_requests_seconds_count{operation="lookup"}[1h])) > 0.5
-          and sum by (psp) (increase(payment_psp_requests_seconds_count{operation="lookup"}[1h])) >= 5
+            / sum by (psp) (increase(payment_psp_requests_seconds_count{operation="lookup", outcome!~"circuit_open|bulkhead_full"}[1h])) > 0.5
+          and sum by (psp) (increase(payment_psp_requests_seconds_count{operation="lookup", outcome!~"circuit_open|bulkhead_full"}[1h])) >= 5
         labels:
           severity: critical
         annotations:

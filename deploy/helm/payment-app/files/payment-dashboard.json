@@ -1,7 +1,7 @@
 {
   "title": "Payment gateway",
   "uid": "payment-gateway-lab",
-  "description": "PSP calls, money moved, reconciliation job and API errors (metrics of MeteredPspAdapter, ReconciliationScheduler, Spring MVC). No payment id or merchant in any label.",
+  "description": "PSP calls, money moved, reconciliation job and API errors (metrics of MeteredPspAdapter, ResilientPspAdapter, ReconciliationScheduler, Spring MVC). No payment id or merchant in any label.",
   "tags": ["payment"],
   "schemaVersion": 39,
   "version": 1,
@@ -54,7 +54,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (operation, le) (rate(payment_psp_requests_seconds_bucket{psp=~\"$psp\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (operation, le) (rate(payment_psp_requests_seconds_bucket{psp=~\"$psp\", outcome!~\"circuit_open|bulkhead_full\"}[$__rate_interval])))",
           "legendFormat": "{{operation}}"
         }
       ]
@@ -73,7 +73,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (psp) (rate(payment_psp_requests_seconds_count{psp=~\"$psp\", operation!=\"lookup\", outcome=~\"unavailable|error\"}[$__rate_interval])) / sum by (psp) (rate(payment_psp_requests_seconds_count{psp=~\"$psp\", operation!=\"lookup\"}[$__rate_interval]))",
+          "expr": "sum by (psp) (rate(payment_psp_requests_seconds_count{psp=~\"$psp\", operation!=\"lookup\", outcome=~\"unavailable|error\"}[$__rate_interval])) / sum by (psp) (rate(payment_psp_requests_seconds_count{psp=~\"$psp\", operation!=\"lookup\", outcome!~\"circuit_open|bulkhead_full\"}[$__rate_interval]))",
           "legendFormat": "{{psp}}"
         }
       ]
@@ -106,14 +106,59 @@
       ]
     },
     {
+      "type": "timeseries", "title": "PSP circuit breaker state, by replica",
+      "description": "payment_psp_circuit_state (ResilientPspAdapter): 0 closed, 1 half-open, 2 open. Per replica: each pod has its own breaker. The state only leaves open on the next call after wait-in-open.",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 17 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short", "min": 0, "max": 2, "decimals": 0,
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "closed" }, "1": { "text": "half-open" }, "2": { "text": "open" } } }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 2 } ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (psp, pod) (payment_psp_circuit_state{psp=~\"$psp\"})",
+          "legendFormat": "{{psp}} {{pod}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Calls not sent to the PSP (circuit open, bulkhead full) and circuit transitions, per second",
+      "description": "Answered unavailable without calling the PSP: 503 to the client, retried with the same key or replayed by the reconciliation job (ADR-0004).",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 17 },
+      "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (psp, outcome) (rate(payment_psp_requests_seconds_count{psp=~\"$psp\", outcome=~\"circuit_open|bulkhead_full\"}[$__rate_interval]))",
+          "legendFormat": "{{psp}} {{outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (psp, to) (rate(payment_psp_circuit_transitions_total{psp=~\"$psp\"}[$__rate_interval]))",
+          "legendFormat": "{{psp}} -> {{to}} (transitions/s)"
+        }
+      ]
+    },
+    {
       "type": "row", "title": "Reconciliation job", "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 25 }
     },
     {
       "type": "stat", "title": "Unresolved payments past max-age (lookup or manual review)",
       "description": "payment_reconciliation_stale_payments: whole backlog, not capped by the batch size. The manual-review gauge only shows what the last run reported.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 18 },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 26 },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -126,7 +171,7 @@
     {
       "type": "stat", "title": "Time since the last successful run",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 18 },
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 26 },
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -139,7 +184,7 @@
     {
       "type": "timeseries", "title": "Payments resolved by the job, by resolution",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 18 },
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 26 },
       "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "bars", "stacking": { "mode": "normal" } } }, "overrides": [] },
       "targets": [
         {
@@ -151,12 +196,12 @@
     },
     {
       "type": "row", "title": "API", "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 }
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 32 }
     },
     {
       "type": "timeseries", "title": "API requests per second, by status",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 25 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 33 },
       "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
       "targets": [
         {
@@ -169,7 +214,7 @@
     {
       "type": "timeseries", "title": "API latency p95, by endpoint",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 25 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 33 },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
       "targets": [
         {

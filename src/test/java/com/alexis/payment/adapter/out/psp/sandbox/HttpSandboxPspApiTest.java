@@ -144,7 +144,7 @@ class HttpSandboxPspApiTest {
             stub.respondWith(status, "{\"status\":\"refused\",\"refusal_reason\":\"card_declined\"}");
 
             assertThat(connector.authorize(authorization(PaymentId.newId(), "tok_visa_4242")))
-                    .as("HTTP %d", status).isInstanceOf(PspResponse.Unavailable.class);
+                    .as("HTTP %d", status).isEqualTo(PspResponse.Unavailable.pspFault("psp_http_" + status));
         }
     }
 
@@ -153,8 +153,9 @@ class HttpSandboxPspApiTest {
         stub.respondWith(200, "{\"status\":\"pending\"}");
 
         assertThat(connector.capture(CONTRACT, new PspReference("auth_1"), AMOUNT, "k:capture:1"))
-                .isInstanceOf(PspResponse.Unavailable.class);
-        assertThat(connector.lookup(CONTRACT, "k:capture:1")).isInstanceOf(PspLookup.Unavailable.class);
+                .as("the PSP is up: not a PSP fault").isEqualTo(new PspResponse.Unavailable("psp_no_final_outcome"));
+        assertThat(connector.lookup(CONTRACT, "k:capture:1"))
+                .isEqualTo(new PspLookup.Unavailable("psp_no_final_outcome", false));
     }
 
     @Test
@@ -165,7 +166,8 @@ class HttpSandboxPspApiTest {
             stub.respondWith(200, body);
 
             assertThat(connector.capture(CONTRACT, new PspReference("auth_1"), AMOUNT, "k:capture:1"))
-                    .as(body.length() > 40 ? body.substring(0, 40) : body).isInstanceOf(PspResponse.Unavailable.class);
+                    .as(body.length() > 40 ? body.substring(0, 40) : body)
+                    .isEqualTo(new PspResponse.Unavailable("psp_bad_response"));
         }
     }
 
@@ -175,7 +177,8 @@ class HttpSandboxPspApiTest {
 
         PspResponse response = connector.authorize(authorization(PaymentId.newId(), "tok_visa_4242"));
 
-        assertThat(response).isInstanceOf(PspResponse.Unavailable.class);
+        assertThat(response).as("our request is wrong: not a PSP fault")
+                .isEqualTo(new PspResponse.Unavailable("psp_http_400"));
         assertThat(output).contains("Sandbox PSP authorize rejected the request with HTTP 400")
                 .doesNotContain("invalid_field_marker");
     }
@@ -186,7 +189,7 @@ class HttpSandboxPspApiTest {
             stub.respondWith(status, "{\"status\":\"approved\",\"psp_reference\":\"ref_x\"}");
 
             assertThat(connector.refund(CONTRACT, new PspReference("auth_1"), AMOUNT, "k:refund:r"))
-                    .as("HTTP %d", status).isInstanceOf(PspResponse.Unavailable.class);
+                    .as("HTTP %d", status).isEqualTo(new PspResponse.Unavailable("psp_http_" + status));
         }
     }
 
@@ -197,7 +200,7 @@ class HttpSandboxPspApiTest {
 
         PspResponse first = connector.refund(CONTRACT, auth, Money.of(10_00, "EUR"), "pay-2:refund:rk-9");
 
-        assertThat(first).isInstanceOf(PspResponse.Unavailable.class);
+        assertThat(first).isEqualTo(PspResponse.Unavailable.pspFault("psp_timeout"));
         // The PSP did process it: its answer was lost on the way back.
         String processed = stub.simulated().findOperation("acct-demo", "pay-2:refund:rk-9").pspReference();
         assertThat(processed).isNotNull();
@@ -217,9 +220,9 @@ class HttpSandboxPspApiTest {
 
         SandboxResult result = api.capture("acct-demo", "auth_1", 49_90, "EUR", "k:capture:4990");
 
-        assertThat(result).isEqualTo(new SandboxResult("error", null, "psp_timeout"));
+        assertThat(result).isEqualTo(new SandboxResult("error", null, "psp_timeout", true));
         assertThat(connector.capture(CONTRACT, new PspReference("auth_1"), AMOUNT, "k:capture:4990"))
-                .isEqualTo(new PspResponse.Unavailable("psp_timeout"));
+                .isEqualTo(PspResponse.Unavailable.pspFault("psp_timeout"));
         assertThat(output).contains("Sandbox PSP capture failed: timeout");
     }
 
@@ -229,7 +232,8 @@ class HttpSandboxPspApiTest {
         String brokenKey = "k:capture" + (char) 13 + (char) 10 + "X-Injected: 1";
 
         assertThat(connector.capture(CONTRACT, new PspReference("auth_1"), AMOUNT, brokenKey))
-                .isInstanceOf(PspResponse.Unavailable.class);
+                .as("rejected by our client before sending: not a PSP fault")
+                .isEqualTo(new PspResponse.Unavailable("psp_client_error"));
         assertThat(stub.requests()).isEmpty();
     }
 
@@ -274,8 +278,9 @@ class HttpSandboxPspApiTest {
             var offline = new SandboxPspConnector(cipher, appJson, unreachable);
 
             assertThat(offline.authorize(authorization(PaymentId.newId(), "tok_visa_4242")))
-                    .isInstanceOf(PspResponse.Unavailable.class);
-            assertThat(offline.lookup(CONTRACT, "k:authorize")).isInstanceOf(PspLookup.Unavailable.class);
+                    .isEqualTo(PspResponse.Unavailable.pspFault("psp_unreachable"));
+            assertThat(offline.lookup(CONTRACT, "k:authorize"))
+                    .isEqualTo(new PspLookup.Unavailable("psp_unreachable", true));
         }
     }
 
@@ -322,7 +327,7 @@ class HttpSandboxPspApiTest {
     void lookup_server_error_is_unavailable() {
         stub.respondWith(503, "{\"status\":\"not_found\"}");
 
-        assertThat(connector.lookup(CONTRACT, "k:authorize")).isInstanceOf(PspLookup.Unavailable.class);
+        assertThat(connector.lookup(CONTRACT, "k:authorize")).isEqualTo(new PspLookup.Unavailable("psp_http_503", true));
     }
 
     @Test
@@ -331,17 +336,18 @@ class HttpSandboxPspApiTest {
         for (String body : new String[]{null, "<html>Not Found</html>", "{\"error\":\"no_route\"}"}) {
             stub.respondWith(404, body);
             assertThat(connector.lookup(CONTRACT, "k:authorize")).as(String.valueOf(body))
-                    .isInstanceOf(PspLookup.Unavailable.class);
+                    .isEqualTo(new PspLookup.Unavailable("psp_bad_response", false));
         }
         stub.respondWith(200, "{\"status\":\"not_found\"}");
-        assertThat(connector.lookup(CONTRACT, "k:authorize")).isInstanceOf(PspLookup.Unavailable.class);
+        assertThat(connector.lookup(CONTRACT, "k:authorize"))
+                .isEqualTo(new PspLookup.Unavailable("psp_bad_response", false));
     }
 
     @Test
     void lookup_read_timeout_is_unavailable() {
         stub.delayAfterProcessing(READ_TIMEOUT.multipliedBy(3));
 
-        assertThat(connector.lookup(CONTRACT, "k:authorize")).isInstanceOf(PspLookup.Unavailable.class);
+        assertThat(connector.lookup(CONTRACT, "k:authorize")).isEqualTo(new PspLookup.Unavailable("psp_timeout", true));
     }
 
     // ------------------------------------------------------------------ logs

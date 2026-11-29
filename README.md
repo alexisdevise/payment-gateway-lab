@@ -132,6 +132,17 @@ Sandbox PSP behaviour: token `tok_sandbox_decline` → `FAILED / card_declined`;
   (outcome unknown, same PSP key replayed later; a 4xx is logged at WARN with its HTTP status only, never a
   decline). Logs never carry a body, a header value or a URI.
 
+**Resilience per PSP** (`payment.psp.resilience.*`, `PspResilienceProperties`, validated at startup;
+`ResilientPspAdapter`, [ADR-0004](./docs/adr/0004-psp-call-outside-transaction.md)): one count-based circuit breaker
+and one bulkhead per PSP code, per replica. Defaults: `sliding-window-size: 20`, `minimum-calls: 10`,
+`failure-rate-threshold: 50` (% of PSP-side faults: 5xx, 429, timeout, I/O error, exception; declines, 3xx / 4xx,
+unreadable or pending answers never count, so one merchant cannot open it for all),
+`wait-in-open: 30s`, `half-open-calls: 3` (one failure re-opens, all successful close),
+`bulkhead-max-concurrent-calls: 25`, `bulkhead-max-wait: 50ms`; `enabled: false` calls the PSP directly. Open
+circuit or full bulkhead: the PSP is **not** called, the client gets `503 psp_unavailable` (Retry-After = remaining
+open wait, rounded up to 10 s) and the payment stays `INITIATED` / claimed, to be retried with the same key or replayed by the job. Status
+lookups go through the same breaker: open → unavailable (lookup deferred), never not found.
+
 ### Browser demo pages (dev only)
 
 Two plain HTML/JS pages in [`tools/demo/`](./tools/demo) play the consumer apps: a **checkout** (`ECOMMERCE`) that
@@ -161,9 +172,11 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 | `PaymentTransactionTest` | state machine, amounts, partial capture/refund, one pending follow-up at a time, reconciliation expiry, PAN guard |
 | `AesGcmPayloadCipherTest` | round trip, fresh IV, tamper detection, AAD binding, key rotation |
 | `PaymentServiceTest` | idempotent replay, key reuse conflict, PSP timeout + resumed retry, concurrent follow-up refused before the PSP, lost insert race, optimistic lock |
-| `ReconciliationServiceTest` | reconciliation job: approved / declined / still unavailable, concurrent update skipped, too recent ignored, batch order; too old: PSP status lookup (found, not found → expired, unavailable, unsupported → manual review), fruitless lookups deferred so they cannot starve newer payments, lookups and follow-ups on the PSP account stored with the payment |
+| `ReconciliationServiceTest` | reconciliation job: approved / declined / still unavailable (deferred, so poisoned payments cannot head every batch), concurrent update skipped, too recent ignored, batch order; too old: PSP status lookup (found, not found → expired, unavailable, unsupported → manual review), fruitless lookups deferred so they cannot starve newer payments, lookups and follow-ups on the PSP account stored with the payment |
 | `MeteredPspAdapterTest`, `ReconciliationSchedulerTest` | metric names as Prometheus scrapes them, tags (no payment id, no PSP reason), amounts counted only when approved, manual-review gauge of the last run, stale backlog gauge, failed run logged by exception class only |
-| `HttpSandboxPspApiTest`, `SandboxPspPropertiesTest` | HTTP transport against a JDK `HttpServer` stub: approved / refused for the four operations, `Idempotency-Key` and API key headers, shopper data only in the authorization body, lookup found / scoped not found / bare 404 and 5xx → unavailable, 5xx / 429 / 4xx / redirects / malformed body / connection refused → `Unavailable`, read timeout after the PSP processed the call then replay with the same key → memoized answer (refunded once), logs without body, PII or API key; startup validation (https, timeouts vs `min-age`, key file) |
+| `HttpSandboxPspApiTest`, `SandboxPspPropertiesTest` | HTTP transport against a JDK `HttpServer` stub: approved / refused for the four operations, `Idempotency-Key` and API key headers, shopper data only in the authorization body, lookup found / scoped not found / bare 404 and 5xx → unavailable, 5xx / 429 / timeouts / connection refused → `Unavailable` flagged `pspFault` (counted by the circuit breaker), 4xx / redirects / malformed or pending body / client-side error → `Unavailable` without it, read timeout after the PSP processed the call then replay with the same key → memoized answer (refunded once), logs without body, PII or API key; startup validation (https, timeouts vs `min-age`, key file) |
+| `CircuitBreakerTest`, `BulkheadTest`, `ResilientPspAdapterTest`, `PspResiliencePropertiesTest`, `ProblemDetailsHandlerTest` | breaker state machine with a mutable clock (minimum calls, threshold over a sliding window, open wait, half-open success / failure, trial slots under 16 concurrent callers, late results of an earlier state ignored); bulkhead full / max wait / interrupt; decorator: open → PSP not called and `Unavailable("psp_circuit_open")`, declines, invalid payloads and 3xx / 4xx / pending answers (no `pspFault`) never open it nor use a half-open trial, 5xx / timeouts and exceptions (sneaky checked ones included) do, one breaker per PSP, lookups share it and never answer not found when open, full bulkhead → `psp_bulkhead_full` without opening, slots released on exception and handed back in half-open; meters as Prometheus scrapes them; transition counters from startup; Retry-After from the open wait in 10 s buckets |
+| `PspCircuitBreakerIntegrationTest` | real PostgreSQL + `mode=http`: 8 rejected requests (4xx) leave the circuit closed, then the stub answers 5xx until the circuit opens, then nothing reaches it (503 + Retry-After, payment `INITIATED`), after the wait a client retry closes it, and the reconciliation job authorizes the payment rejected while open with `<id>:authorize`, sent exactly once |
 | `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit), only `SandboxPspConnector` decrypts among the PSP adapters |
 | `MigrateOnlyApplicationTest`, `AzureEntraAuthenticationTest` | migrate-only mode used by the Helm migration Job; passwordless (Entra token) login to PostgreSQL |
 | `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, old never-processed authorization expired, lookup on the stored PSP account after a contract correction, lookup deferral without version bump, rejected API keys logged without the key (`uri="UNKNOWN"` metric), actuator only on the management port, channel isolation, **raw DB row contains no customer data** |
@@ -177,7 +190,9 @@ reference or a PSP reason code.
 
 | Metric (Prometheus) | Labels | Recorded by |
 |---|---|---|
-| `payment_psp_requests_seconds` (histogram) | `psp`, `operation` (authorize, capture, void, refund, lookup), `outcome` (approved, declined, invalid_payload, unavailable, error; lookup: found, not_found, unavailable, unsupported) | `MeteredPspAdapter`, decorator of the PSP port |
+| `payment_psp_requests_seconds` (histogram) | `psp`, `operation` (authorize, capture, void, refund, lookup), `outcome` (approved, declined, invalid_payload, unavailable, circuit_open, bulkhead_full, error; lookup: found, not_found, unavailable, circuit_open, bulkhead_full, unsupported) | `MeteredPspAdapter`, outer decorator of the PSP port (`circuit_open` / `bulkhead_full`: not sent to the PSP, near-zero time, left out of latency queries) |
+| `payment_psp_circuit_state` (gauge) | `psp` | `ResilientPspAdapter`: 0 closed, 1 half-open, 2 open (per replica) |
+| `payment_psp_circuit_transitions_total` | `psp`, `from`, `to` (closed, half_open, open) | `ResilientPspAdapter` |
 | `payment_psp_approved_amount_minor_total` | `psp`, `operation`, `currency` | `MeteredPspAdapter` (approvals seen, replays included: `payment_operation` stays the accounting record) |
 | `payment_reconciliation_runs_seconds` | `result` (success, error) | `ReconciliationScheduler` |
 | `payment_reconciliation_outcomes_total` | `operation`, `resolution` | `ReconciliationScheduler` |
@@ -187,7 +202,8 @@ reference or a PSP reason code.
 | `http_server_requests_seconds` (histogram) | Spring MVC defaults (requests rejected by the API-key filter: `uri="UNKNOWN"`) | Spring Boot |
 
 Alert rules: [`files/payment-alerts.rules.yml`](./deploy/helm/payment-app/files/payment-alerts.rules.yml) (metrics
-absent / scrape failing, reconciliation gauge absent, PSP unknown-outcome ratio, PSP p95, undecryptable payloads,
+absent / scrape failing, reconciliation gauge absent, PSP unknown-outcome ratio, PSP circuit open, PSP bulkhead
+full, PSP p95, undecryptable payloads,
 decline ratio, lookup not-found ratio, job stalled, manual review, stale backlog, job errors, expired operations
 (refunds critical), API 5xx, 401 / 403 bursts). Dashboard: [`files/payment-dashboard.json`](./deploy/helm/payment-app/files/payment-dashboard.json).
 Both are deployed by the chart as a `PrometheusRule` and a Grafana sidecar ConfigMap, with a `PodMonitor`
@@ -225,8 +241,9 @@ small batch, in order. Revised 2026-11-29: Java first, each item lists what it n
 - [x] HTTP transport for the sandbox PSP: `RestClient`, explicit connect / read timeouts, error → `Unavailable`,
   contract tests against a JDK `HttpServer` stub (WireMock not used: no new dependency). Default mode stays
   `simulated`; no Helm / Terraform change yet (the stub host joins the dev egress list when deployed, ADR-0006).
-- [ ] Resilience per PSP: circuit breaker (open → `Unavailable` → 503, never a decline) + bulkhead + metrics.
-  Needs: HTTP transport.
+- [x] Resilience per PSP: count-based circuit breaker (open → `Unavailable` → 503 + Retry-After, never a decline,
+  nothing sent) + semaphore bulkhead per PSP code, hand-rolled (no new dependency), state gauge, transitions,
+  `circuit_open` / `bulkhead_full` outcomes, alerts and dashboard panels (ADR-0004).
 - [ ] Second connector modelled on a public PSP API (manual capture, `Idempotency-Key`, lookup by merchant
   reference), contract tests from its docs; check that its "not found" comes from a durable record (ADR-0004).
   Needs: HTTP transport. Proves "one new connector, nothing else changes".
@@ -239,7 +256,8 @@ small batch, in order. Revised 2026-11-29: Java first, each item lists what it n
 - [ ] OAuth2 client credentials (JWT resource server): Entra ID app roles `payments.authorize` / `payments.manage`,
   merchant from a claim, local issuer in tests, API keys only in profile `local`. Needs: Spring Security. Replaces
   the mTLS option (mTLS is ingress / mesh configuration rather than Java).
-- [ ] Rate limiting per consumer (token bucket, 429 + `Retry-After` ProblemDetail). Needs: Spring Security.
+- [ ] Rate limiting per consumer (token bucket, 429 + `Retry-After` ProblemDetail). Needs: Spring Security. Also
+  caps how hard one consumer can push a shared PSP circuit breaker (ADR-0004, cross-tenant blast radius).
 
 ### Phase 3 — Domain and test depth (Java)
 - [ ] Property-based tests (jqwik) on `PaymentTransaction`: any sequence keeps `refunded ≤ captured ≤ amount` and

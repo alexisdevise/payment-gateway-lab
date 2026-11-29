@@ -168,6 +168,44 @@ of the last successful run. Alerts in `deploy/helm/payment-app/files/payment-ale
 (warning) and `PaymentReconciliationRefundExpired` (critical: a released refund can be sent twice), plus
 `PaymentPspLookupNotFoundRatioHigh` (critical: a burst of `not_found` lookups points at a wrong account or mapping).
 
+### Circuit breaker and bulkhead per PSP (2026-11-29)
+`ResilientPspAdapter` (outbound adapter, hand-rolled: no Resilience4j) keeps one count-based circuit breaker and
+one bulkhead (semaphore) per PSP code; the chain is `Metered(Resilient(Routing))`. It sits **before** the PSP call:
+when the circuit is open (or the bulkhead full after `bulkhead-max-wait`) the PSP is not called and the answer is
+`Unavailable("psp_circuit_open" | "psp_bulkhead_full")`. Nothing was sent, so this is the safest kind of unknown
+outcome: the intent recorded before the call stays (INITIATED payment, claimed follow-up), the client gets
+`503 psp_unavailable` (Retry-After = remaining open wait, rounded up to a 10 s bucket so clients cannot aim at the
+exact half-open instant) and retries with the same Idempotency-Key, or
+the reconciliation job replays it after `min-age`, with the PSP idempotency key the short-circuited call would have
+carried. The PSP executes the operation at most once, whichever attempt reaches it first
+(`PspCircuitBreakerIntegrationTest`).
+- Failures for the breaker: only a PSP-side fault, flagged explicitly by the transport
+  (`PspResponse.Unavailable#pspFault`, `PspLookup.Unavailable#pspFault`: 5xx, 429, timeout, I/O error), and
+  exceptions. Never string matching on reasons. Approved / Declined and the lookup answers Found / NotFound /
+  Unsupported are successes. Neutral (permit released, no half-open trial consumed): an `Unavailable` without
+  `pspFault` (3xx / 4xx, unreadable answer, pending status, our client rejecting the request) and
+  `Declined(invalid_consumer_payload)` (our connector, before the PSP). The one-argument constructors default to
+  `pspFault=false`: an unclassified answer can never open a circuit; the cost is that a connector that forgets to
+  flag its outages gets no protection, which is visible (`PaymentPspUnavailableRatioHigh` fires, the circuit never
+  opens) and not dangerous.
+- **Cross-tenant blast radius.** The breaker is per PSP, shared by every merchant routed to it. Before the
+  classification above, one merchant (or one stolen consumer key) could open it for everyone with requests the PSP
+  rejects, and the job would keep replaying those INITIATED payments first on every run, re-opening it. Now only
+  PSP-side faults count, and an `Unavailable` replay is deferred like a fruitless lookup (`next_lookup_at` +
+  `lookup-retry-backoff`, job metadata, no version bump), so the same rows cannot head every batch. What remains: a
+  caller able to make the PSP itself time out or answer 5xx (slow requests, PSP-side rate limit per account) could
+  still trip it; per-consumer rate limiting (roadmap Phase 2, "Rate limiting per consumer") caps that, and a
+  per-merchant-account breaker would isolate it further (not done: more breakers, more state).
+- Lookups share the breaker and the bulkhead (same PSP). An open circuit answers `PspLookup.Unavailable`, never
+  `NotFound`: the job defers the payment (`lookup-retry-backoff`) and never gives an operation up because the
+  circuit was open.
+- Half-open: `half-open-calls` trial calls (client retries, job replays or lookups); one failure re-opens, all
+  successful close. A result of a call granted before the last transition is ignored.
+- Per replica: each pod opens its own circuit. Meters: `payment_psp_circuit_state{psp}` (0 closed, 1 half-open,
+  2 open), `payment_psp_circuit_transitions_total{psp,from,to}`, and the outcomes `circuit_open` /
+  `bulkhead_full` of `payment_psp_requests_seconds` (left out of the latency and unknown-outcome ratio queries).
+  Alerts `PaymentPspCircuitOpen` (critical, 3 min) and `PaymentPspBulkheadFull` (warning).
+
 ## Rejected
 - `SELECT ... FOR UPDATE` across the PSP call: simplest correctness, worst scalability.
 - Outbox + async worker for PSP calls: right answer for capture/refund at scale, but the checkout flow needs a

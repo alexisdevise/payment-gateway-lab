@@ -33,7 +33,15 @@ public interface SandboxPspApi {
         }
     }
 
-    /** @param status "approved", "refused", "not_found" (lookup only) or "error" (as a real PSP would send it) */
-    record SandboxResult(String status, String pspReference, String refusalReason) {
+    /**
+     * @param status  "approved", "refused", "not_found" (lookup only) or "error" (as a real PSP would send it)
+     * @param pspDown with "error" only: the PSP itself is down or overloaded (5xx, 429, timeout, transport error), as
+     *                opposed to a request it rejected (3xx / 4xx) or an answer we could not read. Only the former may
+     *                be counted by the circuit breaker ({@code PspResponse.Unavailable#pspFault})
+     */
+    record SandboxResult(String status, String pspReference, String refusalReason, boolean pspDown) {
+        public SandboxResult(String status, String pspReference, String refusalReason) {
+            this(status, pspReference, refusalReason, false);
+        }
     }
 }

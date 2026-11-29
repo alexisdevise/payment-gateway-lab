@@ -1,5 +1,6 @@
 package com.alexis.payment.adapter.out.psp;
 
+import com.alexis.payment.adapter.out.psp.resilience.ResilientPspAdapter;
 import com.alexis.payment.domain.model.Money;
 import com.alexis.payment.domain.model.PspContract;
 import com.alexis.payment.domain.model.PspReference;
@@ -19,11 +20,15 @@ import java.util.function.Supplier;
  * <ul>
  *   <li>{@value #REQUESTS} ({@code payment_psp_requests_seconds_*}), timer with histogram, tags {@code psp},
  *       {@code operation} (authorize, capture, void, refund, lookup) and {@code outcome} (approved, declined,
- *       invalid_payload, unavailable, error; for lookup: found, not_found, unavailable, unsupported, error);</li>
+ *       invalid_payload, unavailable, circuit_open, bulkhead_full, error; for lookup: found, not_found, unavailable,
+ *       circuit_open, bulkhead_full, unsupported, error). {@code circuit_open} / {@code bulkhead_full}: rejected by
+ *       {@link ResilientPspAdapter} without calling the PSP (time near zero: leave them out of latency queries);</li>
  *   <li>{@value #APPROVED_AMOUNT} ({@code payment_psp_approved_amount_minor_total}), counter of the amount in
  *       minor units approved by the PSP, tags {@code psp}, {@code operation} (authorize, capture, refund) and
  *       {@code currency}.</li>
  * </ul>
+ * Wraps the {@link ResilientPspAdapter} (Metered(Resilient(Routing))): short-circuited calls are seen, under their
+ * own outcome, and the time of a call that went through includes at most {@code bulkhead-max-wait} of queueing.
  * Tags are bounded sets only: never a payment id, a merchant, a PSP reference or a reason code coming from the PSP.
  */
 public class MeteredPspAdapter implements PspAdapterPort {
@@ -106,7 +111,7 @@ public class MeteredPspAdapter implements PspAdapterPort {
             case PspResponse.Declined declined when PspConnector.INVALID_CONSUMER_PAYLOAD.equals(declined.reasonCode())
                     -> "invalid_payload";
             case PspResponse.Declined ignored -> "declined";
-            case PspResponse.Unavailable ignored -> "unavailable";
+            case PspResponse.Unavailable unavailable -> unavailableOutcome(unavailable.reason());
         };
     }
 
@@ -114,8 +119,19 @@ public class MeteredPspAdapter implements PspAdapterPort {
         return switch (lookup) {
             case PspLookup.Found ignored -> "found";
             case PspLookup.NotFound ignored -> "not_found";
-            case PspLookup.Unavailable ignored -> "unavailable";
+            case PspLookup.Unavailable unavailable -> unavailableOutcome(unavailable.reason());
             case PspLookup.Unsupported ignored -> "unsupported";
         };
+    }
+
+    /** Short-circuited by {@link ResilientPspAdapter} (PSP not called) or a real unknown outcome. */
+    private static String unavailableOutcome(String reason) {
+        if (ResilientPspAdapter.CIRCUIT_OPEN.equals(reason)) {
+            return "circuit_open";
+        }
+        if (ResilientPspAdapter.BULKHEAD_FULL.equals(reason)) {
+            return "bulkhead_full";
+        }
+        return "unavailable";
     }
 }

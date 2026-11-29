@@ -6,6 +6,8 @@ import com.alexis.payment.adapter.out.crypto.AesGcmPayloadCipher;
 import com.alexis.payment.adapter.out.psp.MeteredPspAdapter;
 import com.alexis.payment.adapter.out.psp.PspConnector;
 import com.alexis.payment.adapter.out.psp.RoutingPspAdapter;
+import com.alexis.payment.adapter.out.psp.resilience.PspResilienceProperties;
+import com.alexis.payment.adapter.out.psp.resilience.ResilientPspAdapter;
 import com.alexis.payment.adapter.in.scheduling.ReconciliationProperties;
 import com.alexis.payment.adapter.out.psp.sandbox.HttpSandboxPspApi;
 import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspApi;
@@ -90,12 +92,19 @@ class PaymentConfiguration {
 
     /**
      * Primary: connectors also implement PspAdapterPort, but the application must only see the router, wrapped in
-     * the metrics decorator.
+     * Metered(Resilient(Routing)): the circuit breaker / bulkhead per PSP sits before the call, and the metrics
+     * decorator outside it sees the short-circuited calls under their own outcome (circuit_open, bulkhead_full).
      */
     @Bean
     @Primary
-    PspAdapterPort pspAdapter(List<PspConnector> connectors, MeterRegistry meterRegistry) {
-        return new MeteredPspAdapter(new RoutingPspAdapter(connectors), meterRegistry);
+    PspAdapterPort pspAdapter(List<PspConnector> connectors, MeterRegistry meterRegistry,
+                              PspResilienceProperties resilience, Clock clock) {
+        PspAdapterPort routing = new RoutingPspAdapter(connectors);
+        PspAdapterPort guarded = resilience.enabled()
+                ? new ResilientPspAdapter(routing, connectors.stream().map(PspConnector::pspCode).toList(),
+                        resilience, clock, meterRegistry)
+                : routing;
+        return new MeteredPspAdapter(guarded, meterRegistry);
     }
 
     @Bean

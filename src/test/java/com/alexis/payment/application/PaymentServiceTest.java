@@ -107,6 +107,34 @@ class PaymentServiceTest {
     }
 
     @Test
+    void a_short_circuited_authorization_keeps_the_payment_initiated_and_carries_the_retry_hint() {
+        // What ResilientPspAdapter answers while the circuit is open: the PSP was not called.
+        psp.next(new PspAdapterPort.PspResponse.Unavailable("psp_circuit_open", java.time.Duration.ofSeconds(12), false));
+
+        assertThatThrownBy(() -> service.authorize(command("order-0001", 25_00)))
+                .isInstanceOfSatisfying(PspUnavailableException.class,
+                        e -> assertThat(e.retryAfter()).isEqualTo(java.time.Duration.ofSeconds(12)));
+        assertThat(payments.only().status()).isEqualTo(PaymentStatus.INITIATED);
+
+        var retry = service.authorize(command("order-0001", 25_00));
+        assertThat(retry.payment().status()).isEqualTo(PaymentStatus.AUTHORIZED);
+        assertThat(psp.pspIdempotencyKeys).as("the retry carries the key the short-circuited call would have sent")
+                .containsOnly(retry.payment().id() + ":authorize");
+    }
+
+    @Test
+    void a_short_circuited_follow_up_carries_the_retry_hint() {
+        PaymentId id = capturedPayment(10_00);
+        psp.next(new PspAdapterPort.PspResponse.Unavailable("psp_circuit_open", java.time.Duration.ofSeconds(7), false));
+
+        assertThatThrownBy(() -> service.refund(new RefundPaymentCommand(MERCHANT, id, 4_00,
+                new IdempotencyKey("refund-0001"))))
+                .isInstanceOfSatisfying(PspUnavailableException.class,
+                        e -> assertThat(e.retryAfter()).isEqualTo(java.time.Duration.ofSeconds(7)));
+        assertThat(payments.only().pendingOperation()).as("claim kept for the retry / reconciliation").isNotNull();
+    }
+
+    @Test
     void concurrent_insert_with_same_key_is_turned_into_a_replay() {
         service.authorize(command("order-0001", 25_00));
         payments.simulateLostInsertRace = true;

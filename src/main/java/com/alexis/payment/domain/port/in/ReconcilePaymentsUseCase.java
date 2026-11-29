@@ -27,8 +27,8 @@ public interface ReconcilePaymentsUseCase {
      *                            idempotency-key retention, past which a replay could execute the operation a second
      *                            time; older payments get a PSP status lookup instead
      * @param batchSize           maximum number of payments replayed (and of older payments looked up) per run
-     * @param retryBackoff        a status lookup that gave nothing (PSP unavailable, error) is not asked again before
-     *                            this delay, so that the same payments do not fill every batch
+     * @param retryBackoff        a replay or a status lookup that gave nothing (PSP unavailable, error) is not tried
+     *                            again before this delay, so that the same payments do not fill every batch
      * @param manualReviewBackoff same for a payment left to a human (PSP without lookup): reported again after this
      *                            delay
      */
@@ -57,8 +57,8 @@ public interface ReconcilePaymentsUseCase {
         /** PSP declined: FAILED authorization, or follow-up journaled as declined and released. */
         DECLINED,
         /**
-         * PSP (or its status lookup) still unavailable: payment unchanged, retried by a later run (a lookup only
-         * after {@link ReconcileCommand#retryBackoff()}).
+         * PSP (or its status lookup) still unavailable: payment unchanged, tried again by a later run after
+         * {@link ReconcileCommand#retryBackoff()}.
          */
         UNAVAILABLE,
         /** Someone else (client retry, another replica) changed the payment meanwhile: skipped. */

@@ -9,6 +9,8 @@ import com.alexis.payment.domain.model.PspContract;
 import com.alexis.payment.domain.model.PspReference;
 import com.alexis.payment.domain.model.PspToken;
 
+import java.time.Duration;
+
 /**
  * Outbound port to external PSPs. Implementations translate to each PSP contract and are the only place where the
  * {@link EncryptedPayload} is decrypted (in memory, never logged).
@@ -66,8 +68,36 @@ public interface PspAdapterPort {
         record Declined(String reasonCode) implements PspResponse {
         }
 
-        /** Timeout / 5xx / network: outcome unknown, safe to retry with the same PSP idempotency key. */
-        record Unavailable(String reason) implements PspResponse {
+        /**
+         * Outcome unknown, safe to retry with the same PSP idempotency key: timeout / 5xx / network, but also a
+         * request the PSP rejected (3xx / 4xx), an unreadable answer or a status without final outcome (pending).
+         * Also returned WITHOUT calling the PSP when the PSP is known to be down (circuit open, too many calls in
+         * flight): nothing was sent, so the retry is just as safe.
+         *
+         * @param retryAfter when known, how long a retry is pointless (circuit still open); {@code null} otherwise
+         * @param pspFault   {@code true} only when the PSP itself is down or overloaded (5xx, 429, timeout, transport
+         *                   error): the only kind of answer a circuit breaker may count against the PSP. {@code false}
+         *                   for anything a single caller can provoke with its own requests (rejected request, bad or
+         *                   pending answer, connector-side error): such answers must never cut the PSP off for every
+         *                   merchant. The one-argument constructor sets {@code false}: an unclassified answer never
+         *                   opens a circuit, a connector states a PSP fault explicitly ({@link #pspFault(String)})
+         */
+        record Unavailable(String reason, Duration retryAfter, boolean pspFault) implements PspResponse {
+            public Unavailable {
+                if (retryAfter != null && retryAfter.isNegative()) {
+                    throw new IllegalArgumentException("retryAfter must be >= 0");
+                }
+            }
+
+            /** Not a PSP fault (see {@link #pspFault()}). */
+            public Unavailable(String reason) {
+                this(reason, null, false);
+            }
+
+            /** The PSP is down or overloaded: counted by the circuit breaker. */
+            public static Unavailable pspFault(String reason) {
+                return new Unavailable(reason, null, true);
+            }
         }
     }
 
@@ -89,8 +119,14 @@ public interface PspAdapterPort {
         record NotFound() implements PspLookup {
         }
 
-        /** Timeout / 5xx / network, or a PSP state without a final outcome yet: nothing learned, ask again later. */
-        record Unavailable(String reason) implements PspLookup {
+        /**
+         * Timeout / 5xx / network, or a PSP state without a final outcome yet: nothing learned, ask again later.
+         * {@code pspFault}: same meaning as {@link PspResponse.Unavailable#pspFault()}, {@code false} by default.
+         */
+        record Unavailable(String reason, boolean pspFault) implements PspLookup {
+            public Unavailable(String reason) {
+                this(reason, false);
+            }
         }
 
         /** This PSP has no lookup endpoint: a human must check its back office. */

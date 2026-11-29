@@ -30,7 +30,9 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
     @Override
     public SandboxResult authorize(AuthorizeCall call) {
         if (UNAVAILABLE_TOKEN.equals(call.paymentMethodToken())) {
-            return new SandboxResult("error", null, "upstream_timeout"); // not memoized: outcome unknown
+            // Not memoized: outcome unknown. Not flagged pspDown: one merchant's token must not open the circuit
+            // for everyone (loseResponses, a PSP-wide failure, is flagged).
+            return new SandboxResult("error", null, "upstream_timeout");
         }
         String operation = operationKey(call.merchantAccount(), call.idempotencyKey());
         return answer(responsesByOperation.computeIfAbsent(operation, k ->
@@ -81,7 +83,7 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
     }
 
     private SandboxResult answer(SandboxResult processed) {
-        return losingResponses ? new SandboxResult("error", null, "response_lost") : processed;
+        return losingResponses ? new SandboxResult("error", null, "response_lost", true) : processed;
     }
 
     private static String operationKey(String merchantAccount, String idempotencyKey) {

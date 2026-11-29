@@ -14,7 +14,7 @@ import java.util.Objects;
  * @param minAge       a payment is only replayed once untouched for this long; keep it well above the PSP call timeout
  * @param maxAge       no replay once the first PSP attempt is older: keep it below the PSP idempotency-key retention
  * @param batchSize    payments replayed per run (and payments looked up per run)
- * @param lookupRetryBackoff  a PSP status lookup that gave nothing (PSP unavailable, error) is not repeated before
+ * @param lookupRetryBackoff  a replay or a PSP status lookup that gave nothing (PSP unavailable, error) is not repeated before
  * @param manualReviewBackoff a payment left to a human (PSP without lookup) is not reported again before
  */
 @ConfigurationProperties(prefix = "payment.reconciliation")

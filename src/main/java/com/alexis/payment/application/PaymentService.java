@@ -90,8 +90,8 @@ public class PaymentService implements AuthorizePaymentUseCase, CapturePaymentUs
 
     private PaymentTransaction callPspAuthorize(PaymentTransaction payment, PspContract contract) {
         // A decline is a final, saved outcome (FAILED payment), not an error for the consumer.
-        if (pspCalls.authorize(payment, contract) instanceof PspResponse.Unavailable) {
-            throw new PspUnavailableException(payment.id(), OperationType.AUTHORIZATION);
+        if (pspCalls.authorize(payment, contract) instanceof PspResponse.Unavailable unavailable) {
+            throw new PspUnavailableException(payment.id(), OperationType.AUTHORIZATION, unavailable.retryAfter());
         }
         return payments.update(payment);
     }
@@ -163,7 +163,8 @@ public class PaymentService implements AuthorizePaymentUseCase, CapturePaymentUs
                 payments.update(payment);
                 throw new PspDeclinedException(type, declined.reasonCode());
             }
-            case PspResponse.Unavailable ignored -> throw new PspUnavailableException(payment.id(), type);
+            case PspResponse.Unavailable unavailable ->
+                    throw new PspUnavailableException(payment.id(), type, unavailable.retryAfter());
         };
     }
 

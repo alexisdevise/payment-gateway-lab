@@ -24,12 +24,15 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
 import java.net.URI;
+import java.time.Duration;
 
 /** RFC 7807 for every error. Messages never contain payload or token content. */
 @RestControllerAdvice
 class ProblemDetailsHandler extends ResponseEntityExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(ProblemDetailsHandler.class);
+    private static final long DEFAULT_RETRY_AFTER_SECONDS = 2;
+    private static final long RETRY_AFTER_BUCKET_SECONDS = 10;
 
     @ExceptionHandler(DomainException.class)
     ResponseEntity<ProblemDetail> handleDomain(DomainException e) {
@@ -46,11 +49,26 @@ class ProblemDetailsHandler extends ResponseEntityExceptionHandler {
             default -> HttpStatus.UNPROCESSABLE_CONTENT;
         };
         ResponseEntity.BodyBuilder response = ResponseEntity.status(status);
-        if (status == HttpStatus.SERVICE_UNAVAILABLE) {
-            response.header(HttpHeaders.RETRY_AFTER, "2");
+        if (e instanceof PspUnavailableException unavailable) {
+            response.header(HttpHeaders.RETRY_AFTER, Long.toString(retryAfterSeconds(unavailable.retryAfter())));
             log.warn("PSP unavailable: {}", e.getMessage());
         }
         return response.body(problem(status, e.code(), e.getMessage()));
+    }
+
+    /**
+     * Seconds for the Retry-After header: the remaining open time of the PSP circuit when known (no point retrying
+     * before it can let a trial call through), rounded UP to a {@value #RETRY_AFTER_BUCKET_SECONDS}-second bucket so
+     * that clients cannot time their requests to the exact half-open instant (and race for its trial slots); else
+     * {@value #DEFAULT_RETRY_AFTER_SECONDS}. Never below {@value #DEFAULT_RETRY_AFTER_SECONDS}.
+     */
+    static long retryAfterSeconds(Duration retryAfter) {
+        if (retryAfter == null) {
+            return DEFAULT_RETRY_AFTER_SECONDS;
+        }
+        long seconds = retryAfter.toSeconds() + (retryAfter.toNanosPart() > 0 ? 1 : 0);
+        long bucketed = Math.ceilDiv(seconds, RETRY_AFTER_BUCKET_SECONDS) * RETRY_AFTER_BUCKET_SECONDS;
+        return Math.max(DEFAULT_RETRY_AFTER_SECONDS, bucketed);
     }
 
     /** Raised by the controllers' request mapping: the message is worded for the client. */
