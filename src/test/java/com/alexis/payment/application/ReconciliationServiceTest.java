@@ -23,6 +23,7 @@ import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.Reconciliation
 import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.Resolution;
 import com.alexis.payment.domain.port.in.RefundPaymentUseCase.RefundPaymentCommand;
 import com.alexis.payment.domain.port.in.VoidPaymentUseCase.VoidPaymentCommand;
+import com.alexis.payment.domain.port.out.PspAdapterPort.AuthorizationRequest;
 import com.alexis.payment.domain.port.out.PspAdapterPort.PspLookup;
 import com.alexis.payment.domain.port.out.PspAdapterPort.PspResponse;
 import com.alexis.payment.domain.port.out.PspContractPort;
@@ -33,6 +34,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 
@@ -44,18 +47,20 @@ import static org.assertj.core.api.Assertions.tuple;
 class ReconciliationServiceTest {
 
     private static final MerchantId MERCHANT = new MerchantId("merchant-demo");
-    private static final ReconcileCommand COMMAND =
-            new ReconcileCommand(Duration.ofMinutes(5), Duration.ofHours(24), 100);
+    private static final Duration RETRY_BACKOFF = Duration.ofMinutes(5);
+    private static final Duration MANUAL_REVIEW_BACKOFF = Duration.ofHours(1);
+    private static final ReconcileCommand COMMAND = command(100);
 
     private final MutableClock clock = new MutableClock(Instant.parse("2026-11-28T10:00:00Z"));
     private final InMemoryPayments payments = new InMemoryPayments();
     private final ScriptedPsp psp = new ScriptedPsp();
+    /** Merchant account of the merchant's contract as it stands now: a test may correct it after authorization. */
+    private String currentAccount = "acct";
     private final PspContractPort contracts = new PspContractPort() {
-        private final PspContract contract = new PspContract(MERCHANT, "SANDBOX", "acct");
-
         @Override
         public Optional<PspContract> findActiveContract(MerchantId merchantId) {
-            return Optional.of(contract).filter(c -> c.merchantId().equals(merchantId));
+            return Optional.of(new PspContract(MERCHANT, "SANDBOX", currentAccount))
+                    .filter(c -> c.merchantId().equals(merchantId));
         }
 
         @Override
@@ -227,6 +232,7 @@ class ReconciliationServiceTest {
         assertThat(psp.lookupKeys).containsExactly(id + ":refund:refund-0001");
         assertThat(payments.rows.get(id).version()).as("no write").isEqualTo(before.version());
         assertThat(payments.rows.get(id).pendingOperation()).isNotNull();
+        assertThat(payments.nextLookupAt).containsEntry(id, clock.instant().plus(MANUAL_REVIEW_BACKOFF));
     }
 
     @Test
@@ -312,12 +318,91 @@ class ReconciliationServiceTest {
 
         assertThat(reconciliation.reconcile(COMMAND).outcomes()).extracting(Outcome::resolution)
                 .containsExactly(Resolution.UNAVAILABLE);
-        assertThat(payments.rows.get(id).version()).isEqualTo(before.version());
+        assertThat(payments.rows.get(id).version()).as("deferral is job metadata: no version bump")
+                .isEqualTo(before.version());
         assertThat(payments.rows.get(id).updatedAt()).isEqualTo(before.updatedAt());
+        assertThat(payments.nextLookupAt).containsEntry(id, clock.instant().plus(RETRY_BACKOFF));
 
         psp.nextLookup(new PspLookup.NotFound());
+        clock.advance(Duration.ofMinutes(1));
+        assertThat(reconciliation.reconcile(COMMAND).outcomes()).as("deferred: the PSP is not asked every run")
+                .isEmpty();
+        assertThat(psp.lookupKeys).hasSize(1);
+        clock.advance(RETRY_BACKOFF);
         assertThat(reconciliation.reconcile(COMMAND).outcomes()).extracting(Outcome::resolution)
                 .containsExactly(Resolution.EXPIRED);
+    }
+
+    @Test
+    void lookups_that_resolve_nothing_cannot_starve_the_payments_behind_them() {
+        // batchSize + 1 payments the PSP cannot look up, all older than one it can.
+        List<PaymentId> unsupported = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            unsupported.add(initiatedPayment("order-000" + i));
+            clock.advance(Duration.ofSeconds(1));
+        }
+        PaymentId neverProcessed = initiatedPayment("order-0009");
+        psp.alwaysLookup(AuthorizationRequest.pspIdempotencyKey(neverProcessed), new PspLookup.NotFound());
+        clock.advance(Duration.ofHours(25));
+        ReconcileCommand twoPerRun = command(2);
+
+        ReconciliationReport first = reconciliation.reconcile(twoPerRun);
+        assertThat(first.outcomes()).extracting(Outcome::paymentId, Outcome::resolution).containsExactly(
+                tuple(unsupported.get(0), Resolution.MANUAL_REVIEW),
+                tuple(unsupported.get(1), Resolution.MANUAL_REVIEW));
+        assertThat(first.stalePayments()).as("whole backlog, not capped by the batch size").isEqualTo(4);
+
+        clock.advance(Duration.ofMinutes(1));
+        ReconciliationReport second = reconciliation.reconcile(twoPerRun);
+
+        assertThat(second.outcomes()).extracting(Outcome::paymentId, Outcome::resolution).containsExactly(
+                tuple(unsupported.get(2), Resolution.MANUAL_REVIEW), tuple(neverProcessed, Resolution.EXPIRED));
+        assertThat(payments.rows.get(neverProcessed).status()).isEqualTo(PaymentStatus.FAILED);
+        assertThat(second.stalePayments()).as("deferred payments still count").isEqualTo(3);
+
+        clock.advance(Duration.ofMinutes(1));
+        assertThat(reconciliation.reconcile(twoPerRun).outcomes()).as("all deferred for manual-review-backoff")
+                .isEmpty();
+        clock.advance(MANUAL_REVIEW_BACKOFF);
+        assertThat(reconciliation.reconcile(twoPerRun).outcomes()).extracting(Outcome::paymentId)
+                .as("reported again, earliest deferrals first (same instant: id order)")
+                .containsExactlyInAnyOrder(unsupported.get(0), unsupported.get(1));
+    }
+
+    @Test
+    void follow_ups_and_lookups_go_to_the_psp_account_the_payment_was_authorized_on() {
+        PaymentId id = capturedPayment("order-0001", 10_00);
+        refundWithUnknownOutcome(id, 4_00, "refund-0001");
+        currentAccount = "acct-corrected"; // the merchant's contract is migrated after the authorization
+        psp.accounts.clear();
+        clock.advance(Duration.ofHours(25));
+        psp.nextLookup(new PspLookup.Found(new PspResponse.Approved(new PspReference("ref_lost"))));
+
+        assertThat(reconciliation.reconcile(COMMAND).outcomes()).extracting(Outcome::resolution)
+                .containsExactly(Resolution.APPROVED);
+        service.capture(new CapturePaymentCommand(MERCHANT, authorizedPayment("order-0002", 5_00),
+                OptionalLong.empty()));
+
+        assertThat(psp.accounts).as("lookup on the stored account, new payments on the current one")
+                .containsExactly("acct", "acct-corrected", "acct-corrected");
+    }
+
+    @Test
+    void a_payment_stored_without_its_psp_account_falls_back_to_the_current_contract() {
+        PaymentId id = initiatedPayment("order-0001");
+        PaymentTransaction p = payments.rows.get(id);
+        // Row from before V3 that had no matching contract to backfill from.
+        payments.rows.put(id, PaymentTransaction.rehydrate(p.id(), p.merchantId(), p.idempotencyKey(),
+                p.requestFingerprint(), p.amount(), p.pspCode(), null, p.pspToken(), p.encryptedPayload(), p.status(),
+                p.capturedAmount(), p.refundedAmount(), p.pspReference(), p.failureCode(), p.pendingOperation(),
+                p.createdAt(), p.updatedAt(), p.version()));
+        currentAccount = "acct-now";
+        psp.accounts.clear();
+        clock.advance(Duration.ofHours(25));
+
+        reconciliation.reconcile(COMMAND);
+
+        assertThat(psp.accounts).containsExactly("acct-now");
     }
 
     @Test
@@ -355,8 +440,7 @@ class ReconciliationServiceTest {
         initiatedPayment("order-0003");
         clock.advance(Duration.ofMinutes(10));
 
-        ReconciliationReport report = reconciliation.reconcile(
-                new ReconcileCommand(Duration.ofMinutes(5), Duration.ofHours(24), 2));
+        ReconciliationReport report = reconciliation.reconcile(command(2));
 
         assertThat(report.outcomes()).extracting(Outcome::paymentId).containsExactly(oldest, middle);
     }
@@ -378,13 +462,20 @@ class ReconciliationServiceTest {
 
     @Test
     void command_rejects_inconsistent_thresholds() {
-        assertThatThrownBy(() -> new ReconcileCommand(Duration.ofHours(1), Duration.ofMinutes(5), 10))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new ReconcileCommand(Duration.ofMinutes(5), Duration.ofHours(1), 0))
-                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ReconcileCommand(Duration.ofHours(1), Duration.ofMinutes(5), 10, RETRY_BACKOFF,
+                MANUAL_REVIEW_BACKOFF)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ReconcileCommand(Duration.ofMinutes(5), Duration.ofHours(1), 0, RETRY_BACKOFF,
+                MANUAL_REVIEW_BACKOFF)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ReconcileCommand(Duration.ofMinutes(5), Duration.ofHours(1), 10, Duration.ZERO,
+                MANUAL_REVIEW_BACKOFF)).isInstanceOf(IllegalArgumentException.class);
     }
 
     // ------------------------------------------------------------------ fixtures
+
+    private static ReconcileCommand command(int batchSize) {
+        return new ReconcileCommand(Duration.ofMinutes(5), Duration.ofHours(24), batchSize, RETRY_BACKOFF,
+                MANUAL_REVIEW_BACKOFF);
+    }
 
     private PaymentId initiatedPayment(String key) {
         psp.next(new PspResponse.Unavailable("timeout"));

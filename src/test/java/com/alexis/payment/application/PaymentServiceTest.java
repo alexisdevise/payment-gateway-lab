@@ -258,6 +258,7 @@ class PaymentServiceTest {
     /** Behaves like the JPA adapter: stores immutable snapshots, checks versions, enforces the unique key. */
     static final class InMemoryPayments implements PaymentRepositoryPort {
         final Map<PaymentId, PaymentTransaction> rows = new HashMap<>();
+        final Map<PaymentId, Instant> nextLookupAt = new HashMap<>();
         final List<PaymentOperation> operations = new ArrayList<>();
         boolean simulateLostInsertRace;
         boolean bumpVersionBeforeNextUpdate;
@@ -286,14 +287,35 @@ class PaymentServiceTest {
         }
 
         @Override
-        public List<PaymentTransaction> findUnresolved(Instant updatedFrom, Instant updatedBefore, int limit) {
+        public List<PaymentTransaction> findUnresolved(Instant updatedFrom, Instant updatedBefore, Instant dueAt,
+                                                       int limit) {
             return rows.values().stream()
                     .filter(p -> p.status() == PaymentStatus.INITIATED || p.pendingOperation() != null)
                     .filter(p -> p.updatedAt().isAfter(updatedFrom) && !p.updatedAt().isAfter(updatedBefore))
-                    .sorted(Comparator.comparing(PaymentTransaction::updatedAt))
+                    .filter(p -> !nextLookupAt.containsKey(p.id()) || !nextLookupAt.get(p.id()).isAfter(dueAt))
+                    .sorted(Comparator.comparing(this::dueSince).thenComparing(p -> p.id().value()))
                     .limit(limit)
                     .map(this::copy)
                     .toList();
+        }
+
+        private Instant dueSince(PaymentTransaction p) {
+            return nextLookupAt.getOrDefault(p.id(), p.updatedAt()); // coalesce(next_lookup_at, updated_at)
+        }
+
+        @Override
+        public void deferLookup(PaymentId id, Instant at) {
+            nextLookupAt.put(id, at); // job metadata: the stored snapshot and its version stay as they are
+        }
+
+        @Override
+        public long countStale(Instant firstAttemptBefore) {
+            return rows.values().stream()
+                    .filter(p -> p.status() == PaymentStatus.INITIATED
+                            ? !p.createdAt().isAfter(firstAttemptBefore)
+                            : p.pendingOperation() != null
+                                    && !p.pendingOperation().startedAt().isAfter(firstAttemptBefore))
+                    .count();
         }
 
         @Override
@@ -328,18 +350,18 @@ class PaymentServiceTest {
         private PaymentTransaction store(PaymentTransaction p, long version) {
             operations.addAll(p.pullNewOperations());
             PaymentTransaction snapshot = PaymentTransaction.rehydrate(p.id(), p.merchantId(), p.idempotencyKey(),
-                    p.requestFingerprint(), p.amount(), p.pspCode(), p.pspToken(), p.encryptedPayload(), p.status(),
-                    p.capturedAmount(), p.refundedAmount(), p.pspReference(), p.failureCode(), p.pendingOperation(),
-                    p.createdAt(), p.updatedAt(), version);
+                    p.requestFingerprint(), p.amount(), p.pspCode(), p.pspMerchantAccountRef(), p.pspToken(),
+                    p.encryptedPayload(), p.status(), p.capturedAmount(), p.refundedAmount(), p.pspReference(),
+                    p.failureCode(), p.pendingOperation(), p.createdAt(), p.updatedAt(), version);
             rows.put(p.id(), snapshot);
             return copy(snapshot);
         }
 
         private PaymentTransaction copy(PaymentTransaction p) {
             return PaymentTransaction.rehydrate(p.id(), p.merchantId(), p.idempotencyKey(), p.requestFingerprint(),
-                    p.amount(), p.pspCode(), p.pspToken(), p.encryptedPayload(), p.status(), p.capturedAmount(),
-                    p.refundedAmount(), p.pspReference(), p.failureCode(), p.pendingOperation(), p.createdAt(),
-                    p.updatedAt(), p.version());
+                    p.amount(), p.pspCode(), p.pspMerchantAccountRef(), p.pspToken(), p.encryptedPayload(), p.status(),
+                    p.capturedAmount(), p.refundedAmount(), p.pspReference(), p.failureCode(), p.pendingOperation(),
+                    p.createdAt(), p.updatedAt(), p.version());
         }
     }
 
@@ -347,6 +369,9 @@ class PaymentServiceTest {
     static final class ScriptedPsp implements PspAdapterPort {
         final Queue<PspResponse> scripted = new LinkedList<>();
         final Queue<PspLookup> scriptedLookups = new LinkedList<>();
+        final Map<String, PspLookup> lookupsByKey = new HashMap<>();
+        /** PSP merchant account of every call, in order. */
+        final List<String> accounts = new ArrayList<>();
         final List<String> lookupKeys = new ArrayList<>();
         final List<String> pspIdempotencyKeys = new ArrayList<>();
         final List<String> refundKeys = new ArrayList<>();
@@ -365,9 +390,19 @@ class PaymentServiceTest {
             scriptedLookups.add(lookup);
         }
 
+        /** Same answer on every lookup of that PSP key, before the queue. */
+        void alwaysLookup(String key, PspLookup lookup) {
+            lookupsByKey.put(key, lookup);
+        }
+
         @Override
         public PspLookup lookup(PspContract c, String key) {
             lookupKeys.add(key);
+            accounts.add(c.merchantAccountRef());
+            PspLookup fixed = lookupsByKey.get(key);
+            if (fixed != null) {
+                return fixed;
+            }
             PspLookup next = scriptedLookups.poll();
             return next != null ? next : new PspLookup.Unsupported();
         }
@@ -376,6 +411,7 @@ class PaymentServiceTest {
         public PspResponse authorize(AuthorizationRequest request) {
             authorizeCalls++;
             pspIdempotencyKeys.add(request.pspIdempotencyKey());
+            accounts.add(request.contract().merchantAccountRef());
             return respond();
         }
 
@@ -383,18 +419,21 @@ class PaymentServiceTest {
         public PspResponse capture(PspContract c, PspReference a, Money m, String key) {
             captureCalls++;
             captureKeys.add(key);
+            accounts.add(c.merchantAccountRef());
             return respond();
         }
 
         @Override
         public PspResponse voidAuthorization(PspContract c, PspReference a, String key) {
             voidKeys.add(key);
+            accounts.add(c.merchantAccountRef());
             return respond();
         }
 
         @Override
         public PspResponse refund(PspContract c, PspReference a, Money m, String key) {
             refundKeys.add(key);
+            accounts.add(c.merchantAccountRef());
             Runnable hook = duringNextRefund;
             duringNextRefund = null;
             if (hook != null) {

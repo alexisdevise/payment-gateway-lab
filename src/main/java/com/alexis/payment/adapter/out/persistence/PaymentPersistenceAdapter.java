@@ -72,10 +72,21 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
     }
 
     @Override
-    public List<PaymentTransaction> findUnresolved(Instant updatedFrom, Instant updatedBefore, int limit) {
-        return payments.findUnresolved(updatedFrom, updatedBefore, Limit.of(limit)).stream()
+    public List<PaymentTransaction> findUnresolved(Instant updatedFrom, Instant updatedBefore, Instant dueAt,
+                                                   int limit) {
+        return payments.findUnresolved(updatedFrom, updatedBefore, dueAt, Limit.of(limit)).stream()
                 .map(this::toDomain)
                 .toList();
+    }
+
+    @Override
+    public void deferLookup(PaymentId id, Instant nextLookupAt) {
+        tx.executeWithoutResult(status -> payments.deferLookup(id.value(), nextLookupAt));
+    }
+
+    @Override
+    public long countStale(Instant firstAttemptBefore) {
+        return payments.countStale(firstAttemptBefore);
     }
 
     @Override
@@ -90,6 +101,7 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
                 entity.setAmountMinor(payment.amount().amountMinor());
                 entity.setCurrency(payment.amount().currency().getCurrencyCode());
                 entity.setPspCode(payment.pspCode());
+                entity.setPspMerchantAccountRef(payment.pspMerchantAccountRef());
                 entity.setPspToken(payment.pspToken().value());
                 entity.setEncryptedPayload(payment.encryptedPayload().ciphertext());
                 entity.setPayloadKeyId(payment.encryptedPayload().keyId());
@@ -184,6 +196,7 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
                 e.getRequestFingerprint(),
                 Money.of(e.getAmountMinor(), e.getCurrency()),
                 e.getPspCode(),
+                e.getPspMerchantAccountRef(),
                 new PspToken(e.getPspToken()),
                 new EncryptedPayload(e.getEncryptedPayload(), e.getPayloadKeyId()),
                 PaymentStatus.valueOf(e.getStatus()),

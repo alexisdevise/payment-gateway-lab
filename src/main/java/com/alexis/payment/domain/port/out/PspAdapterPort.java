@@ -32,6 +32,12 @@ public interface PspAdapterPort {
      * operation a second time). Implementations must look the operation up in a record the PSP keeps for good (for
      * instance its own payment search by merchant reference, set to the same key), not in the idempotency cache, and
      * may answer {@link PspLookup.NotFound} only when the PSP states that no such operation exists.
+     *
+     * <p>{@code contract} must carry the PSP account the operation was sent on (the account stored with the payment,
+     * not the merchant's current contract): NotFound is scoped to that account, and an answer about another account
+     * would expire a real authorization or release a refund already paid back. PSP states such as "received",
+     * "pending" or "processing" mean the PSP knows the operation but has no final outcome yet: they map to
+     * {@link PspLookup.Unavailable}, never to NotFound.
      */
     PspLookup lookup(PspContract contract, String pspIdempotencyKey);
 
@@ -76,11 +82,14 @@ public interface PspAdapterPort {
             }
         }
 
-        /** The PSP states it never processed this request: safe to give it up. */
+        /**
+         * The PSP states it never received this request on the account it was sent on: safe to give it up. Never for
+         * a request it knows but has not finished (received / pending: {@link Unavailable}).
+         */
         record NotFound() implements PspLookup {
         }
 
-        /** Timeout / 5xx / network: nothing learned, ask again later. */
+        /** Timeout / 5xx / network, or a PSP state without a final outcome yet: nothing learned, ask again later. */
         record Unavailable(String reason) implements PspLookup {
         }
 

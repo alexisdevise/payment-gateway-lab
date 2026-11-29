@@ -29,6 +29,11 @@ public final class PaymentTransaction {
     private final String requestFingerprint;
     private final Money amount;
     private final String pspCode;
+    /**
+     * PSP account the authorization was sent on: every follow-up and status lookup must go to that same account,
+     * whatever the merchant's contract says today. Null only for payments stored before it was recorded.
+     */
+    private final String pspMerchantAccountRef;
     private final PspToken pspToken;
     private final EncryptedPayload encryptedPayload;
     private final Instant createdAt;
@@ -46,7 +51,8 @@ public final class PaymentTransaction {
     private final List<PaymentOperation> unsavedOperations = new ArrayList<>();
 
     private PaymentTransaction(PaymentId id, MerchantId merchantId, IdempotencyKey idempotencyKey,
-                               String requestFingerprint, Money amount, String pspCode, PspToken pspToken,
+                               String requestFingerprint, Money amount, String pspCode,
+                               String pspMerchantAccountRef, PspToken pspToken,
                                EncryptedPayload encryptedPayload, PaymentStatus status, Money capturedAmount,
                                Money refundedAmount, PspReference pspReference, String failureCode,
                                PendingOperation pendingOperation, Instant createdAt, Instant updatedAt, long version) {
@@ -56,6 +62,7 @@ public final class PaymentTransaction {
         this.requestFingerprint = Objects.requireNonNull(requestFingerprint, "requestFingerprint");
         this.amount = Objects.requireNonNull(amount, "amount");
         this.pspCode = Objects.requireNonNull(pspCode, "pspCode");
+        this.pspMerchantAccountRef = pspMerchantAccountRef;
         this.pspToken = Objects.requireNonNull(pspToken, "pspToken");
         this.encryptedPayload = Objects.requireNonNull(encryptedPayload, "encryptedPayload");
         this.status = Objects.requireNonNull(status, "status");
@@ -71,26 +78,30 @@ public final class PaymentTransaction {
 
     public static PaymentTransaction initiate(PaymentId id, MerchantId merchantId, IdempotencyKey idempotencyKey,
                                               String requestFingerprint, Money amount, String pspCode,
-                                              PspToken pspToken, EncryptedPayload encryptedPayload, Instant now) {
+                                              String pspMerchantAccountRef, PspToken pspToken,
+                                              EncryptedPayload encryptedPayload, Instant now) {
         if (amount.isZero()) {
             throw new IllegalArgumentException("amountMinor must be > 0");
         }
+        Objects.requireNonNull(pspMerchantAccountRef, "pspMerchantAccountRef");
         Money zero = Money.zero(amount.currency());
-        return new PaymentTransaction(id, merchantId, idempotencyKey, requestFingerprint, amount, pspCode, pspToken,
-                encryptedPayload, PaymentStatus.INITIATED, zero, zero, null, null, null, now, now, 0L);
+        return new PaymentTransaction(id, merchantId, idempotencyKey, requestFingerprint, amount, pspCode,
+                pspMerchantAccountRef, pspToken, encryptedPayload, PaymentStatus.INITIATED, zero, zero, null, null, null,
+                now, now, 0L);
     }
 
     /** Rebuilds an aggregate from storage. No invariant re-check beyond nullity: storage is trusted (DB constraints). */
     public static PaymentTransaction rehydrate(PaymentId id, MerchantId merchantId, IdempotencyKey idempotencyKey,
                                                String requestFingerprint, Money amount, String pspCode,
-                                               PspToken pspToken, EncryptedPayload encryptedPayload,
+                                               String pspMerchantAccountRef, PspToken pspToken,
+                                               EncryptedPayload encryptedPayload,
                                                PaymentStatus status, Money capturedAmount, Money refundedAmount,
                                                PspReference pspReference, String failureCode,
                                                PendingOperation pendingOperation, Instant createdAt,
                                                Instant updatedAt, long version) {
-        return new PaymentTransaction(id, merchantId, idempotencyKey, requestFingerprint, amount, pspCode, pspToken,
-                encryptedPayload, status, capturedAmount, refundedAmount, pspReference, failureCode, pendingOperation,
-                createdAt, updatedAt, version);
+        return new PaymentTransaction(id, merchantId, idempotencyKey, requestFingerprint, amount, pspCode,
+                pspMerchantAccountRef, pspToken, encryptedPayload, status, capturedAmount, refundedAmount, pspReference,
+                failureCode, pendingOperation, createdAt, updatedAt, version);
     }
 
     // ---------------------------------------------------------------- authorization
@@ -283,6 +294,8 @@ public final class PaymentTransaction {
     public String requestFingerprint() { return requestFingerprint; }
     public Money amount() { return amount; }
     public String pspCode() { return pspCode; }
+    /** Null for payments stored before the account was recorded (V3): use the merchant's contract then. */
+    public String pspMerchantAccountRef() { return pspMerchantAccountRef; }
     public PspToken pspToken() { return pspToken; }
     public EncryptedPayload encryptedPayload() { return encryptedPayload; }
     public PaymentStatus status() { return status; }

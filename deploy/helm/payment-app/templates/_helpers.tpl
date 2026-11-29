@@ -64,8 +64,35 @@ config.allowLocalProfile keep their own effect (an environment can turn one on w
 {{- end }}
 {{- include "payment-app.guardsEgressFqdn" . }}
 {{- include "payment-app.guardsPostgresAuth" . }}
+{{- include "payment-app.guardsMonitoring" . }}
 {{- if and .Values.migrations.job.enabled (not .Values.secrets.externalSecrets.enabled) }}
 {{- fail "migrations.job.enabled requires secrets.externalSecrets.enabled (payment-migrator-secrets Secret from Key Vault)" }}
+{{- end }}
+{{- end }}
+
+{{/*
+Guards for monitoring.* (templates/monitoring.yaml).
+- A PodMonitor behind a NetworkPolicy that lets no namespace reach the management port scrapes nothing, and every
+  alert goes silent (PCI DSS 10.7.2): monitoringNamespaces must name the Prometheus namespace.
+- The PrometheusRule's PaymentMetricsAbsent matches the PodMonitor's job label: rules without the PodMonitor would
+  fire for ever (or, scraped another way, be meaningless).
+- The dashboard ConfigMap label is a key the Grafana dashboard sidecar watches: only grafana_dashboard-like keys, so
+  a typo or a value such as grafana_datasource cannot make the sidecar load the file as something else.
+- grafanaDashboard.namespace was removed (always the release namespace): refused rather than silently ignored.
+*/}}
+{{- define "payment-app.guardsMonitoring" -}}
+{{- $m := .Values.monitoring }}
+{{- if and $m.podMonitor.enabled .Values.networkPolicy.enabled (empty .Values.networkPolicy.ingress.monitoringNamespaces) }}
+{{- fail "monitoring.podMonitor.enabled with networkPolicy.enabled requires networkPolicy.ingress.monitoringNamespaces (the Prometheus namespace): otherwise nothing is scraped and every alert is silent" }}
+{{- end }}
+{{- if and $m.prometheusRule.enabled (not $m.podMonitor.enabled) }}
+{{- fail "monitoring.prometheusRule.enabled requires monitoring.podMonitor.enabled (PaymentMetricsAbsent matches the PodMonitor job label)" }}
+{{- end }}
+{{- if and $m.grafanaDashboard.enabled (not (regexMatch "^grafana_dashboards?(_[a-z0-9]+)*$" (toString $m.grafanaDashboard.label))) }}
+{{- fail (printf "monitoring.grafanaDashboard.label: %q rejected (expected the dashboard sidecar label, e.g. grafana_dashboard)" (toString $m.grafanaDashboard.label)) }}
+{{- end }}
+{{- if hasKey $m.grafanaDashboard "namespace" }}
+{{- fail "monitoring.grafanaDashboard.namespace was removed: the dashboard ConfigMap is always in the release namespace (let the Grafana sidecar search it)" }}
 {{- end }}
 {{- end }}
 

@@ -125,16 +125,19 @@ monitoring:
   # Extra labels on the PodMonitor and the PrometheusRule (e.g. release: kube-prometheus-stack, for its selectors).
   labels: {}
   podMonitor:
-    # Also list the Prometheus namespace in networkPolicy.ingress.monitoringNamespaces.
+    # With networkPolicy.enabled, requires the Prometheus namespace in networkPolicy.ingress.monitoringNamespaces
+    # (guard): otherwise nothing is scraped and every alert is silent.
     enabled: false
     interval: 30s
   prometheusRule:
+    # Requires podMonitor.enabled (PaymentMetricsAbsent matches the PodMonitor job label "<namespace>/payment-app").
     enabled: false
   grafanaDashboard:
     enabled: false
-    # Label watched by the Grafana dashboard sidecar (kube-prometheus-stack default) and its namespace ("" = release).
+    # Label watched by the Grafana dashboard sidecar (kube-prometheus-stack default); only grafana_dashboard-like keys
+    # are accepted. The ConfigMap is always in the release namespace: the sidecar must search it
+    # (kube-prometheus-stack: grafana.sidecar.dashboards.searchNamespace: ALL, or the payment namespace).
     label: grafana_dashboard
-    namespace: ""
 
 postgres:
   # How the APP authenticates to Postgres (the migration Job keeps the payment_migrator password):

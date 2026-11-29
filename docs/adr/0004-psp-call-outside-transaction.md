@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-11-19, revised 2026-11-28 (pending follow-up operation, then reconciliation job), 2026-11-29
-  (PSP status lookup)
+  (PSP status lookup, then lookup backoff and stored PSP account)
 
 ## Context
 A PSP call takes 200 ms to several seconds. Holding a DB transaction (and a row lock) during that time exhausts
@@ -80,14 +80,32 @@ what it did with the key of the first attempt, without sending the request again
   follow-up claim is released and journaled as failed with the same code (`abandonPendingOperation`), the payment
   state is unchanged and the merchant can send a new capture / void / refund (a refund needs a new key: the old
   one is journaled). Resolution `EXPIRED`;
-- `Unavailable`: nothing written, asked again on the next run (`UNAVAILABLE`);
-- `Unsupported`: the PSP has no lookup endpoint, the payment is reported as `MANUAL_REVIEW` (WARN log) on every
-  run until a human resolves it with the PSP back office, as before this revision.
+- `Unavailable`: payment unchanged, asked again after `lookup-retry-backoff` (`UNAVAILABLE`);
+- `Unsupported`: the PSP has no lookup endpoint, the payment is reported as `MANUAL_REVIEW` (WARN log) every
+  `manual-review-backoff` until a human resolves it with the PSP back office.
 
 A connector may answer `NotFound` only when the PSP says so from a record it keeps for good (its payment search by
 merchant reference, set to the same key), never from its idempotency cache, which expires: a wrong `NotFound` on an
 authorization hides money held on the customer's card. The sandbox PSP answers from its records, kept forever.
 The lookup is saved with the version loaded before it, like a replay: a concurrent client retry or replica wins.
+PSP states such as "received" or "pending" (known, no final outcome yet) map to `Unavailable`, never `NotFound`.
+
+Lookup backoff (V3, `next_lookup_at`): a lookup that resolves nothing (`UNAVAILABLE`, `ERROR`: `lookup-retry-backoff`,
+default 5 min; `MANUAL_REVIEW`: `manual-review-backoff`, default 1 h) sets `next_lookup_at`. Both batch queries skip
+payments not due yet and order by `coalesce(next_lookup_at, updated_at), id`, so a deferred payment queues behind
+those never looked at. Before, nothing was written for these outcomes: the same oldest `batch-size` payments came back
+every run, newer old payments were never looked up and the PSP was asked the same question every minute. The column
+is job metadata, not payment state: it is written by a plain `UPDATE` through `PaymentRepositoryPort.deferLookup`,
+outside the aggregate, without a version bump or an `updated_at` change, so it never makes a client retry lose its
+optimistic lock. Replays (younger than `max-age`) still write nothing when the PSP is unavailable.
+
+Stored PSP account (V3, `psp_merchant_account_ref`): the account the authorization was sent on is stored with the
+payment (`PaymentTransaction.pspMerchantAccountRef`) and `PspCalls.contractOf` builds the contract of every retry,
+follow-up and lookup from it. With the merchant's current contract, a corrected or migrated `merchant_account_ref`
+would make the lookup ask the wrong account: `NotFound` there would expire a real authorization or release a refund
+already paid back, which the merchant could then send again. `NotFound` is only meaningful for the account the
+operation was sent on. Existing rows are backfilled from `psp_contract` at migration time; rows without a matching
+contract keep `NULL` and fall back to the current contract.
 
 Concurrency between replicas, and with client retries, relies on the existing optimistic lock only:
 - two replicas loading the same payment both replay the PSP call with the same key: the PSP gives both the same
@@ -102,7 +120,7 @@ Concurrency between replicas, and with client retries, relies on the existing op
 
 Configuration `payment.reconciliation.*` (`application.yml`): `enabled` (default `true`; the scheduler bean does not
 exist when it is `false` or unset), `initial-delay` 30 s, `fixed-delay` 60 s, `min-age` 5 min, `max-age` 24 h,
-`batch-size` 100. Migrate-only mode never runs it: that context has no component scan. Logs carry payment ids,
+`batch-size` 100, `lookup-retry-backoff` 5 min, `manual-review-backoff` 1 h. Migrate-only mode never runs it: that context has no component scan. Logs carry payment ids,
 operation types and outcomes only, never amounts, tokens, PSP references or payloads.
 
 ### Consequences
@@ -126,15 +144,24 @@ operation types and outcomes only, never amounts, tokens, PSP references or payl
 - − `max-age` relies on the configured PSP retention; the sandbox PSP keeps its keys forever.
 - − The safety of `EXPIRED` rests on each connector's `NotFound` being a real statement of the PSP: to be checked
   for every new connector against its PSP's documentation.
-- − Payments whose lookup stays `Unavailable` or `Unsupported` are looked up on every run: with more than
-  `batch-size` of them, newer old ones wait (same order as the replay batch).
+- + Past `max-age`, fruitless lookups are deferred (`next_lookup_at`): they no longer starve newer payments nor ask the
+  PSP the same question every run (`ReconciliationServiceTest.lookups_that_resolve_nothing_cannot_starve_the_payments_behind_them`,
+  `PaymentApiIntegrationTest.a_fruitless_lookup_defers_the_payment_without_touching_its_version`).
+- + Lookups and follow-ups use the stored PSP account
+  (`PaymentApiIntegrationTest.a_lookup_on_the_stored_psp_account_survives_a_corrected_contract`).
+- − A payment the PSP would now answer is seen at most `lookup-retry-backoff` late; a manual review is reported
+  again only every `manual-review-backoff` (the `MANUAL_REVIEW` counter and the stale gauge carry the backlog).
 
 ### Observability (2026-11-29)
 `ReconciliationScheduler` records `payment_reconciliation_outcomes_total{operation, resolution}`, the run timer, a
-gauge of the payments reported for manual review by the last run (they are reported on every run, a counter would
-grow forever) and the epoch second of the last successful run. Alerts `PaymentReconciliationStalled`,
-`PaymentReconciliationManualReview`, `PaymentReconciliationErrors` and `PaymentReconciliationExpired` in
-`deploy/helm/payment-app/files/payment-alerts.rules.yml`.
+gauge of the payments reported for manual review by the last run (capped by `batch-size`, and each one is reported
+only every `manual-review-backoff`: a trace of the last run, not a backlog), `payment_reconciliation_stale_payments`
+(count query of every unresolved payment past `max-age`, deferred ones included: the backlog) and the epoch second
+of the last successful run. Alerts in `deploy/helm/payment-app/files/payment-alerts.rules.yml`:
+`PaymentReconciliationStalled`, `PaymentReconciliationMetricsAbsent`, `PaymentReconciliationManualReview` (counter),
+`PaymentReconciliationBacklog` (stale gauge), `PaymentReconciliationErrors`, `PaymentReconciliationExpired`
+(warning) and `PaymentReconciliationRefundExpired` (critical: a released refund can be sent twice), plus
+`PaymentPspLookupNotFoundRatioHigh` (critical: a burst of `not_found` lookups points at a wrong account or mapping).
 
 ## Rejected
 - `SELECT ... FOR UPDATE` across the PSP call: simplest correctness, worst scalability.

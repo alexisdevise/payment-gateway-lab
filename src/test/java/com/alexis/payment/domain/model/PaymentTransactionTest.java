@@ -234,7 +234,7 @@ class PaymentTransactionTest {
 
     static PaymentTransaction newPayment(long amountMinor) {
         return PaymentTransaction.initiate(PaymentId.newId(), new MerchantId("merchant-demo"), key("checkout-0001"),
-                "fingerprint", eur(amountMinor), "SANDBOX", new PspToken("tok_visa_secret"),
+                "fingerprint", eur(amountMinor), "SANDBOX", "sandbox-acct-demo", new PspToken("tok_visa_secret"),
                 new EncryptedPayload(new byte[40], "k1"), NOW);
     }
 

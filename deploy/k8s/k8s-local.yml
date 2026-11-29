@@ -228,6 +228,9 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            # Actuator (management.server.port in application.yml): probes only, not exposed by the Service.
+            - name: management
+              containerPort: 8081
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true # Tomcat / the JVM only write to /tmp (emptyDir below)
@@ -284,19 +287,19 @@ spec:
           startupProbe:
             httpGet:
               path: /actuator/health/liveness
-              port: http
+              port: management
             periodSeconds: 5
             failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
-              port: http
+              port: management
             periodSeconds: 10
           # The Spring liveness group does not check the DB: a Postgres outage does not restart the app pods.
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
-              port: http
+              port: management
             periodSeconds: 15
             failureThreshold: 3
       volumes:

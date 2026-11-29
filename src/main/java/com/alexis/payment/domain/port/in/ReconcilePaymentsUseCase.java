@@ -14,25 +14,39 @@ import java.util.Objects;
  */
 public interface ReconcilePaymentsUseCase {
 
-    /** One run: at most {@code batchSize} payments replayed, oldest {@code updated_at} first. */
+    /**
+     * One run: at most {@code batchSize} payments replayed and {@code batchSize} looked up, oldest first, payments
+     * deferred after a fruitless lookup left out until their backoff ends.
+     */
     ReconciliationReport reconcile(ReconcileCommand command);
 
     /**
-     * @param minAge    a payment is only replayed once untouched for this long (lets in-flight requests finish)
-     * @param maxAge    no replay once the first PSP attempt is older than this: it must stay below the PSP's
-     *                  idempotency-key retention, past which a replay could execute the operation a second time;
-     *                  older payments get a PSP status lookup instead
-     * @param batchSize maximum number of payments replayed (and of older payments looked up) per run
+     * @param minAge              a payment is only replayed once untouched for this long (lets in-flight requests
+     *                            finish)
+     * @param maxAge              no replay once the first PSP attempt is older than this: it must stay below the PSP's
+     *                            idempotency-key retention, past which a replay could execute the operation a second
+     *                            time; older payments get a PSP status lookup instead
+     * @param batchSize           maximum number of payments replayed (and of older payments looked up) per run
+     * @param retryBackoff        a status lookup that gave nothing (PSP unavailable, error) is not asked again before
+     *                            this delay, so that the same payments do not fill every batch
+     * @param manualReviewBackoff same for a payment left to a human (PSP without lookup): reported again after this
+     *                            delay
      */
-    record ReconcileCommand(Duration minAge, Duration maxAge, int batchSize) {
+    record ReconcileCommand(Duration minAge, Duration maxAge, int batchSize, Duration retryBackoff,
+                            Duration manualReviewBackoff) {
         public ReconcileCommand {
             Objects.requireNonNull(minAge, "minAge");
             Objects.requireNonNull(maxAge, "maxAge");
+            Objects.requireNonNull(retryBackoff, "retryBackoff");
+            Objects.requireNonNull(manualReviewBackoff, "manualReviewBackoff");
             if (minAge.isNegative() || maxAge.compareTo(minAge) <= 0) {
                 throw new IllegalArgumentException("Expected 0 <= minAge < maxAge");
             }
             if (batchSize <= 0) {
                 throw new IllegalArgumentException("batchSize must be > 0");
+            }
+            if (!retryBackoff.isPositive() || !manualReviewBackoff.isPositive()) {
+                throw new IllegalArgumentException("Lookup backoffs must be > 0");
             }
         }
     }
@@ -42,7 +56,10 @@ public interface ReconcilePaymentsUseCase {
         APPROVED,
         /** PSP declined: FAILED authorization, or follow-up journaled as declined and released. */
         DECLINED,
-        /** PSP (or its status lookup) still unavailable: nothing written, retried by a later run. */
+        /**
+         * PSP (or its status lookup) still unavailable: payment unchanged, retried by a later run (a lookup only
+         * after {@link ReconcileCommand#retryBackoff()}).
+         */
         UNAVAILABLE,
         /** Someone else (client retry, another replica) changed the payment meanwhile: skipped. */
         CONCURRENT_UPDATE,
@@ -52,7 +69,10 @@ public interface ReconcilePaymentsUseCase {
          * released.
          */
         EXPIRED,
-        /** Too old to be replayed and the PSP offers no status lookup: left as is for a human. */
+        /**
+         * Too old to be replayed and the PSP offers no status lookup: left as is for a human, reported again after
+         * {@link ReconcileCommand#manualReviewBackoff()}.
+         */
         MANUAL_REVIEW,
         /** Unexpected error on this payment (no contract, bug...): skipped, the rest of the batch goes on. */
         ERROR
@@ -62,7 +82,11 @@ public interface ReconcilePaymentsUseCase {
     record Outcome(PaymentId paymentId, OperationType operation, Resolution resolution, String error) {
     }
 
-    record ReconciliationReport(List<Outcome> outcomes) {
+    /**
+     * @param stalePayments unresolved payments past {@code maxAge} at the end of the run, deferred ones included: the
+     *                      whole backlog left to lookups or to a human, not capped by {@code batchSize}
+     */
+    record ReconciliationReport(List<Outcome> outcomes, long stalePayments) {
         public ReconciliationReport {
             outcomes = List.copyOf(outcomes);
         }

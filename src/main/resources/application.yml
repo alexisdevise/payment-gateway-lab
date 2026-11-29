@@ -28,6 +28,8 @@ logging:
       console: ecs   # JSON logs (Elastic Common Schema), ready for Loki/ELK
 
 management:
+  server:
+    port: 8081   # actuator (health, prometheus, metrics) never on the API port 8080; the Helm chart sets the same
   endpoints:
     web:
       exposure:
@@ -57,4 +59,8 @@ payment:
     fixed-delay: 60s     # pause between the end of a run and the next one
     min-age: 5m          # untouched for this long before a replay: well above the PSP call timeout
     max-age: 24h         # no replay past this age of the first PSP attempt (below the PSP idempotency-key retention): PSP status lookup instead
-    batch-size: 100
+    batch-size: 100      # payments replayed per run, and payments looked up per run
+    # Past max-age, a lookup that resolves nothing defers the payment (next_lookup_at, job metadata: no version bump),
+    # so the same oldest payments cannot fill every batch and newer ones still get looked up.
+    lookup-retry-backoff: 5m     # after a lookup answered "unavailable" or failed with an error
+    manual-review-backoff: 1h    # after "no lookup at this PSP" (manual review): reported again at this pace

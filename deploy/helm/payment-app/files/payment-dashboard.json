@@ -110,7 +110,8 @@
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 }
     },
     {
-      "type": "stat", "title": "Payments waiting for manual review",
+      "type": "stat", "title": "Unresolved payments past max-age (lookup or manual review)",
+      "description": "payment_reconciliation_stale_payments: whole backlog, not capped by the batch size. The manual-review gauge only shows what the last run reported.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "h": 6, "w": 6, "x": 0, "y": 18 },
       "fieldConfig": {
@@ -120,7 +121,7 @@
         },
         "overrides": []
       },
-      "targets": [ { "refId": "A", "expr": "max(payment_reconciliation_manual_review_payments)" } ]
+      "targets": [ { "refId": "A", "expr": "max(payment_reconciliation_stale_payments)" } ]
     },
     {
       "type": "stat", "title": "Time since the last successful run",

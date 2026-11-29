@@ -63,8 +63,8 @@ public class PaymentService implements AuthorizePaymentUseCase, CapturePaymentUs
                 .orElseThrow(() -> new NoPspContractException(command.merchantId()));
 
         PaymentTransaction payment = PaymentTransaction.initiate(PaymentId.newId(), command.merchantId(),
-                command.idempotencyKey(), fingerprint, command.amount(), contract.pspCode(), command.pspToken(),
-                command.encryptedPayload(), clock.instant());
+                command.idempotencyKey(), fingerprint, command.amount(), contract.pspCode(),
+                contract.merchantAccountRef(), command.pspToken(), command.encryptedPayload(), clock.instant());
         try {
             // Committed BEFORE calling the PSP: if we crash mid-call, the INITIATED row is the evidence to reconcile.
             payment = payments.insert(payment);

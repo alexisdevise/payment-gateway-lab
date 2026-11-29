@@ -13,17 +13,22 @@ import java.util.Objects;
  * @param fixedDelay   pause between the end of a run and the start of the next one
  * @param minAge       a payment is only replayed once untouched for this long; keep it well above the PSP call timeout
  * @param maxAge       no replay once the first PSP attempt is older: keep it below the PSP idempotency-key retention
- * @param batchSize    payments replayed per run
+ * @param batchSize    payments replayed per run (and payments looked up per run)
+ * @param lookupRetryBackoff  a PSP status lookup that gave nothing (PSP unavailable, error) is not repeated before
+ * @param manualReviewBackoff a payment left to a human (PSP without lookup) is not reported again before
  */
 @ConfigurationProperties(prefix = "payment.reconciliation")
 public record ReconciliationProperties(boolean enabled, Duration initialDelay, Duration fixedDelay, Duration minAge,
-                                       Duration maxAge, int batchSize) {
+                                       Duration maxAge, int batchSize, Duration lookupRetryBackoff,
+                                       Duration manualReviewBackoff) {
 
     public ReconciliationProperties {
         Objects.requireNonNull(initialDelay, "payment.reconciliation.initial-delay");
         Objects.requireNonNull(fixedDelay, "payment.reconciliation.fixed-delay");
         Objects.requireNonNull(minAge, "payment.reconciliation.min-age");
         Objects.requireNonNull(maxAge, "payment.reconciliation.max-age");
+        Objects.requireNonNull(lookupRetryBackoff, "payment.reconciliation.lookup-retry-backoff");
+        Objects.requireNonNull(manualReviewBackoff, "payment.reconciliation.manual-review-backoff");
         if (fixedDelay.isNegative() || fixedDelay.isZero()) {
             throw new IllegalArgumentException("payment.reconciliation.fixed-delay must be > 0");
         }

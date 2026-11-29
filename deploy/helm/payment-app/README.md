@@ -15,10 +15,13 @@ ConfigMap, NetworkPolicy and, on Azure, `SecretStore` + `ExternalSecret` (Key Va
   via `service.metricsPort.enabled`), NetworkPolicy opening 8081 only to `networkPolicy.ingress.monitoringNamespaces`.
   Kubelet probes are not subject to NetworkPolicies.
 - **Monitoring** (`monitoring.*`, all off by default, Prometheus Operator CRDs `monitoring.coreos.com/v1`):
-  `PodMonitor` scraping `/actuator/prometheus` on the management port of each pod (list the Prometheus namespace in
-  `networkPolicy.ingress.monitoringNamespaces` too), `PrometheusRule` from `files/payment-alerts.rules.yml`, Grafana
-  dashboard ConfigMap from `files/payment-dashboard.json` (label `monitoring.grafanaDashboard.label`, sidecar
-  default `grafana_dashboard`). `monitoring.labels` adds labels such as `release: kube-prometheus-stack` for the
+  `PodMonitor` scraping `/actuator/prometheus` on the management port of each pod (with `networkPolicy.enabled`, the
+  chart refuses to render unless `networkPolicy.ingress.monitoringNamespaces` lists the Prometheus namespace: a
+  closed port would silence every alert), `PrometheusRule` from `files/payment-alerts.rules.yml` (requires the
+  PodMonitor: `PaymentMetricsAbsent` matches its job label `<namespace>/payment-app`), Grafana dashboard ConfigMap
+  from `files/payment-dashboard.json`, always in the release namespace (the Grafana sidecar must search it, e.g.
+  kube-prometheus-stack `grafana.sidecar.dashboards.searchNamespace`), label `monitoring.grafanaDashboard.label`
+  (only `grafana_dashboard`-like keys accepted; `monitoring.grafanaDashboard.namespace` was removed and is refused). `monitoring.labels` adds labels such as `release: kube-prometheus-stack` for the
   operator's selectors. Metrics are described in the root README (Observability).
 - **Consumers** (`consumers`, not secret) rendered to `/etc/payment/config/consumers.yml`; the SHA-256 of each
   consumer's API key stays a secret file (`apiKeyFile`). Empty = declared by the Spring profile (`local`).

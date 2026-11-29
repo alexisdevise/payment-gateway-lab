@@ -12,6 +12,7 @@ import com.alexis.payment.domain.port.out.PspAdapterPort.PspResponse;
 import com.alexis.payment.domain.port.out.PspContractPort;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -21,6 +22,9 @@ import java.util.List;
  * first attempt: the PSP returns the result it already produced, or executes the request if it never received it.
  * Exactly what a client retry would do, through the same {@link PspCalls}. Payments whose first attempt is older than
  * {@code maxAge} are never sent again: the PSP is asked for the status of that first attempt instead.
+ *
+ * <p>A lookup that resolves nothing defers the payment ({@code retryBackoff} / {@code manualReviewBackoff}); the
+ * deferral is job metadata, written without touching the aggregate or its version.
  *
  * <p>No claim of its own: the payment is saved with the version loaded before the PSP call, so if a client retry or
  * another replica got there first the save fails ({@link ConcurrentPaymentUpdateException}) and the payment is
@@ -46,23 +50,24 @@ public class ReconciliationService implements ReconcilePaymentsUseCase {
         Instant replayFrom = now.minus(command.maxAge());
 
         List<Outcome> outcomes = new ArrayList<>();
-        for (PaymentTransaction payment : payments.findUnresolved(replayFrom, replayBefore, command.batchSize())) {
-            outcomes.add(reconcile(payment, replayFrom));
+        for (PaymentTransaction payment : payments.findUnresolved(replayFrom, replayBefore, now, command.batchSize())) {
+            outcomes.add(reconcile(payment, replayFrom, command));
         }
-        // Too old to replay: never sent again, the PSP is asked what it did with the first attempt instead.
-        for (PaymentTransaction payment : payments.findUnresolved(Instant.EPOCH, replayFrom, command.batchSize())) {
-            outcomes.add(lookUp(payment));
+        // Too old to replay: never sent again, the PSP is asked what it did with the first attempt instead. Payments
+        // deferred by a fruitless lookup are skipped until due, so they cannot fill every batch.
+        for (PaymentTransaction payment : payments.findUnresolved(Instant.EPOCH, replayFrom, now, command.batchSize())) {
+            outcomes.add(lookUp(payment, command));
         }
-        return new ReconciliationReport(outcomes);
+        return new ReconciliationReport(outcomes, payments.countStale(replayFrom));
     }
 
-    private Outcome reconcile(PaymentTransaction payment, Instant replayFrom) {
+    private Outcome reconcile(PaymentTransaction payment, Instant replayFrom, ReconcileCommand command) {
         OperationType operation = operationOf(payment); // before the PSP answer changes the aggregate
         boolean authorization = operation == OperationType.AUTHORIZATION;
         // updated_at moves on each client retry; the PSP key retention counts from the FIRST attempt.
         Instant firstAttempt = authorization ? payment.createdAt() : payment.pendingOperation().startedAt();
         if (!firstAttempt.isAfter(replayFrom)) {
-            return lookUp(payment);
+            return lookUp(payment, command);
         }
         try {
             PspResponse response = authorization
@@ -85,10 +90,13 @@ public class ReconciliationService implements ReconcilePaymentsUseCase {
     /**
      * No replay past max-age (a second refund could be executed): a status lookup with the same PSP key. A found
      * outcome is applied like a replayed one, NotFound gives the operation up (EXPIRED), Unsupported leaves it to a
-     * human (MANUAL_REVIEW, reported on every run), Unavailable writes nothing.
+     * human (MANUAL_REVIEW), Unavailable writes nothing. A lookup that resolved nothing (UNAVAILABLE, MANUAL_REVIEW,
+     * ERROR) defers the payment (job metadata only, see {@link PaymentRepositoryPort#deferLookup}), so the next runs
+     * look up the payments behind it instead of asking the PSP the same question every minute.
      */
-    private Outcome lookUp(PaymentTransaction payment) {
+    private Outcome lookUp(PaymentTransaction payment, ReconcileCommand command) {
         OperationType operation = operationOf(payment);
+        Outcome outcome;
         try {
             Resolution resolution = switch (pspCalls.lookUp(payment)) {
                 case PspLookup.Found found -> found.outcome() instanceof PspResponse.Approved
@@ -100,11 +108,27 @@ public class ReconciliationService implements ReconcilePaymentsUseCase {
             if (resolution != Resolution.UNAVAILABLE && resolution != Resolution.MANUAL_REVIEW) {
                 payments.update(payment); // optimistic lock: version loaded before the lookup
             }
-            return outcome(payment, operation, resolution, null);
+            outcome = outcome(payment, operation, resolution, null);
         } catch (ConcurrentPaymentUpdateException lost) {
             return outcome(payment, operation, Resolution.CONCURRENT_UPDATE, null);
         } catch (RuntimeException e) {
-            return outcome(payment, operation, Resolution.ERROR, e.getClass().getSimpleName());
+            outcome = outcome(payment, operation, Resolution.ERROR, e.getClass().getSimpleName());
+        }
+        switch (outcome.resolution()) {
+            case UNAVAILABLE, ERROR -> defer(payment, command.retryBackoff());
+            case MANUAL_REVIEW -> defer(payment, command.manualReviewBackoff());
+            default -> {
+                // Resolved (or changed by someone else): nothing to defer.
+            }
+        }
+        return outcome;
+    }
+
+    private void defer(PaymentTransaction payment, Duration backoff) {
+        try {
+            payments.deferLookup(payment.id(), clock.instant().plus(backoff));
+        } catch (RuntimeException e) {
+            // Best effort: without it the payment is only asked again on the next run, as before.
         }
     }
 

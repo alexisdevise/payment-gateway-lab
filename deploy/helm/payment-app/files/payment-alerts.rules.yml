@@ -1,8 +1,33 @@
 # Alert rules of payment-gateway-lab, in plain Prometheus rule-file format (promtool check rules <this file>).
-# Rendered as the spec of a PrometheusRule by templates/prometheusrule.yaml (monitoring.prometheusRule.enabled).
+# Rendered as the spec of a PrometheusRule by templates/monitoring.yaml (monitoring.prometheusRule.enabled, which
+# requires monitoring.podMonitor.enabled: PaymentMetricsAbsent matches the PodMonitor's job label).
 # Metrics: MeteredPspAdapter (payment_psp_*), ReconciliationScheduler (payment_reconciliation_*), Spring MVC
 # (http_server_requests_*). Labels carry no payment id, merchant or amount of a single payment.
 groups:
+  - name: payment-scrape
+    rules:
+      - alert: PaymentMetricsAbsent
+        # Without it, every other rule goes silent when scraping fails (NetworkPolicy without the Prometheus namespace,
+        # PodMonitor not selected, pods down): PCI DSS 10.7.2, failures of critical security controls must be detected.
+        # Prometheus Operator sets job="<namespace>/<PodMonitor name>" on PodMonitor targets (PodMonitor payment-app).
+        expr: absent(up{job=~".+/payment-app"} == 1)
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No payment-app target scraped successfully for 10 min"
+          description: "Metrics and every payment alert are blind. Check the pods, the PodMonitor selection (monitoring.labels) and networkPolicy.ingress.monitoringNamespaces."
+      - alert: PaymentReconciliationMetricsAbsent
+        # The gauge exists from startup on every replica running the job; absent = job disabled
+        # (payment.reconciliation.enabled=false: silence this alert then) or app metrics lost (PaymentMetricsAbsent).
+        expr: absent(payment_reconciliation_last_success_seconds)
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "payment_reconciliation_last_success_seconds is absent: PaymentReconciliationStalled cannot fire"
+          description: "Unresolved payments may no longer be resolved and nobody would know. Was payment.reconciliation.enabled turned off?"
+
   - name: payment-psp
     rules:
       - alert: PaymentPspUnavailableRatioHigh
@@ -35,9 +60,10 @@ groups:
           summary: "{{ $value | humanize }} authorizations rejected for an undecryptable consumer payload"
           description: "Usually a key rotation problem: a consumer encrypts with a key id not configured here (ADR-0002)."
       - alert: PaymentAuthorizationDeclineRatioHigh
+        # Denominator without invalid_payload: those never reach the PSP (PaymentConsumerPayloadRejected).
         expr: |
           sum by (psp) (rate(payment_psp_requests_seconds_count{operation="authorize", outcome="declined"}[15m]))
-            / sum by (psp) (rate(payment_psp_requests_seconds_count{operation="authorize"}[15m])) > 0.3
+            / sum by (psp) (rate(payment_psp_requests_seconds_count{operation="authorize", outcome!="invalid_payload"}[15m])) > 0.3
           and sum by (psp) (increase(payment_psp_requests_seconds_count{operation="authorize"}[15m])) > 20
         for: 15m
         labels:
@@ -45,6 +71,19 @@ groups:
         annotations:
           summary: "PSP {{ $labels.psp }}: {{ $value | humanizePercentage }} of authorizations declined"
           description: "Fraud wave, wrong merchant account mapping or a PSP-side incident."
+      - alert: PaymentPspLookupNotFoundRatioHigh
+        # A not_found lookup gives the operation up for good (authorization FAILED, follow-up released). A burst of
+        # them points at a lookup sent to the wrong PSP account or a connector mapping "pending" to not_found, which
+        # would expire real authorizations and release refunds already paid back (ADR-0004).
+        expr: |
+          sum by (psp) (increase(payment_psp_requests_seconds_count{operation="lookup", outcome="not_found"}[1h]))
+            / sum by (psp) (increase(payment_psp_requests_seconds_count{operation="lookup"}[1h])) > 0.5
+          and sum by (psp) (increase(payment_psp_requests_seconds_count{operation="lookup"}[1h])) >= 5
+        labels:
+          severity: critical
+        annotations:
+          summary: "PSP {{ $labels.psp }}: {{ $value | humanizePercentage }} of status lookups answered not found"
+          description: "Check the merchant account used by the lookups (psp_merchant_account_ref) and the connector's status mapping before more payments expire."
 
   - name: payment-reconciliation
     rules:
@@ -60,13 +99,23 @@ groups:
           description: "Unresolved payments are no longer replayed. Check the job logs (database, PSP) and payment.reconciliation.enabled."
       - alert: PaymentReconciliationManualReview
         # Too old to replay and the PSP has no status lookup: a human must check the PSP back office (ADR-0004).
-        expr: max(payment_reconciliation_manual_review_payments) > 0
-        for: 15m
+        # Counter, not the manual-review gauge: each such payment is reported once per manual-review-backoff (1 h by
+        # default), so the gauge of the last run is 0 most of the time.
+        expr: sum(increase(payment_reconciliation_outcomes_total{resolution="MANUAL_REVIEW"}[2h])) > 0
         labels:
           severity: warning
         annotations:
-          summary: "{{ $value | humanize }} payments wait for a manual review"
+          summary: "Payments wait for a manual review ({{ $value | humanize }} reports in 2 h)"
           description: "Their ids are in the WARN logs of ReconciliationScheduler ('needs manual review')."
+      - alert: PaymentReconciliationBacklog
+        # Every unresolved payment past max-age, whatever the batch size: lookups that keep failing or manual reviews.
+        expr: max(payment_reconciliation_stale_payments) > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanize }} unresolved payments past max-age for 1 h"
+          description: "Their PSP outcome is still unknown. See PaymentReconciliationManualReview and the UNAVAILABLE / ERROR lookups in the job logs."
       - alert: PaymentReconciliationErrors
         expr: sum(increase(payment_reconciliation_outcomes_total{resolution="ERROR"}[30m])) > 0
         labels:
@@ -75,13 +124,24 @@ groups:
           summary: "Reconciliation failed on {{ $value | humanize }} payments in 30 min"
           description: "Missing PSP contract or a bug; the exception class is in the WARN logs."
       - alert: PaymentReconciliationExpired
-        # Normal but rare: an operation the PSP never processed was given up (reconciliation_timeout).
-        expr: sum by (operation) (increase(payment_reconciliation_outcomes_total{resolution="EXPIRED"}[1h])) > 0
+        # Rare: an operation the PSP said it never processed was given up for good (reconciliation_timeout). A wrong
+        # not_found would turn a real authorization into FAILED: worth a look every time.
+        expr: |
+          sum by (operation) (increase(payment_reconciliation_outcomes_total{resolution="EXPIRED", operation!="REFUND"}[1h])) > 0
         labels:
-          severity: info
+          severity: warning
         annotations:
           summary: "{{ $value | humanize }} {{ $labels.operation }} given up by reconciliation in 1 h"
-          description: "Authorizations FAILED with reconciliation_timeout or follow-ups released: the merchant may retry."
+          description: "Authorizations FAILED with reconciliation_timeout or captures / voids released: the merchant may retry."
+      - alert: PaymentReconciliationRefundExpired
+        # A released refund can be sent again by the merchant: if the PSP had in fact paid it back, money leaves twice.
+        expr: |
+          sum(increase(payment_reconciliation_outcomes_total{resolution="EXPIRED", operation="REFUND"}[1h])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value | humanize }} refunds released by reconciliation in 1 h"
+          description: "Check each one in the PSP back office (on the payment's psp_merchant_account_ref) before the merchant retries it."
 
   - name: payment-api
     rules:
@@ -95,3 +155,13 @@ groups:
         annotations:
           summary: "{{ $value | humanizePercentage }} of API requests answer 5xx"
           description: "503 psp_unavailable included: see PaymentPspUnavailableRatioHigh first."
+      - alert: PaymentApiAuthenticationFailures
+        # No uri filter on purpose: requests rejected by ApiKeyAuthenticationFilter reach no handler, so their uri tag
+        # is UNKNOWN, not /api/... (the /api/.* ratios above therefore leave them out). PCI DSS 10.2.1.4: the WARN log
+        # of each rejection (method, path, remote address) is in the app logs.
+        expr: sum by (status) (increase(http_server_requests_seconds_count{status=~"401|403"}[10m])) > 50
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanize }} API requests rejected with {{ $labels.status }} in 10 min"
+          description: "Key guessing, a consumer with a revoked or rotated key, or a consumer calling the other channel's endpoints. See the 'API request rejected' WARN logs."

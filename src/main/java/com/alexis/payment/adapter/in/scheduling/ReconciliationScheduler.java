@@ -28,7 +28,12 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li>{@value #OUTCOMES} ({@code payment_reconciliation_outcomes_total}), counter, tags {@code operation}
  *       (AUTHORIZATION, CAPTURE, VOID, REFUND) and {@code resolution};</li>
  *   <li>{@value #MANUAL_REVIEW} ({@code payment_reconciliation_manual_review_payments}), gauge, payments reported for
- *       manual review by the last run (they are reported on every run, so a counter would grow forever);</li>
+ *       manual review by the last run only: capped by the batch size, and each one is reported again only every
+ *       {@code manual-review-backoff}, so most runs show 0. A trace of the last run, not a backlog: alert on
+ *       {@value #STALE};</li>
+ *   <li>{@value #STALE} ({@code payment_reconciliation_stale_payments}), gauge, every unresolved payment past
+ *       {@code max-age} at the end of the last successful run (count query, deferred ones included, not capped by the
+ *       batch size): the backlog left to lookups or to a human;</li>
  *   <li>{@value #LAST_SUCCESS} ({@code payment_reconciliation_last_success_seconds}), gauge, epoch second of the end
  *       of the last successful run, 0 before the first one: alert when it stops moving.</li>
  * </ul>
@@ -40,6 +45,7 @@ public class ReconciliationScheduler {
     public static final String RUNS = "payment.reconciliation.runs";
     public static final String OUTCOMES = "payment.reconciliation.outcomes";
     public static final String MANUAL_REVIEW = "payment.reconciliation.manual.review.payments";
+    public static final String STALE = "payment.reconciliation.stale.payments";
     public static final String LAST_SUCCESS = "payment.reconciliation.last.success";
 
     private final ReconcilePaymentsUseCase reconciliation;
@@ -47,17 +53,22 @@ public class ReconciliationScheduler {
     private final MeterRegistry registry;
     private final Clock clock;
     private final AtomicLong manualReview = new AtomicLong();
+    private final AtomicLong stale = new AtomicLong();
     private final AtomicLong lastSuccessEpochSecond = new AtomicLong();
 
     public ReconciliationScheduler(ReconcilePaymentsUseCase reconciliation, ReconciliationProperties properties,
                                    MeterRegistry registry, Clock clock) {
         this.reconciliation = reconciliation;
         // Validated once at startup: a bad threshold fails the boot, not every run.
-        this.command = new ReconcileCommand(properties.minAge(), properties.maxAge(), properties.batchSize());
+        this.command = new ReconcileCommand(properties.minAge(), properties.maxAge(), properties.batchSize(),
+                properties.lookupRetryBackoff(), properties.manualReviewBackoff());
         this.registry = registry;
         this.clock = clock;
         Gauge.builder(MANUAL_REVIEW, manualReview, AtomicLong::get)
                 .description("Payments reported for manual review by the last reconciliation run")
+                .register(registry);
+        Gauge.builder(STALE, stale, AtomicLong::get)
+                .description("Unresolved payments past max-age at the end of the last successful reconciliation run")
                 .register(registry);
         Gauge.builder(LAST_SUCCESS, lastSuccessEpochSecond, AtomicLong::get)
                 .description("End of the last successful reconciliation run, epoch seconds")
@@ -74,11 +85,15 @@ public class ReconciliationScheduler {
             report = reconciliation.reconcile(command);
         } catch (RuntimeException e) {
             sample.stop(runTimer("error"));
-            throw e; // logged by the scheduler; the next run is still scheduled
+            // Class name only: a JDBC / Hibernate message may quote SQL parameters. Rethrown so the scheduler sees a
+            // failed run (the next run is still scheduled); note its default error handler logs the exception too.
+            log.error("Reconciliation run failed: {}", e.getClass().getSimpleName());
+            throw e;
         }
         sample.stop(runTimer("success"));
         lastSuccessEpochSecond.set(clock.instant().getEpochSecond());
         manualReview.set(report.count(Resolution.MANUAL_REVIEW));
+        stale.set(report.stalePayments());
         for (Outcome outcome : report.outcomes()) {
             Counter.builder(OUTCOMES)
                     .description("Payments handled by the reconciliation job, by resolution")

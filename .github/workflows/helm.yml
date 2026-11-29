@@ -79,7 +79,8 @@ jobs:
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET | $kc
           # Monitoring resources (off by default): PodMonitor / PrometheusRule have no schema here, the dashboard
           # ConfigMap is checked, and the dashboard must stay valid JSON.
-          mon=(--set monitoring.podMonitor.enabled=true --set monitoring.prometheusRule.enabled=true --set monitoring.grafanaDashboard.enabled=true)
+          mon=(--set monitoring.podMonitor.enabled=true --set monitoring.prometheusRule.enabled=true --set monitoring.grafanaDashboard.enabled=true
+               --set 'networkPolicy.ingress.monitoringNamespaces[0]=monitoring')
           helm template payment-app "$CHART" -n payment "${mon[@]}" | $kc
           jq empty "$CHART/files/payment-dashboard.json"
 
@@ -144,6 +145,11 @@ jobs:
           refuse "app using the External Secrets identity" "must differ" "${prod[@]}" $PROD_SET --set secrets.externalSecrets.workloadIdentity.clientId=00000000-0000-0000-0000-000000000001
           refuse "External Secrets without an identity" "requires secrets.externalSecrets.workloadIdentity.clientId" "${dev[@]}" --set secrets.externalSecrets.workloadIdentity.clientId=
           refuse "External Secrets on the app ServiceAccount" "ServiceAccount dedicated to External Secrets" "${prod[@]}" $PROD_SET --set secrets.externalSecrets.serviceAccountName=payment-app
+          # Monitoring: no silent alerting (PCI DSS 10.7.2), no arbitrary sidecar label.
+          refuse "PodMonitor behind a NetworkPolicy closed to Prometheus" "requires networkPolicy.ingress.monitoringNamespaces" --set monitoring.podMonitor.enabled=true
+          refuse "alert rules without the PodMonitor" "monitoring.prometheusRule.enabled requires monitoring.podMonitor.enabled" --set monitoring.prometheusRule.enabled=true
+          refuse "dashboard label of another sidecar" 'grafanaDashboard.label: "grafana_datasource" rejected' --set monitoring.grafanaDashboard.enabled=true --set monitoring.grafanaDashboard.label=grafana_datasource
+          refuse "removed dashboard namespace" "grafanaDashboard.namespace was removed" --set monitoring.grafanaDashboard.namespace=grafana
 
       - name: prod render regressions (no secret in env vars, no DDL credentials in the app, FQDN egress)
         run: |

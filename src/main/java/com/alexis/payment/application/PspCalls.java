@@ -133,8 +133,16 @@ final class PspCalls {
         }
     }
 
-    /** Contract a payment was authorized with: follow-ups must go to the same PSP. */
+    /**
+     * Contract a payment was authorized with: follow-ups, retries and lookups must go to the same PSP account. The
+     * account stored with the payment wins over the merchant's current contract (a corrected or migrated account ref
+     * would make a lookup answer NotFound for an operation that exists on the old account); the current contract is
+     * only a fallback for payments stored before the account was recorded.
+     */
     PspContract contractOf(PaymentTransaction payment) {
+        if (payment.pspMerchantAccountRef() != null) {
+            return new PspContract(payment.merchantId(), payment.pspCode(), payment.pspMerchantAccountRef());
+        }
         return contracts.findContract(payment.merchantId(), payment.pspCode())
                 .orElseThrow(() -> new NoPspContractException(payment.merchantId()));
     }

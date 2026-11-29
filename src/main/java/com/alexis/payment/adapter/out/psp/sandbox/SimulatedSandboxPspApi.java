@@ -11,7 +11,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>token {@code tok_sandbox_unavailable} -> technical error (outcome unknown)</li>
  *   <li>anything else -> approved</li>
  * </ul>
- * Like a real PSP it de-duplicates on the idempotency key: the same key always returns the first result.
+ * Like a real PSP it de-duplicates on the idempotency key within a merchant account: the same account + key always
+ * returns the first result, and an account never sees another account's operations.
  * {@link #loseResponses(boolean)} simulates a timeout AFTER the PSP processed the call (outcome unknown to us).
  * {@link #findOperation} answers from the same records, kept forever (a real PSP keeps its payments, not its
  * idempotency cache).
@@ -21,7 +22,8 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
     public static final String DECLINE_TOKEN = "tok_sandbox_decline";
     public static final String UNAVAILABLE_TOKEN = "tok_sandbox_unavailable";
 
-    private final Map<String, SandboxResult> responsesByIdempotencyKey = new ConcurrentHashMap<>();
+    /** Keyed by {@link #operationKey}: merchant account + idempotency key. */
+    private final Map<String, SandboxResult> responsesByOperation = new ConcurrentHashMap<>();
     private final Map<String, Long> refundedMinorByAuthorization = new ConcurrentHashMap<>();
     private volatile boolean losingResponses;
 
@@ -30,7 +32,8 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
         if (UNAVAILABLE_TOKEN.equals(call.paymentMethodToken())) {
             return new SandboxResult("error", null, "upstream_timeout"); // not memoized: outcome unknown
         }
-        return answer(responsesByIdempotencyKey.computeIfAbsent(call.idempotencyKey(), k ->
+        String operation = operationKey(call.merchantAccount(), call.idempotencyKey());
+        return answer(responsesByOperation.computeIfAbsent(operation, k ->
                 DECLINE_TOKEN.equals(call.paymentMethodToken())
                         ? new SandboxResult("refused", null, "card_declined")
                         : approved("auth")));
@@ -39,18 +42,20 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
     @Override
     public SandboxResult capture(String merchantAccount, String authorizationId, long amountMinor, String currency,
                                  String idempotencyKey) {
-        return answer(responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> approved("cap")));
+        return answer(responsesByOperation.computeIfAbsent(operationKey(merchantAccount, idempotencyKey),
+                k -> approved("cap")));
     }
 
     @Override
     public SandboxResult cancel(String merchantAccount, String authorizationId, String idempotencyKey) {
-        return answer(responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> approved("cnl")));
+        return answer(responsesByOperation.computeIfAbsent(operationKey(merchantAccount, idempotencyKey),
+                k -> approved("cnl")));
     }
 
     @Override
     public SandboxResult refund(String merchantAccount, String authorizationId, long amountMinor, String currency,
                                 String idempotencyKey) {
-        return answer(responsesByIdempotencyKey.computeIfAbsent(idempotencyKey, k -> {
+        return answer(responsesByOperation.computeIfAbsent(operationKey(merchantAccount, idempotencyKey), k -> {
             refundedMinorByAuthorization.merge(authorizationId, amountMinor, Long::sum);
             return approved("ref");
         }));
@@ -58,7 +63,7 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
 
     @Override
     public SandboxResult findOperation(String merchantAccount, String idempotencyKey) {
-        SandboxResult processed = responsesByIdempotencyKey.get(idempotencyKey);
+        SandboxResult processed = responsesByOperation.get(operationKey(merchantAccount, idempotencyKey));
         return answer(processed != null ? processed : new SandboxResult("not_found", null, null));
     }
 
@@ -77,6 +82,10 @@ public class SimulatedSandboxPspApi implements SandboxPspApi {
 
     private SandboxResult answer(SandboxResult processed) {
         return losingResponses ? new SandboxResult("error", null, "response_lost") : processed;
+    }
+
+    private static String operationKey(String merchantAccount, String idempotencyKey) {
+        return merchantAccount + "|" + idempotencyKey;
     }
 
     private static SandboxResult approved(String prefix) {

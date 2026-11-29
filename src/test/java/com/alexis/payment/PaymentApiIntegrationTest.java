@@ -11,9 +11,13 @@ import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.Outcome;
 import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.ReconcileCommand;
 import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase.Resolution;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureRestTestClient;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.context.ApplicationContext;
 import org.springframework.http.HttpHeaders;
@@ -29,6 +33,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import tools.jackson.databind.JsonNode;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -50,6 +58,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The reconciliation scheduler is disabled here; its trigger is covered by {@code ReconciliationSchedulerTest}.
  */
 @Testcontainers
+@ExtendWith(OutputCaptureExtension.class)
 @ActiveProfiles("local")
 @AutoConfigureRestTestClient
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
@@ -82,6 +91,8 @@ class PaymentApiIntegrationTest {
     ReconcilePaymentsUseCase reconciliation;
     @Autowired
     ApplicationContext context;
+    @LocalManagementPort
+    int managementPort;
 
     @Test
     void full_lifecycle_authorize_capture_partial_refunds() {
@@ -226,6 +237,28 @@ class PaymentApiIntegrationTest {
     }
 
     @Test
+    void rejected_api_keys_are_logged_without_the_key_and_counted_with_uri_unknown(CapturedOutput output)
+            throws Exception {
+        String wrongKey = "wrong-key-" + UUID.randomUUID();
+        assertThat(merchant(wrongKey, "/" + UUID.randomUUID() + "/capture", null, Map.of()).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+
+        assertThat(output.getOut()).contains("API request rejected: 401 POST /api/v1/merchant/payments/")
+                .contains("(invalid_api_key)").doesNotContain(wrongKey);
+
+        String scrape = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
+                        URI.create("http://localhost:" + managementPort + "/actuator/prometheus")).build(),
+                HttpResponse.BodyHandlers.ofString()).body();
+        List<String> unauthorized = scrape.lines()
+                .filter(l -> l.startsWith("http_server_requests_seconds_count{") && l.contains("status=\"401\""))
+                .toList();
+        assertThat(unauthorized).as("rejected before any handler: no route template").isNotEmpty()
+                .allSatisfy(l -> assertThat(l).contains("uri=\"UNKNOWN\""));
+        assertThat(http.get().uri("/actuator/health").exchange().returnResult(String.class).getStatus().value())
+                .as("actuator only on the management port").isEqualTo(404);
+    }
+
+    @Test
     void raw_card_number_is_refused_at_the_door() {
         ResponseEntity<JsonNode> response = authorize(newKey(), 10_00, "4111111111111111");
 
@@ -326,6 +359,76 @@ class PaymentApiIntegrationTest {
         assertThat(reconcileOnce(id)).as("resolved for good").isEmpty();
     }
 
+    @Test
+    void a_lookup_on_the_stored_psp_account_survives_a_corrected_contract() {
+        ResponseEntity<JsonNode> auth = authorize(newKey(), 10_00, "tok_visa_4242");
+        String id = auth.getBody().get("payment_id").asString();
+        String authorizationRef = auth.getBody().get("psp_reference").asString();
+        merchant(MERCHANT_KEY, "/" + id + "/capture", null, Map.of());
+        String refundKey = newKey();
+        sandboxPsp.loseResponses(true); // refunded by the PSP, answer lost
+        try {
+            merchant(MERCHANT_KEY, "/" + id + "/refund", refundKey, Map.of("amount_minor", 4_00));
+        } finally {
+            sandboxPsp.loseResponses(false);
+        }
+        assertThat(jdbc.queryForObject("select psp_merchant_account_ref from payment_transaction where id = ?::uuid",
+                String.class, id)).isEqualTo("sandbox-acct-demo");
+        String pspKey = id + ":refund:" + refundKey;
+        // Past max-age (lookup only), and the merchant's contract now names another account.
+        jdbc.update("update payment_transaction set updated_at = updated_at - interval '2 days', "
+                + "pending_op_started_at = pending_op_started_at - interval '2 days' where id = ?::uuid", id);
+        int corrected = jdbc.update("update psp_contract set merchant_account_ref = 'sandbox-acct-corrected' "
+                + "where merchant_id = 'merchant-demo' and psp_code = 'SANDBOX'");
+        assertThat(corrected).isEqualTo(1);
+        try {
+            assertThat(sandboxPsp.findOperation("sandbox-acct-corrected", pspKey).status())
+                    .as("the PSP does not know this refund on the corrected account").isEqualTo("not_found");
+
+            assertThat(reconcileOnce(id)).extracting(Outcome::resolution).as("found on the account it was sent on")
+                    .containsExactly(Resolution.APPROVED);
+        } finally {
+            jdbc.update("update psp_contract set merchant_account_ref = 'sandbox-acct-demo' "
+                    + "where merchant_id = 'merchant-demo' and psp_code = 'SANDBOX'");
+        }
+        assertThat(jdbc.queryForObject("select refunded_minor from payment_transaction where id = ?::uuid",
+                Long.class, id)).isEqualTo(4_00);
+        assertThat(sandboxPsp.refundedMinor(authorizationRef)).as("never released and paid back twice")
+                .isEqualTo(4_00);
+    }
+
+    @Test
+    void a_fruitless_lookup_defers_the_payment_without_touching_its_version() {
+        String key = newKey();
+        assertThat(authorize(key, 10_00, SimulatedSandboxPspApi.UNAVAILABLE_TOKEN).getStatusCode())
+                .isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        String id = jdbc.queryForObject("select id::text from payment_transaction where idempotency_key = ?",
+                String.class, key);
+        jdbc.update("update payment_transaction set created_at = created_at - interval '2 days', "
+                + "updated_at = updated_at - interval '2 days' where id = ?::uuid", id);
+        Map<String, Object> before = jdbc.queryForMap(
+                "select version, updated_at from payment_transaction where id = ?::uuid", id);
+
+        sandboxPsp.loseResponses(true); // the status lookup itself fails
+        List<Outcome> first;
+        try {
+            first = reconcileOnce(id);
+        } finally {
+            sandboxPsp.loseResponses(false);
+        }
+
+        assertThat(first).extracting(Outcome::resolution).containsExactly(Resolution.UNAVAILABLE);
+        Map<String, Object> after = jdbc.queryForMap("select version, updated_at, "
+                + "next_lookup_at > now() + interval '4 minutes' as deferred from payment_transaction "
+                + "where id = ?::uuid", id);
+        assertThat(after).containsEntry("version", before.get("version"))
+                .containsEntry("updated_at", before.get("updated_at")).containsEntry("deferred", true);
+        assertThat(reconcileOnce(id)).as("not due yet").isEmpty();
+
+        jdbc.update("update payment_transaction set next_lookup_at = now() - interval '1 second' where id = ?::uuid", id);
+        assertThat(reconcileOnce(id)).extracting(Outcome::resolution).containsExactly(Resolution.EXPIRED);
+    }
+
     /** Moves updated_at back, as if the payment had been left alone for an hour. */
     private void ageUnresolvedPayment(String id) {
         jdbc.update("update payment_transaction set updated_at = updated_at - interval '1 hour' where id = ?::uuid", id);
@@ -334,7 +437,8 @@ class PaymentApiIntegrationTest {
     /** One run of the job with the application.yml thresholds; other tests' rows are ignored. */
     private List<Outcome> reconcileOnce(String id) {
         PaymentId paymentId = new PaymentId(UUID.fromString(id));
-        return reconciliation.reconcile(new ReconcileCommand(Duration.ofMinutes(5), Duration.ofHours(24), 100))
+        return reconciliation.reconcile(new ReconcileCommand(Duration.ofMinutes(5), Duration.ofHours(24), 100,
+                        Duration.ofMinutes(5), Duration.ofHours(1)))
                 .outcomes().stream().filter(o -> o.paymentId().equals(paymentId)).toList();
     }
 

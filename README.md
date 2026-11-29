@@ -145,15 +145,15 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 | `PaymentTransactionTest` | state machine, amounts, partial capture/refund, one pending follow-up at a time, reconciliation expiry, PAN guard |
 | `AesGcmPayloadCipherTest` | round trip, fresh IV, tamper detection, AAD binding, key rotation |
 | `PaymentServiceTest` | idempotent replay, key reuse conflict, PSP timeout + resumed retry, concurrent follow-up refused before the PSP, lost insert race, optimistic lock |
-| `ReconciliationServiceTest` | reconciliation job: approved / declined / still unavailable, concurrent update skipped, too recent ignored, batch order; too old: PSP status lookup (found, not found → expired, unavailable, unsupported → manual review) |
-| `MeteredPspAdapterTest`, `ReconciliationSchedulerTest` | metric names as Prometheus scrapes them, tags (no payment id, no PSP reason), amounts counted only when approved, manual-review gauge of the last run |
+| `ReconciliationServiceTest` | reconciliation job: approved / declined / still unavailable, concurrent update skipped, too recent ignored, batch order; too old: PSP status lookup (found, not found → expired, unavailable, unsupported → manual review), fruitless lookups deferred so they cannot starve newer payments, lookups and follow-ups on the PSP account stored with the payment |
+| `MeteredPspAdapterTest`, `ReconciliationSchedulerTest` | metric names as Prometheus scrapes them, tags (no payment id, no PSP reason), amounts counted only when approved, manual-review gauge of the last run, stale backlog gauge, failed run logged by exception class only |
 | `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit) |
 | `MigrateOnlyApplicationTest`, `AzureEntraAuthenticationTest` | migrate-only mode used by the Helm migration Job; passwordless (Entra token) login to PostgreSQL |
-| `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, old never-processed authorization expired, channel isolation, **raw DB row contains no customer data** |
+| `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, old never-processed authorization expired, lookup on the stored PSP account after a contract correction, lookup deferral without version bump, rejected API keys logged without the key (`uri="UNKNOWN"` metric), actuator only on the management port, channel isolation, **raw DB row contains no customer data** |
 
 ## Observability
 
-`/actuator/prometheus` (port 8081 in the Helm chart). Business metrics are recorded in the adapters, so the domain
+`/actuator/prometheus` on the management port 8081 (`management.server.port`, never the API port 8080). Business metrics are recorded in the adapters, so the domain
 and the application stay free of Micrometer. Labels are bounded sets only: never a payment id, a merchant, a PSP
 reference or a PSP reason code.
 
@@ -163,13 +163,15 @@ reference or a PSP reason code.
 | `payment_psp_approved_amount_minor_total` | `psp`, `operation`, `currency` | `MeteredPspAdapter` (approvals seen, replays included: `payment_operation` stays the accounting record) |
 | `payment_reconciliation_runs_seconds` | `result` (success, error) | `ReconciliationScheduler` |
 | `payment_reconciliation_outcomes_total` | `operation`, `resolution` | `ReconciliationScheduler` |
-| `payment_reconciliation_manual_review_payments` (gauge, last run) | | `ReconciliationScheduler` |
+| `payment_reconciliation_manual_review_payments` (gauge, last run only: capped by the batch size, each payment reported once per `manual-review-backoff`) | | `ReconciliationScheduler` |
+| `payment_reconciliation_stale_payments` (gauge, backlog) | | `ReconciliationScheduler` (count of every unresolved payment past `max-age`, deferred ones included) |
 | `payment_reconciliation_last_success_seconds` (gauge, epoch s) | | `ReconciliationScheduler` |
-| `http_server_requests_seconds` (histogram) | Spring MVC defaults | Spring Boot |
+| `http_server_requests_seconds` (histogram) | Spring MVC defaults (requests rejected by the API-key filter: `uri="UNKNOWN"`) | Spring Boot |
 
-Alert rules: [`files/payment-alerts.rules.yml`](./deploy/helm/payment-app/files/payment-alerts.rules.yml) (PSP
-unknown-outcome ratio, PSP p95, undecryptable payloads, decline ratio, job stalled, manual review, job errors,
-expired operations, API 5xx). Dashboard: [`files/payment-dashboard.json`](./deploy/helm/payment-app/files/payment-dashboard.json).
+Alert rules: [`files/payment-alerts.rules.yml`](./deploy/helm/payment-app/files/payment-alerts.rules.yml) (metrics
+absent / scrape failing, reconciliation gauge absent, PSP unknown-outcome ratio, PSP p95, undecryptable payloads,
+decline ratio, lookup not-found ratio, job stalled, manual review, stale backlog, job errors, expired operations
+(refunds critical), API 5xx, 401 / 403 bursts). Dashboard: [`files/payment-dashboard.json`](./deploy/helm/payment-app/files/payment-dashboard.json).
 Both are deployed by the chart as a `PrometheusRule` and a Grafana sidecar ConfigMap, with a `PodMonitor`
 (`monitoring.*`, off by default: they need the Prometheus Operator CRDs).
 
