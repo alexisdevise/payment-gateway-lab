@@ -119,6 +119,23 @@ consumers: []
 management:
   port: 8081
 
+# Prometheus Operator / Grafana resources (templates/monitoring.yaml), all off: they need the CRDs
+# monitoring.coreos.com/v1 (kube-prometheus-stack). Metrics and alerts: files/payment-alerts.rules.yml.
+monitoring:
+  # Extra labels on the PodMonitor and the PrometheusRule (e.g. release: kube-prometheus-stack, for its selectors).
+  labels: {}
+  podMonitor:
+    # Also list the Prometheus namespace in networkPolicy.ingress.monitoringNamespaces.
+    enabled: false
+    interval: 30s
+  prometheusRule:
+    enabled: false
+  grafanaDashboard:
+    enabled: false
+    # Label watched by the Grafana dashboard sidecar (kube-prometheus-stack default) and its namespace ("" = release).
+    label: grafana_dashboard
+    namespace: ""
+
 postgres:
   # How the APP authenticates to Postgres (the migration Job keeps the payment_migrator password):
   # - password: DB_USER / DB_PASSWORD files (local: .env; Azure: Key Vault);

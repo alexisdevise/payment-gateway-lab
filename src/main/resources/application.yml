@@ -39,6 +39,9 @@ management:
   metrics:
     tags:
       application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true   # API p95 in the dashboard; payment.psp.requests sets its own (MeteredPspAdapter)
 
 # Secrets have NO default here: the app fails fast if they are not injected (K8s Secret / env vars).
 # For local runs use the "local" profile (application-local.yml, dev-only values).

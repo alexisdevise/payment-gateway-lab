@@ -50,7 +50,7 @@ public class SandboxPspConnector implements PspConnector {
             // as a safety net: any failure before the PSP call must decline the payment, not leave it INITIATED. Only
             // the class name is logged: exception messages (Jackson's in particular) may quote payload content.
             log.warn("Consumer payload rejected for payment {}: {}", request.paymentId(), e.getClass().getSimpleName());
-            return new PspResponse.Declined("invalid_consumer_payload");
+            return new PspResponse.Declined(INVALID_CONSUMER_PAYLOAD);
         }
         return toResponse(api.authorize(call));
     }

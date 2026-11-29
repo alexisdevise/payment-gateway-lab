@@ -1,0 +1,97 @@
+# Alert rules of payment-gateway-lab, in plain Prometheus rule-file format (promtool check rules <this file>).
+# Rendered as the spec of a PrometheusRule by templates/prometheusrule.yaml (monitoring.prometheusRule.enabled).
+# Metrics: MeteredPspAdapter (payment_psp_*), ReconciliationScheduler (payment_reconciliation_*), Spring MVC
+# (http_server_requests_*). Labels carry no payment id, merchant or amount of a single payment.
+groups:
+  - name: payment-psp
+    rules:
+      - alert: PaymentPspUnavailableRatioHigh
+        # Outcome unknown at the PSP: payments stay INITIATED / claimed until a retry or the reconciliation job.
+        expr: |
+          sum by (psp) (rate(payment_psp_requests_seconds_count{operation!="lookup", outcome=~"unavailable|error"}[5m]))
+            / sum by (psp) (rate(payment_psp_requests_seconds_count{operation!="lookup"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PSP {{ $labels.psp }}: {{ $value | humanizePercentage }} of calls with an unknown outcome"
+          description: "Timeouts, 5xx or connector errors. Check the PSP status page and the egress (FQDN policy)."
+      - alert: PaymentPspLatencyHigh
+        expr: |
+          histogram_quantile(0.95, sum by (psp, operation, le) (
+            rate(payment_psp_requests_seconds_bucket{operation!="lookup"}[5m]))) > 2
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PSP {{ $labels.psp }} {{ $labels.operation }}: p95 latency {{ $value | humanizeDuration }}"
+          description: "Must stay well below payment.reconciliation.min-age (default 5 min) and the client timeouts."
+      - alert: PaymentConsumerPayloadRejected
+        # Declined by our own connector before the PSP: unknown or removed AES key, tampered or invalid payload.
+        expr: sum by (psp) (increase(payment_psp_requests_seconds_count{outcome="invalid_payload"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanize }} authorizations rejected for an undecryptable consumer payload"
+          description: "Usually a key rotation problem: a consumer encrypts with a key id not configured here (ADR-0002)."
+      - alert: PaymentAuthorizationDeclineRatioHigh
+        expr: |
+          sum by (psp) (rate(payment_psp_requests_seconds_count{operation="authorize", outcome="declined"}[15m]))
+            / sum by (psp) (rate(payment_psp_requests_seconds_count{operation="authorize"}[15m])) > 0.3
+          and sum by (psp) (increase(payment_psp_requests_seconds_count{operation="authorize"}[15m])) > 20
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PSP {{ $labels.psp }}: {{ $value | humanizePercentage }} of authorizations declined"
+          description: "Fraud wave, wrong merchant account mapping or a PSP-side incident."
+
+  - name: payment-reconciliation
+    rules:
+      - alert: PaymentReconciliationStalled
+        # max over replicas: one healthy replica is enough. The gauge is 0 until the first successful run (so a job
+        # that never succeeds fires too) and absent when payment.reconciliation.enabled=false (no scheduler bean).
+        expr: time() - max(payment_reconciliation_last_success_seconds) > 600
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No successful reconciliation run for {{ $value | humanizeDuration }}"
+          description: "Unresolved payments are no longer replayed. Check the job logs (database, PSP) and payment.reconciliation.enabled."
+      - alert: PaymentReconciliationManualReview
+        # Too old to replay and the PSP has no status lookup: a human must check the PSP back office (ADR-0004).
+        expr: max(payment_reconciliation_manual_review_payments) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanize }} payments wait for a manual review"
+          description: "Their ids are in the WARN logs of ReconciliationScheduler ('needs manual review')."
+      - alert: PaymentReconciliationErrors
+        expr: sum(increase(payment_reconciliation_outcomes_total{resolution="ERROR"}[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Reconciliation failed on {{ $value | humanize }} payments in 30 min"
+          description: "Missing PSP contract or a bug; the exception class is in the WARN logs."
+      - alert: PaymentReconciliationExpired
+        # Normal but rare: an operation the PSP never processed was given up (reconciliation_timeout).
+        expr: sum by (operation) (increase(payment_reconciliation_outcomes_total{resolution="EXPIRED"}[1h])) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $value | humanize }} {{ $labels.operation }} given up by reconciliation in 1 h"
+          description: "Authorizations FAILED with reconciliation_timeout or follow-ups released: the merchant may retry."
+
+  - name: payment-api
+    rules:
+      - alert: PaymentApiServerErrorRatioHigh
+        expr: |
+          sum(rate(http_server_requests_seconds_count{uri=~"/api/.*", status=~"5.."}[5m]))
+            / sum(rate(http_server_requests_seconds_count{uri=~"/api/.*"}[5m])) > 0.02
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of API requests answer 5xx"
+          description: "503 psp_unavailable included: see PaymentPspUnavailableRatioHigh first."

@@ -146,9 +146,32 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 | `AesGcmPayloadCipherTest` | round trip, fresh IV, tamper detection, AAD binding, key rotation |
 | `PaymentServiceTest` | idempotent replay, key reuse conflict, PSP timeout + resumed retry, concurrent follow-up refused before the PSP, lost insert race, optimistic lock |
 | `ReconciliationServiceTest` | reconciliation job: approved / declined / still unavailable, concurrent update skipped, too recent ignored, batch order; too old: PSP status lookup (found, not found → expired, unavailable, unsupported → manual review) |
+| `MeteredPspAdapterTest`, `ReconciliationSchedulerTest` | metric names as Prometheus scrapes them, tags (no payment id, no PSP reason), amounts counted only when approved, manual-review gauge of the last run |
 | `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit) |
 | `MigrateOnlyApplicationTest`, `AzureEntraAuthenticationTest` | migrate-only mode used by the Helm migration Job; passwordless (Entra token) login to PostgreSQL |
 | `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, old never-processed authorization expired, channel isolation, **raw DB row contains no customer data** |
+
+## Observability
+
+`/actuator/prometheus` (port 8081 in the Helm chart). Business metrics are recorded in the adapters, so the domain
+and the application stay free of Micrometer. Labels are bounded sets only: never a payment id, a merchant, a PSP
+reference or a PSP reason code.
+
+| Metric (Prometheus) | Labels | Recorded by |
+|---|---|---|
+| `payment_psp_requests_seconds` (histogram) | `psp`, `operation` (authorize, capture, void, refund, lookup), `outcome` (approved, declined, invalid_payload, unavailable, error; lookup: found, not_found, unavailable, unsupported) | `MeteredPspAdapter`, decorator of the PSP port |
+| `payment_psp_approved_amount_minor_total` | `psp`, `operation`, `currency` | `MeteredPspAdapter` (approvals seen, replays included: `payment_operation` stays the accounting record) |
+| `payment_reconciliation_runs_seconds` | `result` (success, error) | `ReconciliationScheduler` |
+| `payment_reconciliation_outcomes_total` | `operation`, `resolution` | `ReconciliationScheduler` |
+| `payment_reconciliation_manual_review_payments` (gauge, last run) | | `ReconciliationScheduler` |
+| `payment_reconciliation_last_success_seconds` (gauge, epoch s) | | `ReconciliationScheduler` |
+| `http_server_requests_seconds` (histogram) | Spring MVC defaults | Spring Boot |
+
+Alert rules: [`files/payment-alerts.rules.yml`](./deploy/helm/payment-app/files/payment-alerts.rules.yml) (PSP
+unknown-outcome ratio, PSP p95, undecryptable payloads, decline ratio, job stalled, manual review, job errors,
+expired operations, API 5xx). Dashboard: [`files/payment-dashboard.json`](./deploy/helm/payment-app/files/payment-dashboard.json).
+Both are deployed by the chart as a `PrometheusRule` and a Grafana sidecar ConfigMap, with a `PodMonitor`
+(`monitoring.*`, off by default: they need the Prometheus Operator CRDs).
 
 ## Roadmap
 
@@ -158,7 +181,8 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 - [x] ADRs, `CLAUDE.md`, `AI.md`
 - [x] Multi-stage `Dockerfile`, app service in `docker-compose.yml`
 - [x] Kubernetes manifests on `kind` (Deployment, Service, ConfigMap, Secret, probes, limits)
-- [ ] Observability: Micrometer business metrics, Prometheus, Grafana dashboard, alert rules (logs are already ECS JSON)
+- [x] Observability: Micrometer business metrics, Prometheus alert rules, Grafana dashboard (logs are already ECS
+  JSON), see [Observability](#observability)
 - [x] GitHub Actions: Maven verify, Helm chart checks, Terraform fmt / validate / test / plan / apply, gitleaks history scan
 - [ ] CI image build, push to ACR and deployment
 - [ ] SQL performance: 1M+ rows, merchant reporting queries, index + `EXPLAIN ANALYZE` before/after

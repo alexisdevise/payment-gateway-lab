@@ -3,10 +3,13 @@ package com.alexis.payment.config;
 import com.alexis.payment.adapter.in.scheduling.ReconciliationProperties;
 import com.alexis.payment.adapter.in.scheduling.ReconciliationScheduler;
 import com.alexis.payment.domain.port.in.ReconcilePaymentsUseCase;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.annotation.EnableScheduling;
+
+import java.time.Clock;
 
 /**
  * Scheduling exists only when {@code payment.reconciliation.enabled=true} (application.yml default). A missing
@@ -19,7 +22,8 @@ class ReconciliationSchedulingConfiguration {
 
     @Bean
     ReconciliationScheduler reconciliationScheduler(ReconcilePaymentsUseCase reconciliation,
-                                                    ReconciliationProperties properties) {
-        return new ReconciliationScheduler(reconciliation, properties);
+                                                    ReconciliationProperties properties, MeterRegistry meterRegistry,
+                                                    Clock clock) {
+        return new ReconciliationScheduler(reconciliation, properties, meterRegistry, clock);
     }
 }

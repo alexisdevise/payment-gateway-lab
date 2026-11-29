@@ -129,8 +129,12 @@ operation types and outcomes only, never amounts, tokens, PSP references or payl
 - − Payments whose lookup stays `Unavailable` or `Unsupported` are looked up on every run: with more than
   `batch-size` of them, newer old ones wait (same order as the replay batch).
 
-### Next steps
-- Metrics per resolution (`MANUAL_REVIEW` and `EXPIRED` counts as alerts) with the observability batch.
+### Observability (2026-11-29)
+`ReconciliationScheduler` records `payment_reconciliation_outcomes_total{operation, resolution}`, the run timer, a
+gauge of the payments reported for manual review by the last run (they are reported on every run, a counter would
+grow forever) and the epoch second of the last successful run. Alerts `PaymentReconciliationStalled`,
+`PaymentReconciliationManualReview`, `PaymentReconciliationErrors` and `PaymentReconciliationExpired` in
+`deploy/helm/payment-app/files/payment-alerts.rules.yml`.
 
 ## Rejected
 - `SELECT ... FOR UPDATE` across the PSP call: simplest correctness, worst scalability.

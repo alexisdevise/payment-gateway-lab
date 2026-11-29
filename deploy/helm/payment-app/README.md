@@ -14,6 +14,12 @@ ConfigMap, NetworkPolicy and, on Azure, `SecretStore` + `ExternalSecret` (Key Va
 - **Actuator on port 8081** (`management.port`): probes on that port, Service limited to 8080 (port 8081 optional
   via `service.metricsPort.enabled`), NetworkPolicy opening 8081 only to `networkPolicy.ingress.monitoringNamespaces`.
   Kubelet probes are not subject to NetworkPolicies.
+- **Monitoring** (`monitoring.*`, all off by default, Prometheus Operator CRDs `monitoring.coreos.com/v1`):
+  `PodMonitor` scraping `/actuator/prometheus` on the management port of each pod (list the Prometheus namespace in
+  `networkPolicy.ingress.monitoringNamespaces` too), `PrometheusRule` from `files/payment-alerts.rules.yml`, Grafana
+  dashboard ConfigMap from `files/payment-dashboard.json` (label `monitoring.grafanaDashboard.label`, sidecar
+  default `grafana_dashboard`). `monitoring.labels` adds labels such as `release: kube-prometheus-stack` for the
+  operator's selectors. Metrics are described in the root README (Observability).
 - **Consumers** (`consumers`, not secret) rendered to `/etc/payment/config/consumers.yml`; the SHA-256 of each
   consumer's API key stays a secret file (`apiKeyFile`). Empty = declared by the Spring profile (`local`).
 - **Verified Postgres TLS** (`postgres.tls.caConfigMap`): the `root.crt` ConfigMap is mounted under

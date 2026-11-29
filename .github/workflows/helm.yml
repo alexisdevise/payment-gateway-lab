@@ -77,6 +77,11 @@ jobs:
           helm template payment-app "$CHART" -n payment | $kc
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" | $kc
           helm template payment-app "$CHART" -n payment -f "$CHART/values-azure-dev.yaml" -f "$CHART/values-azure-prod.yaml" $PROD_SET | $kc
+          # Monitoring resources (off by default): PodMonitor / PrometheusRule have no schema here, the dashboard
+          # ConfigMap is checked, and the dashboard must stay valid JSON.
+          mon=(--set monitoring.podMonitor.enabled=true --set monitoring.prometheusRule.enabled=true --set monitoring.grafanaDashboard.enabled=true)
+          helm template payment-app "$CHART" -n payment "${mon[@]}" | $kc
+          jq empty "$CHART/files/payment-dashboard.json"
 
       - name: cluster admission policies | kubeconform
         run: |

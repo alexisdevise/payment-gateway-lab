@@ -3,6 +3,7 @@ package com.alexis.payment.config;
 import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationFilter;
 import com.alexis.payment.adapter.in.web.security.ConsumerProperties;
 import com.alexis.payment.adapter.out.crypto.AesGcmPayloadCipher;
+import com.alexis.payment.adapter.out.psp.MeteredPspAdapter;
 import com.alexis.payment.adapter.out.psp.PspConnector;
 import com.alexis.payment.adapter.out.psp.RoutingPspAdapter;
 import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspConnector;
@@ -12,6 +13,7 @@ import com.alexis.payment.application.ReconciliationService;
 import com.alexis.payment.domain.port.out.PaymentRepositoryPort;
 import com.alexis.payment.domain.port.out.PspAdapterPort;
 import com.alexis.payment.domain.port.out.PspContractPort;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -62,11 +64,14 @@ class PaymentConfiguration {
         return new SandboxPspConnector(cipher, jsonMapper, sandboxPspApi);
     }
 
-    /** Primary: connectors also implement PspAdapterPort, but the application must only see the router. */
+    /**
+     * Primary: connectors also implement PspAdapterPort, but the application must only see the router, wrapped in
+     * the metrics decorator.
+     */
     @Bean
     @Primary
-    PspAdapterPort pspAdapter(List<PspConnector> connectors) {
-        return new RoutingPspAdapter(connectors);
+    PspAdapterPort pspAdapter(List<PspConnector> connectors, MeterRegistry meterRegistry) {
+        return new MeteredPspAdapter(new RoutingPspAdapter(connectors), meterRegistry);
     }
 
     @Bean

@@ -1,0 +1,58 @@
+{{- /*
+Prometheus Operator resources (CRDs monitoring.coreos.com/v1), all off by default:
+- PodMonitor: scrapes /actuator/prometheus on the management port of each pod (no Service port needed). The
+  Prometheus namespace must also be listed in networkPolicy.ingress.monitoringNamespaces;
+- PrometheusRule: files/payment-alerts.rules.yml;
+- Grafana dashboard ConfigMap: files/payment-dashboard.json, picked up by the Grafana sidecar through its label.
+*/ -}}
+{{- with .Values.monitoring }}
+{{- if .podMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: payment-app
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "payment-app.selectorLabels" $ | nindent 6 }}
+  podMetricsEndpoints:
+    - port: management
+      path: /actuator/prometheus
+      interval: {{ .podMonitor.interval }}
+{{- end }}
+{{- if .prometheusRule.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: payment-app
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- $.Files.Get "files/payment-alerts.rules.yml" | nindent 2 }}
+{{- end }}
+{{- if .grafanaDashboard.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payment-app-dashboard
+  namespace: {{ .grafanaDashboard.namespace | default $.Release.Namespace }}
+  labels:
+    {{- include "payment-app.labels" $ | nindent 4 }}
+    {{ .grafanaDashboard.label }}: "1"
+data:
+  payment-dashboard.json: |-
+    {{- $.Files.Get "files/payment-dashboard.json" | nindent 4 }}
+{{- end }}
+{{- end }}
