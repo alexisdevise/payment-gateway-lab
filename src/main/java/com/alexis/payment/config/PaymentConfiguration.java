@@ -6,6 +6,9 @@ import com.alexis.payment.adapter.out.crypto.AesGcmPayloadCipher;
 import com.alexis.payment.adapter.out.psp.MeteredPspAdapter;
 import com.alexis.payment.adapter.out.psp.PspConnector;
 import com.alexis.payment.adapter.out.psp.RoutingPspAdapter;
+import com.alexis.payment.adapter.out.psp.acquirerb.AcquirerBHttpClient;
+import com.alexis.payment.adapter.out.psp.acquirerb.AcquirerBProperties;
+import com.alexis.payment.adapter.out.psp.acquirerb.AcquirerBPspConnector;
 import com.alexis.payment.adapter.out.psp.resilience.PspResilienceProperties;
 import com.alexis.payment.adapter.out.psp.resilience.ResilientPspAdapter;
 import com.alexis.payment.adapter.in.scheduling.ReconciliationProperties;
@@ -28,6 +31,7 @@ import org.springframework.context.annotation.Primary;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Clock;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -88,6 +92,33 @@ class PaymentConfiguration {
     SandboxPspConnector sandboxPspConnector(AesGcmPayloadCipher cipher, JsonMapper jsonMapper,
                                             SandboxPspProperties sandbox, SandboxPspApi sandboxPspApi) {
         return new SandboxPspConnector(cipher, jsonMapper, sandboxPspApi);
+    }
+
+    /**
+     * {@code payment.psp.acquirer-b.enabled=true} (default false): the second acquirer over HTTP. Same startup checks as
+     * the sandbox in http mode (call timeout vs reconciliation min-age, signing secret file). Closed on shutdown
+     * (inferred close()).
+     */
+    @Bean
+    @ConditionalOnProperty(name = "payment.psp.acquirer-b.enabled", havingValue = "true")
+    AcquirerBHttpClient acquirerBHttpClient(AcquirerBProperties acquirerB, ReconciliationProperties reconciliation,
+                                            Clock clock) {
+        acquirerB.requireCallTimeoutWellBelow(reconciliation.minAge());
+        byte[] secret = acquirerB.readSigningSecret();
+        try {
+            return new AcquirerBHttpClient(acquirerB.baseUrl(), acquirerB.connectTimeout(), acquirerB.readTimeout(),
+                    secret, clock);
+        } finally {
+            Arrays.fill(secret, (byte) 0); // copied into the SecretKeySpec: best effort, no second copy in heap
+        }
+    }
+
+    /** Registered as one more {@link PspConnector}: routing, circuit breaker, bulkhead and metrics pick it up. */
+    @Bean
+    @ConditionalOnProperty(name = "payment.psp.acquirer-b.enabled", havingValue = "true")
+    AcquirerBPspConnector acquirerBPspConnector(AesGcmPayloadCipher cipher, JsonMapper jsonMapper,
+                                                AcquirerBHttpClient acquirerBHttpClient) {
+        return new AcquirerBPspConnector(cipher, jsonMapper, acquirerBHttpClient);
     }
 
     /**

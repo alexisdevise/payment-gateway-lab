@@ -50,7 +50,7 @@ com.alexis.payment
 │   ├── in/web      REST controllers per channel, API-key filter, RFC 7807 errors
 │   └── out
 │       ├── persistence   JPA entities + adapter (Flyway owns the schema)
-│       ├── psp           RoutingPspAdapter + one connector per PSP (Sandbox: simulated in-process, or HTTP)
+│       ├── psp           RoutingPspAdapter + one connector per PSP (Sandbox: simulated or HTTP; acquirer_b: HTTP)
 │       └── crypto        AES-256-GCM key ring
 └── config          composition root
 ```
@@ -128,9 +128,24 @@ Sandbox PSP behaviour: token `tok_sandbox_decline` → `FAILED / card_declined`;
   environment variable, and is never logged.
 - Mapping: 2xx approved / refused as before; lookup 404 with `{"status":"not_found"}` → not found (a bare 404
   proves nothing); 5xx, 429, timeouts (a body stalling after the headers included), connection errors, unreadable
-  bodies, a `psp_reference` outside `[A-Za-z0-9_.:-]{1,128}` and other 3xx / 4xx → `Unavailable`
+  bodies, a `psp_reference` outside `[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}` and other 3xx / 4xx → `Unavailable`
   (outcome unknown, same PSP key replayed later; a 4xx is logged at WARN with its HTTP status only, never a
   decline). Logs never carry a body, a header value or a URI.
+
+**Second connector, `acquirer_b`** (`payment.psp.acquirer-b.*`, `AcquirerBProperties`, `enabled: false` by
+default; [ADR-0007](./docs/adr/0007-second-psp-connector.md)): a fictional acquirer built to differ from the sandbox
+(separate payment intent with manual capture, `{"value","currency"}` amounts, HMAC-SHA256 request signature from a
+secret file, asynchronous `received` refunds, numeric refusal codes, lookup by merchant reference). Wire format and
+signature in `AcquirerBHttpClient`'s javadoc. A merchant is routed there by a `psp_contract` row with
+`psp_code = acquirer_b`. With the connector disabled, that merchant gets `500 internal_error` (authorization left
+`INITIATED`, reported as `ERROR` by each reconciliation run) and is never routed to another PSP: remove or deactivate
+the contract before disabling the connector.
+Same transport rules as the sandbox (https, timeouts vs `min-age`, no proxy, no redirect, body cap, no body in
+logs). `received` → `503` and the claim stays until the client retry or the reconciliation job resolves it;
+circuit breaker, bulkhead and metrics apply per PSP automatically (`psp="acquirer_b"`). The signature covers the
+`Idempotency-Key`; lookup answers about another payment, operation type or key are rejected (unavailable, never
+found / not found). Application unchanged; in the domain only the `PspReference` allow-list was tightened (first
+character a letter or digit).
 
 **Resilience per PSP** (`payment.psp.resilience.*`, `PspResilienceProperties`, validated at startup;
 `ResilientPspAdapter`, [ADR-0004](./docs/adr/0004-psp-call-outside-transaction.md)): one count-based circuit breaker
@@ -175,9 +190,11 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 | `ReconciliationServiceTest` | reconciliation job: approved / declined / still unavailable (deferred, so poisoned payments cannot head every batch), concurrent update skipped, too recent ignored, batch order; too old: PSP status lookup (found, not found → expired, unavailable, unsupported → manual review), fruitless lookups deferred so they cannot starve newer payments, lookups and follow-ups on the PSP account stored with the payment |
 | `MeteredPspAdapterTest`, `ReconciliationSchedulerTest` | metric names as Prometheus scrapes them, tags (no payment id, no PSP reason), amounts counted only when approved, manual-review gauge of the last run, stale backlog gauge, failed run logged by exception class only |
 | `HttpSandboxPspApiTest`, `SandboxPspPropertiesTest` | HTTP transport against a JDK `HttpServer` stub: approved / refused for the four operations, `Idempotency-Key` and API key headers, shopper data only in the authorization body, lookup found / scoped not found / bare 404 and 5xx → unavailable, 5xx / 429 / timeouts / connection refused → `Unavailable` flagged `pspFault` (counted by the circuit breaker), 4xx / redirects / malformed or pending body / client-side error → `Unavailable` without it, read timeout after the PSP processed the call then replay with the same key → memoized answer (refunded once), logs without body, PII or API key; startup validation (https, timeouts vs `min-age`, key file) |
+| `AcquirerBPspConnectorTest`, `AcquirerBPropertiesTest` | second connector against its own JDK `HttpServer` stub (`AcquirerBHttpStub`, verifies every HMAC signature in constant time, memoizes by account + key, keeps payments and operations searchable): approved / refused for the four operations, numeric refusal codes mapped to bounded codes, `received` refund / capture → `Unavailable` without `pspFault` then the replay gets the settled result (refunded once), lookup by merchant reference (found / declined / received / scoped not found / bare 404 / ambiguous) and of follow-ups by idempotency key, signature recomputed from the recorded request (`Idempotency-Key` line included), a signed request replayed with a rewritten key → 401, wrong secret or stale timestamp → 401 → `Unavailable`, search answers about another payment / operation type / key and a failing operations search → `Unavailable`, never found / not found, dot-segment PSP ids rejected, unmapped refusal codes logged by number only, 5xx / 429 / timeouts / connection refused flagged `pspFault`, 4xx / redirects / malformed not, PII only in the authorization body, logs without body, PII, secret or PSP ids; startup validation (base URL without path, secret bytes) |
+| `AcquirerBPspIntegrationTest` | real PostgreSQL, a merchant routed to `acquirer_b` by its contract: authorize → capture → refund through the REST API, PSP payment id stored as `psp_reference`, `psp="acquirer_b"` breaker gauge and meters; a refund answered `received` (503, claim kept) settled later and resolved by the reconciliation lookup to APPROVED, lookups only, refunded once; an operations search failing alone (503, 404) leaves the refund claim in place until it answers |
 | `CircuitBreakerTest`, `BulkheadTest`, `ResilientPspAdapterTest`, `PspResiliencePropertiesTest`, `ProblemDetailsHandlerTest` | breaker state machine with a mutable clock (minimum calls, threshold over a sliding window, open wait, half-open success / failure, trial slots under 16 concurrent callers, late results of an earlier state ignored); bulkhead full / max wait / interrupt; decorator: open → PSP not called and `Unavailable("psp_circuit_open")`, declines, invalid payloads and 3xx / 4xx / pending answers (no `pspFault`) never open it nor use a half-open trial, 5xx / timeouts and exceptions (sneaky checked ones included) do, one breaker per PSP, lookups share it and never answer not found when open, full bulkhead → `psp_bulkhead_full` without opening, slots released on exception and handed back in half-open; meters as Prometheus scrapes them; transition counters from startup; Retry-After from the open wait in 10 s buckets |
 | `PspCircuitBreakerIntegrationTest` | real PostgreSQL + `mode=http`: 8 rejected requests (4xx) leave the circuit closed, then the stub answers 5xx until the circuit opens, then nothing reaches it (503 + Retry-After, payment `INITIATED`), after the wait a client retry closes it, and the reconciliation job authorizes the payment rejected while open with `<id>:authorize`, sent exactly once |
-| `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit), only `SandboxPspConnector` decrypts among the PSP adapters |
+| `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit), only `SandboxPspConnector` and `AcquirerBPspConnector` decrypt among the PSP adapters or use the plaintext `ConsumerPayload` |
 | `MigrateOnlyApplicationTest`, `AzureEntraAuthenticationTest` | migrate-only mode used by the Helm migration Job; passwordless (Entra token) login to PostgreSQL |
 | `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, old never-processed authorization expired, lookup on the stored PSP account after a contract correction, lookup deferral without version bump, rejected API keys logged without the key (`uri="UNKNOWN"` metric), actuator only on the management port, channel isolation, **raw DB row contains no customer data** |
 | `HttpSandboxPspIntegrationTest` | real PostgreSQL + `mode=http` against the stub: authorize → capture → refund through the REST API, PSP keys `<id>:authorize`, `<id>:capture:<amount>`, `<id>:refund:<key>`, no in-process PSP bean left |
@@ -244,9 +261,11 @@ small batch, in order. Revised 2026-11-29: Java first, each item lists what it n
 - [x] Resilience per PSP: count-based circuit breaker (open → `Unavailable` → 503 + Retry-After, never a decline,
   nothing sent) + semaphore bulkhead per PSP code, hand-rolled (no new dependency), state gauge, transitions,
   `circuit_open` / `bulkhead_full` outcomes, alerts and dashboard panels (ADR-0004).
-- [ ] Second connector modelled on a public PSP API (manual capture, `Idempotency-Key`, lookup by merchant
-  reference), contract tests from its docs; check that its "not found" comes from a durable record (ADR-0004).
-  Needs: HTTP transport. Proves "one new connector, nothing else changes".
+- [x] Second connector `acquirer_b`, a fictional acquirer (offline batch: no public docs read) built to differ
+  from the sandbox: payment intent with manual capture, `Idempotency-Key` + `merchant_reference`, HMAC request
+  signature, asynchronous `received` refunds → `Unavailable` (no fault), numeric refusal codes, lookup by merchant
+  reference from durable records. Application unchanged, domain only a tighter `PspReference` allow-list
+  ([ADR-0007](./docs/adr/0007-second-psp-connector.md)); no Helm / Terraform change yet (ADR-0006).
 - [ ] Inbound PSP webhooks: HMAC signature (constant-time), timestamp window, dedupe by event id, applied through the
   `PspCalls` transitions; reconciliation becomes the fallback. Needs: second connector, Spring Security.
 

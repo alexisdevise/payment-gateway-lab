@@ -45,7 +45,7 @@ import java.util.regex.Pattern;
  * Everything that is not a well-formed answer becomes status {@code "error"}, which the connector maps to
  * Unavailable (outcome unknown, the same key is replayed later, ADR-0003): 5xx, 429, read / connect timeout,
  * connection refused, a body stalling after the headers, any other exception of the call, unparseable or oversized
- * body, approved without a {@code psp_reference} matching {@code [A-Za-z0-9_.:-]{1,128}}, a lookup 404
+ * body, approved without a {@code psp_reference} matching {@code [A-Za-z0-9][A-Za-z0-9_.:-]{0,127}}, a lookup 404
  * without the {@code not_found} body (a wrong path or a proxy must never expire a real authorization), and any
  * other 3xx / 4xx, logged at WARN with the HTTP status only: a validation bug must never look like a card decline.
  * Unknown 2xx statuses (pending...) pass through: the connector maps them to Unavailable. Only 5xx, 429 and
@@ -64,7 +64,7 @@ public class HttpSandboxPspApi implements SandboxPspApi, AutoCloseable {
     /** Refusal reasons are stored as failure_code (VARCHAR(64)): anything else becomes {@link #UNSPECIFIED_REFUSAL}. */
     static final String UNSPECIFIED_REFUSAL = "psp_refused";
     private static final Pattern REFUSAL_REASON = Pattern.compile("[A-Za-z0-9_.-]{1,64}");
-    private static final Pattern PSP_REFERENCE = Pattern.compile("[A-Za-z0-9_.:-]{1,128}");
+    private static final Pattern PSP_REFERENCE = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}");
 
     private static final Logger log = LoggerFactory.getLogger(HttpSandboxPspApi.class);
 

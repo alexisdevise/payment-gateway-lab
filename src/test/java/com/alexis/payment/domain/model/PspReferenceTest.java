@@ -18,7 +18,9 @@ class PspReferenceTest {
     @Test
     void rejects_anything_else() {
         for (String bad : new String[]{null, "", " ", "ref with space", "ref<script>", "réf", "ref/x", "ref\"x",
-                "ref" + (char) 10, "r".repeat(129)}) {
+                "ref" + (char) 10, "r".repeat(129),
+                // dot segments and references not starting with a letter or digit: they end up in URL paths
+                ".", "..", ".x", "-x", "_x", ":x"}) {
             assertThatThrownBy(() -> new PspReference(bad)).as(String.valueOf(bad))
                     .isInstanceOf(IllegalArgumentException.class);
         }

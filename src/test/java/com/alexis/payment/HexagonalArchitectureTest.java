@@ -34,12 +34,26 @@ class HexagonalArchitectureTest {
             .that().resideOutsideOfPackages("..adapter.out.psp..", "..adapter.out.crypto..", "..config..")
             .should().dependOnClassesThat().haveSimpleName("AesGcmPayloadCipher");
 
-    /** Inside the PSP adapters, only the connector (anti-corruption layer) decrypts: never a transport. */
+    /**
+     * Inside the PSP adapters, only the connectors (anti-corruption layers) decrypt: never a transport, a decorator or
+     * the router. A new connector is added here by name, on purpose: decrypting is a reviewed decision.
+     */
     @ArchTest
-    static final ArchRule only_the_connector_decrypts_among_psp_adapters = noClasses()
+    static final ArchRule only_the_connectors_decrypt_among_psp_adapters = noClasses()
             .that().resideInAPackage("..adapter.out.psp..")
-            .and().doNotHaveSimpleName("SandboxPspConnector")
+            .and().doNotHaveFullyQualifiedName("com.alexis.payment.adapter.out.psp.sandbox.SandboxPspConnector")
+            .and().doNotHaveFullyQualifiedName("com.alexis.payment.adapter.out.psp.acquirerb.AcquirerBPspConnector")
             .should().dependOnClassesThat().haveSimpleName("AesGcmPayloadCipher");
+
+    /** The consumer payload's plaintext shape is only known to the connectors (and the payload itself). */
+    @ArchTest
+    static final ArchRule only_the_connectors_see_the_plaintext_payload = noClasses()
+            .that().doNotHaveFullyQualifiedName("com.alexis.payment.adapter.out.psp.sandbox.SandboxPspConnector")
+            .and().doNotHaveFullyQualifiedName("com.alexis.payment.adapter.out.psp.acquirerb.AcquirerBPspConnector")
+            .and().doNotHaveFullyQualifiedName("com.alexis.payment.adapter.out.psp.ConsumerPayload")
+            .and().doNotHaveFullyQualifiedName("com.alexis.payment.adapter.out.psp.ConsumerPayload$Customer")
+            .and().doNotHaveFullyQualifiedName("com.alexis.payment.adapter.out.psp.ConsumerPayload$BillingAddress")
+            .should().dependOnClassesThat().haveFullyQualifiedName("com.alexis.payment.adapter.out.psp.ConsumerPayload");
 
     @ArchTest
     static final ArchRule no_floating_point_money = noClasses()

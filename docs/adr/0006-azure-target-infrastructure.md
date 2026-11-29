@@ -103,7 +103,10 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
   also has an HTTP transport (`payment.psp.sandbox.mode=http`, default `simulated`): when a sandbox stub is deployed
   for dev, its host joins the dev FQDN list (443/TCP, https required by the app outside localhost) and its API key
   file is mounted from Key Vault through ESO like the other secrets. No Helm or Terraform change was made for it
-  yet: the chart still runs the simulated mode.
+  yet: the chart still runs the simulated mode. Same for the second connector `acquirer_b` (ADR-0007,
+  `payment.psp.acquirer-b.enabled`, default `false`): when it is deployed, its API host joins the FQDN list of the
+  environment (443/TCP) and its signing secret file is mounted from Key Vault through ESO; nothing changed in the
+  chart or in Terraform in that batch.
 
 - **Passwordless Postgres for the app** (`db_passwordless`, default `true`; chart `postgres.auth: entra`, required
   by `strict`). Dedicated user-assigned identity `id-<env>-app`, federated with

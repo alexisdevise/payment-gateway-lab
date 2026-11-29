@@ -18,7 +18,8 @@ where bugs cost real money.
 
 ## Consequences
 - + The state machine and the idempotency logic are unit-tested with plain fakes (no Spring context, ms runtime).
-- + Adding a PSP = one `PspConnector` implementation, nothing else changes.
+- + Adding a PSP = one `PspConnector` implementation, nothing else changes. Verified with a second connector that
+  differs in shape, auth, asynchrony and lookup ([ADR-0007](./0007-second-psp-connector.md)).
 - − Mapping code (entity <-> aggregate) is duplicated boilerplate. Accepted: it keeps JPA annotations out of the
   domain and makes the persisted shape explicit.
 - − The aggregate carries a `version` field, a persistence concern leaking into the domain. Accepted pragmatically:
