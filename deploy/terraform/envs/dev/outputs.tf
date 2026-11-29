@@ -1,4 +1,4 @@
-# Contrat Terraform -> Helm : voir deploy/helm/payment-app/values-azure-dev.yaml. Aucun secret ici.
+# Terraform -> Helm contract: see deploy/helm/payment-app/values-azure-dev.yaml. No secret here.
 
 output "resource_group_name" {
   value = module.payment.resource_group_name

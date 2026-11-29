@@ -1,4 +1,4 @@
-# Nécessite metrics-server (fourni par AKS, installé par launchK8s.cmd en local).
+# Needs metrics-server (provided by AKS, installed by the launch scripts locally).
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:

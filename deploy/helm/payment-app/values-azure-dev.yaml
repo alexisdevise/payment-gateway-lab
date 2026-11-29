@@ -1,32 +1,37 @@
-# Surcharge pour l'environnement Azure dev (deploy/terraform/envs/dev).
-# Chaque valeur "<...>" vient d'un output Terraform :
+# Overrides for the Azure dev environment (deploy/terraform/envs/dev).
+# Every "<...>" value comes from a Terraform output:
 #   terraform -chdir=deploy/terraform/envs/dev output
-# Déploiement :
-#   helm upgrade --install payment-app deploy/helm/payment-app -n payment --create-namespace \
+# Deployment:
+#   helm upgrade --install payment-app deploy/helm/payment-app -n payment \
 #     -f deploy/helm/payment-app/values-azure-dev.yaml --set image.digest=sha256:... --timeout 20m
-# Prérequis dans le cluster : External Secrets Operator, Container Insights configuré par
-# deploy/k8s/addons/azure-monitor-agentconfig.yml. Prérequis dans Key Vault : les secrets listés sous
-# secrets.externalSecrets.data et migratorKeys, créés à la main (rôles Postgres : deploy/terraform/sql/001-app-roles.sql
-# puis 002-app-entra-principal.sql). Prérequis dans le cluster : le webhook Workload Identity (add-on AKS).
+# No --create-namespace: the CI deployer is "RBAC Admin" on <AKS id>/namespaces/payment only and cannot create a
+# cluster-scoped Namespace (Forbidden, even if it already exists).
+# Cluster prerequisites, applied by the platform group (RBAC Cluster Admin) before the first deploy: the `payment`
+# namespace with the PSA label pod-security.kubernetes.io/enforce=restricted, the admission policy
+# deploy/k8s/policies/eso-serviceaccounts-vap.yml, External Secrets Operator, the Workload Identity webhook (AKS
+# add-on), Container Insights configured by deploy/k8s/addons/azure-monitor-agentconfig.yml, and the postgres-ca
+# ConfigMap. Key Vault prerequisites: the secrets listed under
+# secrets.externalSecrets.data and migratorKeys, created by hand (Postgres roles: deploy/terraform/sql/001-app-roles.sql
+# then 002-app-entra-principal.sql).
 
 image:
   repository: <acr_login_server>/payment-gateway-lab # output acr_login_server
   tag: 0.0.1
-  # Digest poussé par la CI (docker buildx ... --metadata-file), prioritaire sur le tag :
-  # digest: sha256:<64 caractères hex>
+  # Digest pushed by CI (docker buildx ... --metadata-file), takes precedence over the tag:
+  # digest: sha256:<64 hex characters>
   digest: ""
   pullPolicy: IfNotPresent
 
 config:
-  # Profil "azure" (src/main/resources/application-azure.yml) : schéma Flyway sans seed, pas de CORS de dev.
+  # "azure" profile (src/main/resources/application-azure.yml): Flyway schema without seed, no dev CORS.
   springProfilesActive: azure
   allowLocalProfile: false
   dbUrl: <db_url> # output db_url (sslmode=require)
 
 waitForPostgres:
-  enabled: false # Postgres managé : déjà là, et l'appli réessaie au démarrage
+  enabled: false # managed Postgres: already there, and the app retries on startup
 
-# Identité de l'APPLI (id-payment-dev-frc-app) : token Entra pour Postgres, aucun rôle Key Vault.
+# APP identity (id-payment-dev-frc-app): Entra token for Postgres, no Key Vault role.
 serviceAccount:
   workloadIdentity:
     enabled: true
@@ -34,27 +39,27 @@ serviceAccount:
     tenantId: <tenant_id> # output tenant_id
 
 secrets:
-  # Le Secret produit par l'ExternalSecret a déjà pour clés les noms de fichiers : tout est monté tel quel.
+  # The Secret produced by the ExternalSecret already uses the file names as keys: everything is mounted as is.
   files: []
   flywayUser:
-    enabled: false # migrations par le Job (mode 2) : l'appli ne détient pas les identifiants DDL
+    enabled: false # migrations run in the Job (mode 2): the app does not hold the DDL credentials
   externalSecrets:
     enabled: true
     vaultUrl: <key_vault_uri> # output key_vault_uri
-    # Identité d'External Secrets (id-payment-dev-frc-eso), distincte de celle de l'appli (garde-fou).
+    # External Secrets identity (id-payment-dev-frc-eso), separate from the app identity (guarded).
     workloadIdentity:
       clientId: <eso_identity_client_id> # output eso_identity_client_id
-    # Clé du Secret = nom du fichier = propriété Spring  =>  nom du secret dans Key Vault (tirets, pas de "_" ni de ".").
+    # Secret key = file name = Spring property  =>  Key Vault secret name (dashes, no "_" or ".").
     data:
-      # Pas de DB-USER / DB-PASSWORD : postgres.auth=entra (token Entra, DB_USER = postgres.entra.principalName).
-      # En mode password seulement : DB_USER: DB-USER et DB_PASSWORD: DB-PASSWORD (rôle payment_app).
-      # Trousseau AES : une entrée par identifiant de clé (payload_key_id). Rotation : ajouter la nouvelle clé,
-      # la garder tant que des payloads chiffrés avec l'ancienne existent.
+      # No DB-USER / DB-PASSWORD: postgres.auth=entra (Entra token, DB_USER = postgres.entra.principalName).
+      # Password mode only: DB_USER: DB-USER and DB_PASSWORD: DB-PASSWORD (payment_app role).
+      # AES key ring: one entry per key id (payload_key_id). Rotation: add the new key and keep the old one as long
+      # as payloads encrypted with it exist.
       payment.crypto.keys.dev-2026-11: PAYMENT-CRYPTO-KEY-dev-2026-11
       API_KEY_SHA256_CHECKOUT_WEB: API-KEY-SHA256-CHECKOUT-WEB
       API_KEY_SHA256_MERCHANT_BACKOFFICE: API-KEY-SHA256-MERCHANT-BACKOFFICE
 
-# Consommateurs de cet environnement (non secrets) ; apiKeyFile = fichier qui contient le SHA-256 de leur clé.
+# Consumers of this environment (not secret); apiKeyFile = file holding the SHA-256 of their key.
 consumers:
   - id: checkout-web
     channel: ECOMMERCE
@@ -67,46 +72,46 @@ consumers:
 
 migrations:
   job:
-    enabled: true # Job migrate-only (vérifié : MigrateOnlyApplicationTest + kind)
+    enabled: true # migrate-only Job (covered by MigrateOnlyApplicationTest + kind)
 
 service:
-  # Pas d'IP publique directe : l'entrée passe par un ingress / Application Gateway avec WAF.
+  # No direct public IP: traffic comes in through an ingress / Application Gateway with WAF.
   type: ClusterIP
 
 topologySpread:
-  zoneSpread: false # dev non zonal
+  zoneSpread: false # dev is not zonal
 
 nodeSelector:
-  workload: payment # label du pool "apps" (modules/aks), le pool system est réservé aux add-ons
+  workload: payment # label of the "apps" pool (modules/aks); the system pool is kept for add-ons
 
 networkPolicy:
   defaultDeny: true
   ingress:
     fromNamespaces:
-      - app-routing-system # ingress controller managé d'AKS (add-on application routing)
+      - app-routing-system # AKS managed ingress controller (application routing add-on)
   egress:
     postgres:
-      cidr: 10.20.4.0/24 # snet-postgres de dev (output subnet_address_prefixes de la stack)
-    # HTTPS sortant vers les seuls PSP (CiliumNetworkPolicy toFQDNs) : exige aks_fqdn_filtering_enabled (ACNS) côté
-    # Terraform. Liste vide aujourd'hui : le PSP SANDBOX est simulé dans le processus, l'appli n'appelle aucun hôte
-    # externe (aucun HTTPS sortant n'est donc autorisé). Ajouter le nom d'hôte de chaque connecteur PSP réel.
-    # DNS limité aux PSP, au cluster et à l'hôte Postgres tiré de config.dbUrl : reporter l'output db_url, sinon
-    # (placeholder) le nom du serveur Postgres n'est pas résolu.
+      cidr: 10.20.4.0/24 # dev snet-postgres (stack output subnet_address_prefixes)
+    # Outbound HTTPS to the PSPs only (CiliumNetworkPolicy toFQDNs): needs aks_fqdn_filtering_enabled (ACNS) in
+    # Terraform. Empty list today: the SANDBOX PSP is simulated in-process and the app calls no external host, so
+    # no outbound HTTPS is allowed. Add the host name of each real PSP connector.
+    # DNS is limited to the PSPs, the cluster and the Postgres host taken from config.dbUrl: set the db_url output,
+    # otherwise (placeholder) the Postgres server name does not resolve.
     fqdn:
       enabled: true
       fqdns: []
-      clusterDnsNames: [] # l'appli ne résout aucun nom du cluster sur Azure (Postgres, PSP : FQDN externes)
+      clusterDnsNames: [] # the app resolves no cluster name on Azure (Postgres and PSPs are external FQDNs)
 
-# TLS Postgres vérifié : ConfigMap (créée par la plateforme) avec root.crt = bundle des CA d'Azure Database for
-# PostgreSQL Flexible Server (DigiCert Global Root G2 + Microsoft RSA Root CA 2017). Le chart remplace alors le
-# sslmode=require de l'URL Terraform par sslmode=verify-full&sslrootcert=/etc/postgres-ca/root.crt.
+# Verified Postgres TLS: ConfigMap (created by the platform team) whose root.crt is the CA bundle of Azure Database
+# for PostgreSQL Flexible Server (DigiCert Global Root G2 + Microsoft RSA Root CA 2017). The chart then replaces the
+# sslmode=require of the Terraform URL with sslmode=verify-full&sslrootcert=/etc/postgres-ca/root.crt.
 postgres:
-  # Passwordless : l'appli se connecte avec un token Entra de son identité (plugin JDBC d'azure-identity-extensions).
-  # Le Job de migration garde le mot de passe de payment_migrator (DB-MIGRATOR-*).
+  # Passwordless: the app connects with an Entra token of its identity (azure-identity-extensions JDBC plugin).
+  # The migration Job keeps the payment_migrator password (DB-MIGRATOR-*).
   auth: entra
   entra:
-    principalName: <app_identity_name> # output app_identity_name (rôle créé par sql/002-app-entra-principal.sql)
+    principalName: <app_identity_name> # output app_identity_name (role created by sql/002-app-entra-principal.sql)
   tls:
-    # Obligatoire avec auth: entra (garde-fou) : sans vérification du certificat (sslmode=require), un intermédiaire
-    # capturerait le token Entra, envoyé en mot de passe. ConfigMap créée par la plateforme, comme en prod.
+    # Required with auth: entra (guarded): without certificate verification (sslmode=require), a man-in-the-middle
+    # would capture the Entra token, which is sent as the password. ConfigMap created by the platform, as in prod.
     caConfigMap: postgres-ca

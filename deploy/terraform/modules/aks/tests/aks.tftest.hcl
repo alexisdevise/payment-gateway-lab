@@ -1,7 +1,7 @@
-# Tests du module AKS, hors ligne (provider simulé).
+# AKS module tests, offline (mocked provider).
 
 mock_provider "azurerm" {
-  # Le pool "apps" valide le format de kubernetes_cluster_id : on fixe un id Azure plausible dès le plan.
+  # The "apps" pool validates the kubernetes_cluster_id format: set a plausible Azure id from plan time.
   override_resource {
     target          = azurerm_kubernetes_cluster.this
     override_during = plan
@@ -18,7 +18,7 @@ variables {
   location                        = "francecentral"
   tenant_id                       = "00000000-0000-0000-0000-000000000001"
   subnet_id                       = "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-test/providers/Microsoft.Network/virtualNetworks/vnet-test/subnets/snet-aks"
-  api_server_authorized_ip_ranges = ["203.0.113.10/32"] # plage de documentation (RFC 5737)
+  api_server_authorized_ip_ranges = ["203.0.113.10/32"] # documentation range (RFC 5737)
   log_analytics_workspace_id      = "/subscriptions/00000000-0000-0000-0000-000000000004/resourceGroups/rg-test/providers/Microsoft.OperationalInsights/workspaces/log-test"
   system_node_pool = {
     vm_size   = "Standard_B2s"
@@ -37,27 +37,27 @@ run "nommage_et_securite" {
 
   assert {
     condition     = azurerm_kubernetes_cluster.this.name == "aks-payment-test-frc"
-    error_message = "Nom AKS : aks-<name> attendu."
+    error_message = "AKS name: aks-<name> expected."
   }
 
   assert {
     condition     = azurerm_kubernetes_cluster.this.local_account_disabled && azurerm_kubernetes_cluster.this.workload_identity_enabled && azurerm_kubernetes_cluster.this.oidc_issuer_enabled
-    error_message = "Comptes locaux désactivés, Workload Identity et OIDC issuer sont obligatoires."
+    error_message = "Local accounts disabled, Workload Identity and OIDC issuer are required."
   }
 
   assert {
     condition     = azurerm_kubernetes_cluster.this.network_profile[0].outbound_type == "userAssignedNATGateway"
-    error_message = "L'egress doit passer par la NAT Gateway (IP fixe pour les PSP)."
+    error_message = "Egress must go through the NAT Gateway (fixed IP for the PSPs)."
   }
 
   assert {
     condition     = azurerm_kubernetes_cluster.this.default_node_pool[0].only_critical_addons_enabled
-    error_message = "Le pool système doit être réservé aux add-ons critiques."
+    error_message = "The system pool must be reserved for critical add-ons."
   }
 
   assert {
     condition     = azurerm_kubernetes_cluster_node_pool.apps.mode == "User"
-    error_message = "Le pool apps doit être un pool User."
+    error_message = "The apps pool must be a User pool."
   }
 }
 
@@ -106,7 +106,7 @@ run "cluster_prive_sans_filtre_ip_accepte" {
 
   assert {
     condition     = azurerm_kubernetes_cluster.this.private_cluster_enabled && !azurerm_kubernetes_cluster.this.run_command_enabled
-    error_message = "Cluster privé : run command coupée attendue."
+    error_message = "Private cluster: run command disabled expected."
   }
 }
 
@@ -115,17 +115,17 @@ run "container_insights_par_dcr" {
 
   assert {
     condition     = contains(azurerm_monitor_data_collection_rule.container_insights.data_flow[0].streams, "Microsoft-ContainerLogV2")
-    error_message = "La DCR Container Insights doit collecter ContainerLogV2."
+    error_message = "The Container Insights DCR must collect ContainerLogV2."
   }
 
   assert {
     condition     = azurerm_monitor_data_collection_rule.container_insights.data_sources[0].extension[0].extension_name == "ContainerInsights"
-    error_message = "La DCR doit porter l'extension ContainerInsights."
+    error_message = "The DCR must carry the ContainerInsights extension."
   }
 
   assert {
     condition     = azurerm_monitor_data_collection_rule_association.container_insights.name == "ContainerInsightsExtension"
-    error_message = "La DCR doit être associée au cluster."
+    error_message = "The DCR must be associated with the cluster."
   }
 }
 
@@ -178,7 +178,7 @@ run "accepte_un_slash_32_et_un_slash_24" {
 
   assert {
     condition     = length(azurerm_kubernetes_cluster.this.api_server_access_profile[0].authorized_ip_ranges) == 3
-    error_message = "Les trois plages valides doivent être appliquées à l'API server."
+    error_message = "The three valid ranges must be applied to the API server."
   }
 }
 
@@ -189,8 +189,8 @@ run "refuse_un_cidr_illisible" {
     api_server_authorized_ip_ranges = ["abc/xyz"]
   }
 
-  # Prouve le REFUS, pas le message : avec Terraform 1.17, expect_failures est satisfait même si la condition
-  # échoue sur une erreur de fonction. Le try() de la validation garantit, lui, l'affichage du message prévu.
+  # Proves the REJECTION, not the message: with Terraform 1.17, expect_failures is satisfied even if the condition
+  # fails on a function error. The try() in the validation is what guarantees the intended message.
   expect_failures = [var.api_server_authorized_ip_ranges]
 }
 
@@ -199,7 +199,7 @@ run "sans_acns_par_defaut" {
 
   assert {
     condition     = length(azurerm_kubernetes_cluster.this.network_profile[0].advanced_networking) == 0 && !output.advanced_networking_security_enabled
-    error_message = "ACNS (payant) ne doit pas être activé par défaut."
+    error_message = "ACNS (paid) must not be enabled by default."
   }
 }
 
@@ -212,16 +212,16 @@ run "filtrage_fqdn_acns_sur_cilium" {
 
   assert {
     condition     = azurerm_kubernetes_cluster.this.network_profile[0].advanced_networking[0].security_enabled && !azurerm_kubernetes_cluster.this.network_profile[0].advanced_networking[0].observability_enabled
-    error_message = "ACNS : volet sécurité (filtrage FQDN) seul attendu."
+    error_message = "ACNS: only the security part (FQDN filtering) expected."
   }
 
   assert {
     condition     = azurerm_kubernetes_cluster.this.network_profile[0].network_data_plane == "cilium" && azurerm_kubernetes_cluster.this.network_profile[0].network_policy == "cilium"
-    error_message = "Le filtrage FQDN ACNS exige le dataplane et les politiques Cilium."
+    error_message = "ACNS FQDN filtering requires the Cilium dataplane and network policies."
   }
 
   assert {
     condition     = output.advanced_networking_security_enabled
-    error_message = "L'output advanced_networking_security_enabled doit refléter le cluster planifié."
+    error_message = "The advanced_networking_security_enabled output must reflect the planned cluster."
   }
 }

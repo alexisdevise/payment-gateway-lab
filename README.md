@@ -1,12 +1,12 @@
 # payment-gateway-lab
 
-Zero-trust **Payment Proxy API** in **Java 21 / Spring Boot 3.4**, **hexagonal architecture**, PostgreSQL + Flyway,
-designed to run on **Kubernetes** (`kind`).
+Zero-trust **Payment Proxy API** in **Java 21 / Spring Boot 4.2**, **hexagonal architecture**, PostgreSQL + Flyway,
+running on **Kubernetes**: `kind` locally, AKS on Azure (Helm chart + Terraform).
 
-> **Why this repo.** After 8 years designing payment and SaaS backends on .NET / Azure, I am putting the
-> Java / Spring / cloud-native stack back into practice on a domain I know well: multi-PSP orchestration,
-> idempotency, state machines and PII/PCI data isolation. It is a learning project, built in the open: the
-> history (small PRs, ADRs, [AI log](./AI.md)) is part of the deliverable.
+> **Why this repo.** After 8 years designing payment and SaaS backends on .NET / Azure, I am getting back into
+> the Java / Spring / cloud-native stack on a domain I know well: multi-PSP orchestration, idempotency, state
+> machines and PII/PCI data isolation. It is a learning project built in the open: the history (small PRs, ADRs,
+> [AI log](./AI.md)) is part of the deliverable.
 
 ---
 
@@ -25,7 +25,7 @@ designed to run on **Kubernetes** (`kind`).
   card token and an AES-256-GCM encrypted payload (customer, billing, order ref). `payment_db` stores the
   ciphertext as-is; it is decrypted **in memory, only inside the PSP connector**, to build the PSP request.
   → [ADR-0002](./docs/adr/0002-zero-trust-consumer-data.md)
-- **No card data.** Only PSP tokens. Anything that looks like a PAN is rejected at the door.
+- **No card data.** Only PSP tokens. Anything that looks like a PAN is rejected at the API boundary.
 - **The payment API owns PSP contracts and routing.** Consumers never choose or talk to a PSP.
 - **Two channels, isolated.** `ECOMMERCE` can only authorize/read; `MERCHANT_BO` can only capture/void/refund/read.
   The merchant scope comes from the API key, never from the body; other merchants' payments answer 404.
@@ -50,26 +50,38 @@ com.alexis.payment
 │   ├── in/web      REST controllers per channel, API-key filter, RFC 7807 errors
 │   └── out
 │       ├── persistence   JPA entities + adapter (Flyway owns the schema)
-│       ├── psp           RoutingPspAdapter + one connector per PSP (Sandbox simulated)
+│       ├── psp           RoutingPspAdapter + one connector per PSP (Sandbox: simulated in-process, or HTTP)
 │       └── crypto        AES-256-GCM key ring
 └── config          composition root
 ```
 
 ## Run it locally
 
-Local secrets (DB password, AES payload key, SHA-256 of the consumer API keys) live in a git-ignored `.env`. Create it once from the template:
+Local secrets (DB password, AES payload key, SHA-256 of the consumer API keys) live in a git-ignored `.env`.
+Create it once from the template:
 
 ```bash
 cp .env.example .env                                   # Windows: copy .env.example .env
 ```
 
-It feeds docker compose, the kind deployment (`launchK8s.cmd` turns it into the `payment-secrets` K8s Secret)
-and IDE / Maven runs of the `local` profile. The app refuses to start if a secret is missing.
+It feeds docker compose, the kind deployment (the launch scripts turn it into the `payment-secrets` Secret) and
+IDE / Maven runs of the `local` profile. The app refuses to start if a secret is missing. The values in
+`.env.example` are public demo values, allowlisted for secret scanners in [`.gitleaks.toml`](./.gitleaks.toml).
 
 **Everything in Docker** (only Docker needed):
 
 ```bash
 docker compose up -d --build                           # PostgreSQL 16 + the API on :8080 (profile local)
+scripts/up.sh                                          # same, then follows the app logs (Windows: scripts\launch.cmd)
+```
+
+**On Kubernetes** (Docker Desktop with its kind cluster): builds the image, imports it into every node, installs
+metrics-server, creates the namespace and the Secret from `.env`, applies
+[`deploy/k8s/k8s-local.yml`](./deploy/k8s/k8s-local.yml) (PostgreSQL StatefulSet, 3 to 6 app pods behind an HPA,
+PDB, NetworkPolicies) and waits for the rollouts:
+
+```bash
+scripts/k8s-up.sh                                      # Windows: scripts\launchK8s.cmd; API on http://localhost:8080
 ```
 
 **Or the API from your IDE / Maven** (JDK 21 + Docker):
@@ -82,7 +94,8 @@ docker compose up -d postgres                          # PostgreSQL 16 (payment_
 The image is a multi-stage build (JDK to build, JRE to run), layered jar, non-root user, heap sized from the
 container memory limit, healthcheck on `/actuator/health/readiness`.
 
-The `local` profile holds **dev-only** keys (public on purpose, never used elsewhere) and seeds a demo PSP contract.
+The `local` profile uses those **dev-only** keys (public on purpose, never used elsewhere) and seeds a demo PSP
+contract.
 
 ```bash
 KEY=order-$(date +%s)
@@ -103,12 +116,28 @@ curl -s -X POST localhost:8080/api/v1/merchant/payments/<payment_id>/refund \
 Sandbox PSP behaviour: token `tok_sandbox_decline` → `FAILED / card_declined`; `tok_sandbox_unavailable` →
 `503 + Retry-After`, payment stays `INITIATED` until retried with the same key.
 
+**Sandbox PSP transport** (`payment.psp.sandbox.*`, `SandboxPspProperties`, validated at startup):
+- `mode: simulated` (default): the PSP runs in-process, no network; the demo and most tests use it.
+- `mode: http`: `HttpSandboxPspApi` (Spring `RestClient` on the JDK `HttpClient`, wire format in its javadoc).
+  `base-url` must be https (plain http only for `localhost` / `127.0.0.1`). `read-timeout` (default 10 s) is the
+  total deadline of one call (connect, send, headers and body: Spring 7.1 starts it when the request is sent);
+  `connect-timeout` (default 2 s) is a sub-limit inside it. `connect-timeout + read-timeout` must stay at most 1/4
+  of `payment.reconciliation.min-age` (ADR-0004), or the app refuses to start. No JVM proxy setting is picked up
+  (an egress proxy would be explicit config). The PSP API key is read once at startup from `api-key-file` (a
+  mounted Secret, config-tree style; 16..512 printable ASCII characters; a rotation needs a restart), never from an
+  environment variable, and is never logged.
+- Mapping: 2xx approved / refused as before; lookup 404 with `{"status":"not_found"}` → not found (a bare 404
+  proves nothing); 5xx, 429, timeouts (a body stalling after the headers included), connection errors, unreadable
+  bodies, a `psp_reference` outside `[A-Za-z0-9_.:-]{1,128}` and other 3xx / 4xx → `Unavailable`
+  (outcome unknown, same PSP key replayed later; a 4xx is logged at WARN with its HTTP status only, never a
+  decline). Logs never carry a body, a header value or a URI.
+
 ### Browser demo pages (dev only)
 
 Two plain HTML/JS pages in [`tools/demo/`](./tools/demo) play the consumer apps: a **checkout** (`ECOMMERCE`) that
 encrypts the consumer payload in the browser with WebCrypto (same format and AAD as `tools/EncryptPayload.java`) and
-authorizes, and a **merchant back-office** (`MERCHANT_BO`) that captures, voids and refunds. They are not in the jar
-nor the image (`tools/` is in `.dockerignore`). Serve them with the JDK's static server, on the port the `local`
+authorizes, and a **merchant back-office** (`MERCHANT_BO`) that captures, voids and refunds. They are in neither
+the jar nor the image (`tools/` is in `.dockerignore`). Serve them with the JDK's static server, on the port the `local`
 profile allows for CORS (`payment.dev-cors.allowed-origins`: `http://localhost:5500`, `http://127.0.0.1:5500`):
 
 ```bash
@@ -129,25 +158,127 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 
 | Test | What it proves |
 |---|---|
-| `PaymentTransactionTest` | state machine, amounts, partial capture/refund, PAN guard |
+| `PaymentTransactionTest` | state machine, amounts, partial capture/refund, one pending follow-up at a time, reconciliation expiry, PAN guard |
 | `AesGcmPayloadCipherTest` | round trip, fresh IV, tamper detection, AAD binding, key rotation |
-| `PaymentServiceTest` | idempotent replay, key reuse conflict, PSP timeout + retry, lost insert race, optimistic lock |
-| `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit) |
-| `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, channel isolation, **raw DB row contains no customer data** |
+| `PaymentServiceTest` | idempotent replay, key reuse conflict, PSP timeout + resumed retry, concurrent follow-up refused before the PSP, lost insert race, optimistic lock |
+| `ReconciliationServiceTest` | reconciliation job: approved / declined / still unavailable, concurrent update skipped, too recent ignored, batch order; too old: PSP status lookup (found, not found → expired, unavailable, unsupported → manual review), fruitless lookups deferred so they cannot starve newer payments, lookups and follow-ups on the PSP account stored with the payment |
+| `MeteredPspAdapterTest`, `ReconciliationSchedulerTest` | metric names as Prometheus scrapes them, tags (no payment id, no PSP reason), amounts counted only when approved, manual-review gauge of the last run, stale backlog gauge, failed run logged by exception class only |
+| `HttpSandboxPspApiTest`, `SandboxPspPropertiesTest` | HTTP transport against a JDK `HttpServer` stub: approved / refused for the four operations, `Idempotency-Key` and API key headers, shopper data only in the authorization body, lookup found / scoped not found / bare 404 and 5xx → unavailable, 5xx / 429 / 4xx / redirects / malformed body / connection refused → `Unavailable`, read timeout after the PSP processed the call then replay with the same key → memoized answer (refunded once), logs without body, PII or API key; startup validation (https, timeouts vs `min-age`, key file) |
+| `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit), only `SandboxPspConnector` decrypts among the PSP adapters |
+| `MigrateOnlyApplicationTest`, `AzureEntraAuthenticationTest` | migrate-only mode used by the Helm migration Job; passwordless (Entra token) login to PostgreSQL |
+| `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, old never-processed authorization expired, lookup on the stored PSP account after a contract correction, lookup deferral without version bump, rejected API keys logged without the key (`uri="UNKNOWN"` metric), actuator only on the management port, channel isolation, **raw DB row contains no customer data** |
+| `HttpSandboxPspIntegrationTest` | real PostgreSQL + `mode=http` against the stub: authorize → capture → refund through the REST API, PSP keys `<id>:authorize`, `<id>:capture:<amount>`, `<id>:refund:<key>`, no in-process PSP bean left |
+
+## Observability
+
+`/actuator/prometheus` on the management port 8081 (`management.server.port`, never the API port 8080). Business metrics are recorded in the adapters, so the domain
+and the application stay free of Micrometer. Labels are bounded sets only: never a payment id, a merchant, a PSP
+reference or a PSP reason code.
+
+| Metric (Prometheus) | Labels | Recorded by |
+|---|---|---|
+| `payment_psp_requests_seconds` (histogram) | `psp`, `operation` (authorize, capture, void, refund, lookup), `outcome` (approved, declined, invalid_payload, unavailable, error; lookup: found, not_found, unavailable, unsupported) | `MeteredPspAdapter`, decorator of the PSP port |
+| `payment_psp_approved_amount_minor_total` | `psp`, `operation`, `currency` | `MeteredPspAdapter` (approvals seen, replays included: `payment_operation` stays the accounting record) |
+| `payment_reconciliation_runs_seconds` | `result` (success, error) | `ReconciliationScheduler` |
+| `payment_reconciliation_outcomes_total` | `operation`, `resolution` | `ReconciliationScheduler` |
+| `payment_reconciliation_manual_review_payments` (gauge, last run only: capped by the batch size, each payment reported once per `manual-review-backoff`) | | `ReconciliationScheduler` |
+| `payment_reconciliation_stale_payments` (gauge, backlog) | | `ReconciliationScheduler` (count of every unresolved payment past `max-age`, deferred ones included) |
+| `payment_reconciliation_last_success_seconds` (gauge, epoch s) | | `ReconciliationScheduler` |
+| `http_server_requests_seconds` (histogram) | Spring MVC defaults (requests rejected by the API-key filter: `uri="UNKNOWN"`) | Spring Boot |
+
+Alert rules: [`files/payment-alerts.rules.yml`](./deploy/helm/payment-app/files/payment-alerts.rules.yml) (metrics
+absent / scrape failing, reconciliation gauge absent, PSP unknown-outcome ratio, PSP p95, undecryptable payloads,
+decline ratio, lookup not-found ratio, job stalled, manual review, stale backlog, job errors, expired operations
+(refunds critical), API 5xx, 401 / 403 bursts). Dashboard: [`files/payment-dashboard.json`](./deploy/helm/payment-app/files/payment-dashboard.json).
+Both are deployed by the chart as a `PrometheusRule` and a Grafana sidecar ConfigMap, with a `PodMonitor`
+(`monitoring.*`, off by default: they need the Prometheus Operator CRDs).
 
 ## Roadmap
 
-- [x] Hexagonal domain, AES-256-GCM payload, PSP routing port + sandbox connector
-- [x] PostgreSQL schema (Flyway), DB-enforced idempotency, operation journal
-- [x] Unit, architecture and Testcontainers integration tests
-- [x] ADRs, `CLAUDE.md`, `AI.md`
-- [x] Multi-stage `Dockerfile`, app service in `docker-compose.yml`
-- [x] Kubernetes manifests on `kind` (Deployment, Service, ConfigMap, Secret, probes, limits)
-- [ ] Observability: Micrometer business metrics, Prometheus, Grafana dashboard, alert rules (logs are already ECS JSON)
-- [ ] GitHub Actions: build, tests, image, deploy to kind
-- [ ] SQL performance: 1M+ rows, merchant reporting queries, index + `EXPLAIN ANALYZE` before/after
-- [ ] Reconciliation job for stale `INITIATED` payments; outbox for back-office operations
-- [ ] Helm chart, then ArgoCD; Terraform
+Java / application batches are done and reviewed in the main session. Infra and delivery batches (Terraform, Helm,
+CI, cluster), marked 🔁, go through the [ADR-0005](./docs/adr/0005-multi-agent-review-loop.md) loop. One line = one
+small batch, in order. Revised 2026-11-29: Java first, each item lists what it needs.
+
+### Done
+- [x] Hexagonal domain + ArchUnit, state machine in `PaymentTransaction`, AES-256-GCM payload bound to merchant +
+  idempotency key, PSP routing port + sandbox connector
+- [x] PostgreSQL / Flyway, DB-enforced idempotency + request fingerprint, operation journal, money invariants as
+  `CHECK` constraints
+- [x] PSP call outside the transaction: pending-operation claim, optimistic locking
+  ([ADR-0004](./docs/adr/0004-psp-call-outside-transaction.md))
+- [x] Reconciliation job (replay with the same PSP idempotency key) + PSP status lookup past `max-age` (expire,
+  manual review only for PSPs without lookup)
+- [x] Channel isolation, merchant scope taken from the credential (other merchant → 404)
+- [x] Observability: Micrometer business metrics, Prometheus alert rules, Grafana dashboard, ECS JSON logs, see
+  [Observability](#observability)
+- [x] Tests: unit, ArchUnit, Testcontainers integration (concurrency, lost PSP answers, no plaintext in DB)
+- [x] Docker, kind manifests, Helm chart, Terraform for Azure (AKS, PostgreSQL, Key Vault, ACR, FQDN egress,
+  [ADR-0006](./docs/adr/0006-azure-target-infrastructure.md)), Spring Boot 4.2
+- [x] Passwordless Postgres for the app (Entra ID), ESO admission policy, AKS RBAC limited to two principals
+- [x] CI: Maven verify, Helm checks, Terraform fmt / validate / test / plan / apply (OIDC), gitleaks history scan
+
+### Phase 0 — Housekeeping
+- [ ] LICENSE + threat model `docs/threat-model.md` (data flows, trust boundaries, STRIDE per boundary, links to
+  ADRs). Why: orders the items below by risk.
+
+### Phase 1 — Real PSP integration (Java)
+- [x] HTTP transport for the sandbox PSP: `RestClient`, explicit connect / read timeouts, error → `Unavailable`,
+  contract tests against a JDK `HttpServer` stub (WireMock not used: no new dependency). Default mode stays
+  `simulated`; no Helm / Terraform change yet (the stub host joins the dev egress list when deployed, ADR-0006).
+- [ ] Resilience per PSP: circuit breaker (open → `Unavailable` → 503, never a decline) + bulkhead + metrics.
+  Needs: HTTP transport.
+- [ ] Second connector modelled on a public PSP API (manual capture, `Idempotency-Key`, lookup by merchant
+  reference), contract tests from its docs; check that its "not found" comes from a durable record (ADR-0004).
+  Needs: HTTP transport. Proves "one new connector, nothing else changes".
+- [ ] Inbound PSP webhooks: HMAC signature (constant-time), timestamp window, dedupe by event id, applied through the
+  `PspCalls` transitions; reconciliation becomes the fallback. Needs: second connector, Spring Security.
+
+### Phase 2 — Channel security (Java)
+- [ ] Spring Security: API keys as an `AuthenticationProvider`, one `SecurityFilterChain` per channel, same
+  ProblemDetails; BOLA test parameterized over every endpoint and both channels.
+- [ ] OAuth2 client credentials (JWT resource server): Entra ID app roles `payments.authorize` / `payments.manage`,
+  merchant from a claim, local issuer in tests, API keys only in profile `local`. Needs: Spring Security. Replaces
+  the mTLS option (mTLS is ingress / mesh configuration rather than Java).
+- [ ] Rate limiting per consumer (token bucket, 429 + `Retry-After` ProblemDetail). Needs: Spring Security.
+
+### Phase 3 — Domain and test depth (Java)
+- [ ] Property-based tests (jqwik) on `PaymentTransaction`: any sequence keeps `refunded ≤ captured ≤ amount` and
+  legal transitions only.
+- [ ] Mutation testing (PIT) on `domain` + `application`, threshold enforced in CI.
+- [ ] Capture rules ADR + code: partial capture releases the remainder, authorization expiry (auto-void or expire
+  through the reconciliation job).
+- [ ] OpenAPI contract, test that every response (ProblemDetail included) matches it.
+
+### Phase 4 — Data at scale (Java + SQL)
+- [ ] Merchant list endpoint `GET /merchant/payments` (status, date range, keyset pagination); the demo back-office
+  drops localStorage.
+- [ ] SQL performance: 1M+ rows generator, reporting queries, indexes with `EXPLAIN (ANALYZE, BUFFERS)` before /
+  after recorded in an ADR. Needs: list endpoint.
+- [ ] Reconciliation batch with `FOR UPDATE SKIP LOCKED` (ends N replicas × the same PSP call, ADR-0004).
+- [ ] Load test (Gatling or k6) with PSP latency injected: prove that the pool is sized by DB work, not PSP latency
+  (ADR-0004). Needs: HTTP transport, resilience.
+
+### Phase 5 — Consumer data lifecycle (Java, then 🔁 for Key Vault)
+- [ ] Retention: purge `encrypted_payload` of terminal payments after N days (scheduled job, metric). No KMS yet.
+- [ ] Transactional outbox: payment events (also from webhooks and reconciliation) → signed merchant notifications,
+  at-least-once, retry with backoff. Needs: webhooks.
+- [ ] Envelope encryption: per-payment DEK wrapped by a KEK behind a `KeyWrapPort` (local KEK, Azure Key Vault
+  `unwrapKey` adapter), consumers encrypt to the API public key; crypto-shred = delete the wrapped DEK. Revises
+  ADR-0002 and ADR-0006 (app identity gets unwrap-only on one key). 🔁 for the Terraform / Helm part.
+
+### Phase 6 — Delivery and supply chain 🔁
+- [ ] CI image build: SBOM (CycloneDX), vulnerability scan, push by digest, signing + provenance attestation.
+- [ ] Ingress for the API (AKS application routing or Application Gateway for Containers, TLS, WAF): needed by the
+  channels and the PSP webhooks.
+- [ ] GitOps with Argo CD on kind (chart from the repo, image by digest), then signature verification at admission.
+- [ ] Deploy to AKS dev from CI (only if the Azure spend is accepted: ADR-0006 is validated offline, never applied).
+
+### Phase 7 — Platform hardening 🔁 (needs a real tenant / cluster)
+- [ ] Migrator on Entra ID, then `password_auth_enabled = false` (makes a separate migrator vault unnecessary).
+- [ ] DR: geo-redundant Postgres backup in prod, restore drill with RPO / RTO.
+- [ ] Azure Firewall in prod (PCI-DSS 1.3 / 1.4), Tenant Restrictions v2, PIM on the admin group, cluster-side prod
+  guards.
+- [ ] Chores: `parent_id` → `user_assigned_identity_id`, `postgres-ca` ConfigMap, DNS smoke test.
 
 ## How it is built: multi-agent review loop → [ADR-0005](./docs/adr/0005-multi-agent-review-loop.md)
 

@@ -1,7 +1,7 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $np := .Values.networkPolicy }}
 {{- if $np.defaultDeny }}
-# Zéro confiance : tout trafic entrant et sortant est refusé dans le namespace, sauf ce qui est autorisé ensuite.
+# Zero trust: all ingress and egress in the namespace is denied, except what is allowed below.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -30,7 +30,7 @@ spec:
   policyTypes:
     - Ingress
     - Egress
-  # Entrée : 8080 uniquement (l'authentification se fait par API key), depuis l'ingress controller si précisé.
+  # Ingress: 8080 only (authentication is by API key), from the ingress controller when set.
   ingress:
     - ports:
         - protocol: TCP
@@ -44,7 +44,7 @@ spec:
         {{- end }}
       {{- end }}
     {{- with $np.ingress.monitoringNamespaces }}
-    # Actuator : uniquement depuis le monitoring (les probes du kubelet ne passent pas par les NetworkPolicy).
+    # Actuator: from monitoring only (kubelet probes are not subject to NetworkPolicies).
     - ports:
         - protocol: TCP
           port: {{ $.Values.management.port }}
@@ -55,11 +55,11 @@ spec:
               kubernetes.io/metadata.name: {{ . }}
         {{- end }}
     {{- end }}
-  # Sortie : DNS, Postgres, HTTPS vers Internet (PSP). Pas besoin de Key Vault : c'est External Secrets qui le lit.
-  # Avec egress.fqdn.enabled, le HTTPS sortant n'est autorisé QUE par la CiliumNetworkPolicy (FQDN des PSP) : la
-  # règle ipBlock Internet n'est pas rendue (les politiques s'additionnent, elle annulerait le filtrage par nom).
-  # Pour la même raison, le DNS n'y est plus autorisé : une autorisation L4 du port 53 rendrait toutes les requêtes
-  # DNS permises malgré la liste rules.dns de la CiliumNetworkPolicy (qui autorise alors seule le DNS).
+  # Egress: DNS, Postgres, HTTPS to the Internet (PSPs). No Key Vault: External Secrets reads it, not the app.
+  # With egress.fqdn.enabled, outbound HTTPS is ONLY allowed by the CiliumNetworkPolicy (PSP FQDNs): the Internet
+  # ipBlock rule is not rendered (policies are additive, it would cancel name filtering).
+  # For the same reason DNS is not allowed here either: an L4 allow on port 53 would permit every DNS query despite
+  # the rules.dns list of the CiliumNetworkPolicy (which then is the only thing allowing DNS).
   egress:
     {{- if not $np.egress.fqdn.enabled }}
     - to:

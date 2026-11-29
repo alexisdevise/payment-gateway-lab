@@ -1,4 +1,4 @@
-# Tests du module PostgreSQL, hors ligne (provider simulé).
+# PostgreSQL module tests, offline (mocked provider).
 
 mock_provider "azurerm" {}
 
@@ -18,22 +18,22 @@ run "par_defaut_sans_ha_et_prive" {
 
   assert {
     condition     = length(azurerm_postgresql_flexible_server.this.high_availability) == 0
-    error_message = "Le bloc high_availability doit être absent par défaut."
+    error_message = "The high_availability block must be absent by default."
   }
 
   assert {
     condition     = azurerm_postgresql_flexible_server.this.public_network_access_enabled == false
-    error_message = "Le serveur ne doit jamais être exposé publiquement."
+    error_message = "The server must never be publicly exposed."
   }
 
   assert {
     condition     = azurerm_postgresql_flexible_server.this.authentication[0].active_directory_auth_enabled == true
-    error_message = "L'auth Entra ID doit être activée (cible passwordless)."
+    error_message = "Entra ID auth must be enabled (passwordless target)."
   }
 
   assert {
     condition     = azurerm_postgresql_flexible_server_database.this.name == "payment_db"
-    error_message = "La base doit s'appeler payment_db, comme en local."
+    error_message = "The database must be named payment_db, as locally."
   }
 }
 
@@ -47,7 +47,7 @@ run "ha_zonale_en_general_purpose" {
 
   assert {
     condition     = azurerm_postgresql_flexible_server.this.high_availability[0].mode == "ZoneRedundant"
-    error_message = "Avec high_availability = true, le mode ZoneRedundant est attendu."
+    error_message = "With high_availability = true, ZoneRedundant mode is expected."
   }
 }
 
@@ -90,12 +90,12 @@ run "admin_entra_groupe_et_mot_de_passe_residuel" {
       && azurerm_postgresql_flexible_server_active_directory_administrator.this["grp-payment-dba-test"].object_id == "00000000-0000-0000-0000-000000000008"
       && azurerm_postgresql_flexible_server_active_directory_administrator.this["grp-payment-dba-test"].tenant_id == "00000000-0000-0000-0000-000000000001"
     )
-    error_message = "L'administrateur Entra doit reprendre le groupe passé (type, object id) et le tenant du serveur."
+    error_message = "The Entra administrator must match the given group (type, object id) and the server tenant."
   }
 
   assert {
     condition     = azurerm_postgresql_flexible_server.this.authentication[0].password_auth_enabled == true
-    error_message = "Résiduel attendu : auth par mot de passe encore active (migrateur payment_migrator, pgadmin)."
+    error_message = "Expected residual: password auth still enabled (migrator payment_migrator, pgadmin)."
   }
 }
 

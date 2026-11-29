@@ -28,6 +28,8 @@ logging:
       console: ecs   # JSON logs (Elastic Common Schema), ready for Loki/ELK
 
 management:
+  server:
+    port: 8081   # actuator (health, prometheus, metrics) never on the API port 8080; the Helm chart sets the same
   endpoints:
     web:
       exposure:
@@ -39,6 +41,9 @@ management:
   metrics:
     tags:
       application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true   # API p95 in the dashboard; payment.psp.requests sets its own (MeteredPspAdapter)
 
 # Secrets have NO default here: the app fails fast if they are not injected (K8s Secret / env vars).
 # For local runs use the "local" profile (application-local.yml, dev-only values).
@@ -46,3 +51,26 @@ payment:
   crypto:
     keys: {}
   consumers: []
+  # Sandbox PSP transport (SandboxPspProperties, validated at startup).
+  psp:
+    sandbox:
+      mode: simulated      # simulated: in-process, no network (demo, tests) | http: HttpSandboxPspApi (wire format in its javadoc)
+      # http mode only:
+      # base-url: https://psp-sandbox.example.invalid   # https required; plain http only for localhost / 127.0.0.1
+      connect-timeout: 2s  # TCP + TLS: a sub-limit inside read-timeout
+      read-timeout: 10s    # total deadline of one call (connect, send, headers, body: Spring 7.1 starts it at send)
+      # connect-timeout + read-timeout must be <= 1/4 of payment.reconciliation.min-age (ADR-0004)
+      # api-key-file: /var/run/secrets/psp/sandbox-api-key   # config-tree style mounted Secret; never an env var, never logged
+  # Background job resolving payments left INITIATED or with a pending capture / void / refund (client never retried).
+  # Safe on several replicas (optimistic lock + PSP idempotency keys, ADR-0004). Never runs in migrate-only mode.
+  reconciliation:
+    enabled: true
+    initial-delay: 30s
+    fixed-delay: 60s     # pause between the end of a run and the next one
+    min-age: 5m          # untouched for this long before a replay: well above the PSP call timeout
+    max-age: 24h         # no replay past this age of the first PSP attempt (below the PSP idempotency-key retention): PSP status lookup instead
+    batch-size: 100      # payments replayed per run, and payments looked up per run
+    # Past max-age, a lookup that resolves nothing defers the payment (next_lookup_at, job metadata: no version bump),
+    # so the same oldest payments cannot fill every batch and newer ones still get looked up.
+    lookup-retry-backoff: 5m     # after a lookup answered "unavailable" or failed with an error
+    manual-review-backoff: 1h    # after "no lookup at this PSP" (manual review): reported again at this pace

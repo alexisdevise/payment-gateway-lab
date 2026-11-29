@@ -3,19 +3,27 @@ package com.alexis.payment.config;
 import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationFilter;
 import com.alexis.payment.adapter.in.web.security.ConsumerProperties;
 import com.alexis.payment.adapter.out.crypto.AesGcmPayloadCipher;
+import com.alexis.payment.adapter.out.psp.MeteredPspAdapter;
 import com.alexis.payment.adapter.out.psp.PspConnector;
 import com.alexis.payment.adapter.out.psp.RoutingPspAdapter;
+import com.alexis.payment.adapter.in.scheduling.ReconciliationProperties;
+import com.alexis.payment.adapter.out.psp.sandbox.HttpSandboxPspApi;
+import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspApi;
 import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspConnector;
+import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspProperties;
 import com.alexis.payment.adapter.out.psp.sandbox.SimulatedSandboxPspApi;
 import com.alexis.payment.application.PaymentService;
+import com.alexis.payment.application.ReconciliationService;
 import com.alexis.payment.domain.port.out.PaymentRepositoryPort;
 import com.alexis.payment.domain.port.out.PspAdapterPort;
 import com.alexis.payment.domain.port.out.PspContractPort;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Clock;
 import java.util.List;
@@ -38,27 +46,62 @@ class PaymentConfiguration {
         return new PaymentService(payments, contracts, psp, clock);
     }
 
+    /** Always defined; the scheduler that triggers it is optional (ReconciliationSchedulingConfiguration). */
+    @Bean
+    ReconciliationService reconciliationService(PaymentRepositoryPort payments, PspContractPort contracts,
+                                                PspAdapterPort psp, Clock clock) {
+        return new ReconciliationService(payments, contracts, psp, clock);
+    }
+
     @Bean
     AesGcmPayloadCipher payloadCipher(CryptoProperties properties) {
         return new AesGcmPayloadCipher(properties.keys());
     }
 
+    /** Default ({@code payment.psp.sandbox.mode=simulated} or unset): the PSP runs in-process, no network. */
     @Bean
-    SandboxPspConnector sandboxPspConnector(AesGcmPayloadCipher cipher, ObjectMapper objectMapper) {
-        return new SandboxPspConnector(cipher, objectMapper, new SimulatedSandboxPspApi());
+    @ConditionalOnProperty(name = "payment.psp.sandbox.mode", havingValue = "simulated", matchIfMissing = true)
+    SimulatedSandboxPspApi simulatedSandboxPspApi() {
+        return new SimulatedSandboxPspApi();
     }
 
-    /** Primary: connectors also implement PspAdapterPort, but the application must only see the router. */
+    /**
+     * {@code payment.psp.sandbox.mode=http}: the sandbox PSP over HTTP. Fails the startup if the call timeout is not
+     * well below the reconciliation min-age (ADR-0004) or if the API key file cannot be read. Closed on shutdown
+     * (inferred close()).
+     */
+    @Bean
+    @ConditionalOnProperty(name = "payment.psp.sandbox.mode", havingValue = "http")
+    HttpSandboxPspApi httpSandboxPspApi(SandboxPspProperties sandbox, ReconciliationProperties reconciliation) {
+        sandbox.requireCallTimeoutWellBelow(reconciliation.minAge());
+        return new HttpSandboxPspApi(sandbox.baseUrl(), sandbox.connectTimeout(), sandbox.readTimeout(),
+                sandbox.readApiKey());
+    }
+
+    /**
+     * {@code sandbox} is injected so the properties are always bound and validated: a mistyped mode (neither bean
+     * above) fails the startup with the binding error rather than with a missing SandboxPspApi bean.
+     */
+    @Bean
+    SandboxPspConnector sandboxPspConnector(AesGcmPayloadCipher cipher, JsonMapper jsonMapper,
+                                            SandboxPspProperties sandbox, SandboxPspApi sandboxPspApi) {
+        return new SandboxPspConnector(cipher, jsonMapper, sandboxPspApi);
+    }
+
+    /**
+     * Primary: connectors also implement PspAdapterPort, but the application must only see the router, wrapped in
+     * the metrics decorator.
+     */
     @Bean
     @Primary
-    PspAdapterPort pspAdapter(List<PspConnector> connectors) {
-        return new RoutingPspAdapter(connectors);
+    PspAdapterPort pspAdapter(List<PspConnector> connectors, MeterRegistry meterRegistry) {
+        return new MeteredPspAdapter(new RoutingPspAdapter(connectors), meterRegistry);
     }
 
     @Bean
     FilterRegistrationBean<ApiKeyAuthenticationFilter> apiKeyFilter(ConsumerProperties consumers,
-                                                                    ObjectMapper objectMapper) {
-        var registration = new FilterRegistrationBean<>(new ApiKeyAuthenticationFilter(consumers, objectMapper));
+                                                                    JsonMapper jsonMapper) {
+        var registration = new FilterRegistrationBean<>(new ApiKeyAuthenticationFilter(consumers, jsonMapper));
         registration.addUrlPatterns("/api/*");
         return registration;
     }

@@ -1,18 +1,18 @@
 {{- include "payment-app.guards" . }}
 {{- if .Values.migrations.job.enabled }}
 {{- /*
-Mode Job : tout ce dont le Job a besoin est un hook Helm pre-install,pre-upgrade, créé AVANT lui (poids -10 / -5)
-et donc avant les ressources ordinaires de la release (ServiceAccount et SecretStore de l'appli compris). Ainsi le
-Job tourne aussi bien au premier install qu'au passage du mode 1 au mode 2 sur une release existante.
-Nettoyage : les objets qui portent les identifiants du migrateur (ExternalSecret, donc le Secret qu'il possède,
-SecretStore et ServiceAccount d'External Secrets) ont aussi "hook-succeeded" : supprimés après le passage. Helm ne
-supprime les hooks "hook-succeeded" qu'une fois TOUS les hooks de la phase réussis (Job compris) : à confirmer sur
-un vrai cluster. Après un échec, ils restent (et "helm uninstall" ne suit pas les hooks) : nettoyage manuel par le
-label app.kubernetes.io/component=migrations.
+Job mode: everything the Job needs is a pre-install,pre-upgrade Helm hook created BEFORE it (weights -10 / -5),
+hence before the ordinary release resources (including the app ServiceAccount and SecretStore). So the Job works
+both on the first install and when an existing release moves from mode 1 to mode 2.
+Cleanup: the objects that carry the migrator credentials (the ExternalSecret, hence the Secret it owns, and the
+External Secrets SecretStore and ServiceAccount) also have "hook-succeeded" and are deleted afterwards. Helm only
+deletes "hook-succeeded" hooks once ALL hooks of the phase succeeded (Job included): to be confirmed on a real
+cluster. After a failure they stay (and "helm uninstall" ignores hooks): clean up by hand with the label
+app.kubernetes.io/component=migrations.
 */}}
 {{- $hookPre := "pre-install,pre-upgrade" }}
-# ServiceAccount utilisé par External Secrets pour lire Key Vault au nom des migrations (Workload Identity :
-# identité ESO, identité fédérée "payment-migrations-eso" créée par Terraform). Aucun pod ne tourne avec.
+# ServiceAccount used by External Secrets to read Key Vault for the migrations (Workload Identity: ESO identity,
+# federated identity "payment-migrations-eso" created by Terraform). No pod runs as it.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -25,7 +25,7 @@ metadata:
     helm.sh/hook: {{ $hookPre }}
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
-    azure.workload.identity/client-id: {{ required "secrets.externalSecrets.workloadIdentity.clientId est requis" .Values.secrets.externalSecrets.workloadIdentity.clientId | quote }}
+    azure.workload.identity/client-id: {{ required "secrets.externalSecrets.workloadIdentity.clientId is required" .Values.secrets.externalSecrets.workloadIdentity.clientId | quote }}
     {{- with (.Values.secrets.externalSecrets.workloadIdentity.tenantId | default .Values.serviceAccount.workloadIdentity.tenantId) }}
     azure.workload.identity/tenant-id: {{ . | quote }}
     {{- end }}
@@ -47,11 +47,11 @@ spec:
   provider:
     azurekv:
       authType: WorkloadIdentity
-      vaultUrl: {{ required "secrets.externalSecrets.vaultUrl est requis" .Values.secrets.externalSecrets.vaultUrl | quote }}
+      vaultUrl: {{ required "secrets.externalSecrets.vaultUrl is required" .Values.secrets.externalSecrets.vaultUrl | quote }}
       serviceAccountRef:
         name: payment-migrations-eso
 ---
-# Identifiants du rôle payment_migrator, dans un Secret à part que SEUL le Job de migration monte.
+# Credentials of the payment_migrator role, in a separate Secret that ONLY the migration Job mounts.
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
@@ -62,7 +62,7 @@ metadata:
     app.kubernetes.io/component: migrations
   annotations:
     helm.sh/hook: {{ $hookPre }}
-    helm.sh/hook-weight: "-5" # après le SecretStore (-10)
+    helm.sh/hook-weight: "-5" # after the SecretStore (-10)
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   refreshInterval: {{ .Values.secrets.externalSecrets.refreshInterval }}
@@ -80,7 +80,7 @@ spec:
       remoteRef:
         key: {{ .Values.secrets.externalSecrets.migratorKeys.password }}
 ---
-# ServiceAccount du Job : sans Workload Identity, sans token Kubernetes. Il ne parle qu'à Postgres.
+# Job ServiceAccount: no Workload Identity, no Kubernetes token. It only talks to Postgres.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -96,8 +96,8 @@ metadata:
 automountServiceAccountToken: false
 {{- if .Values.networkPolicy.enabled }}
 ---
-# Le Job n'accepte aucune connexion entrante et ne sort que vers le DNS et Postgres. Hook lui aussi : il doit
-# exister avant le Job quand le namespace est en refus par défaut.
+# The Job accepts no inbound connection and only goes out to DNS and Postgres. Also a hook: it must exist before
+# the Job when the namespace is default-deny.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -146,8 +146,8 @@ spec:
           port: {{ .Values.networkPolicy.egress.postgres.port }}
 {{- if .Values.networkPolicy.egress.fqdn.enabled }}
 ---
-# DNS du Job par le proxy DNS de Cilium, limité à l'hôte Postgres et aux noms du cluster (le Job détient les
-# identifiants DDL : pas d'exfiltration par DNS). Aucun HTTPS sortant : le Job ne parle qu'à Postgres.
+# Job DNS through the Cilium DNS proxy, limited to the Postgres host and cluster names (the Job holds the DDL
+# credentials: no DNS exfiltration). No outbound HTTPS: the Job only talks to Postgres.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -161,7 +161,7 @@ metadata:
     helm.sh/hook-weight: "-10"
     helm.sh/hook-delete-policy: before-hook-creation
 spec:
-  description: "payment-migrations : DNS limité à Postgres et au cluster"
+  description: "payment-migrations: DNS limited to Postgres and the cluster"
   endpointSelector:
     matchLabels:
       app.kubernetes.io/name: payment-migrations
@@ -182,10 +182,10 @@ spec:
 {{- end }}
 {{- end }}
 ---
-# Job Flyway : pre-install et pre-upgrade, le schéma est migré AVANT que l'appli (nouvelle version) ne démarre.
-# Délai de synchronisation d'External Secrets : tant que le Secret n'existe pas, le pod reste en
-# CreateContainerConfigError, ce qui ne compte pas comme un échec ; activeDeadlineSeconds borne l'attente totale.
-# Lancer helm avec un --timeout supérieur à activeDeadlineSeconds (ex. --timeout 20m).
+# Flyway Job: pre-install and pre-upgrade, so the schema is migrated BEFORE the new app version starts.
+# External Secrets sync delay: until the Secret exists the pod stays in CreateContainerConfigError, which does not
+# count as a failure; activeDeadlineSeconds bounds the total wait.
+# Run helm with a --timeout longer than activeDeadlineSeconds (e.g. --timeout 20m).
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -211,12 +211,12 @@ spec:
       restartPolicy: Never
       serviceAccountName: payment-migrations
       {{- if and .Values.networkPolicy.enabled .Values.networkPolicy.egress.fqdn.enabled }}
-      # Filtrage FQDN : ndots "1" est OBLIGATOIRE, pas une optimisation. Le proxy DNS de Cilium répond REFUSED à
-      # tout nom non autorisé, et glibc arrête la liste de recherche sur REFUSED. Avec ndots 5 (défaut Kubernetes),
-      # psql-x.postgres.database.azure.com serait d'abord demandé en psql-x...azure.com.payment.svc.cluster.local :
-      # REFUSED, et le vrai nom ne serait jamais résolu. Avec ndots 1, un nom qui contient un point est demandé tel
-      # quel. Seuls marchent : les FQDN autorisés, et les noms courts d'un namespace listé dans clusterDnsNames
-      # ("*.<ns>.svc.cluster.local", le premier domaine de recherche).
+      # FQDN filtering: ndots "1" is REQUIRED, not an optimisation. The Cilium DNS proxy answers REFUSED for any name
+      # not allowed, and glibc stops walking the search list on REFUSED. With ndots 5 (Kubernetes default),
+      # psql-x.postgres.database.azure.com would first be queried as psql-x...azure.com.payment.svc.cluster.local:
+      # REFUSED, and the real name would never resolve. With ndots 1, a name containing a dot is queried as is.
+      # Only allowed FQDNs work, plus short names of a namespace listed in clusterDnsNames
+      # ("*.<ns>.svc.cluster.local", the first search domain).
       dnsConfig:
         options:
           - name: ndots
@@ -243,8 +243,8 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-          # Configuration lue dans les values de CETTE release (pas dans la ConfigMap de l'appli, qui en
-          # pre-upgrade est encore celle de la release précédente : changer config.dbUrl migrerait l'ancienne base).
+          # Config read from the values of THIS release, not from the app ConfigMap, which in pre-upgrade is still
+          # the previous release's (changing config.dbUrl would migrate the old database).
           env:
             - name: SPRING_PROFILES_ACTIVE
               value: {{ .Values.config.springProfilesActive | quote }}
@@ -252,13 +252,13 @@ spec:
               value: {{ include "payment-app.dbUrl" (dict "root" . "app" false) | quote }}
             - name: AZMON_COLLECT_ENV
               value: "false"
-            # Mode migrate-only de l'appli (MigrateOnlyApplication) : DataSource + Flyway seulement, sans serveur
-            # web, ni clés, ni consommateurs ; le processus sort avec 0 (schéma à jour) ou 1 (échec).
+            # App migrate-only mode (MigrateOnlyApplication): DataSource + Flyway only, no web server, keys or
+            # consumers; the process exits with 0 (schema up to date) or 1 (failure).
             - name: PAYMENT_MIGRATE_ONLY
               value: "true"
             - name: SPRING_FLYWAY_ENABLED
               value: "true"
-            # Identifiants du migrateur en fichiers (DB_USER / DB_PASSWORD), comme pour l'appli.
+            # Migrator credentials as files (DB_USER / DB_PASSWORD), as for the app.
             - name: SPRING_CONFIG_IMPORT
               value: optional:configtree:/run/secrets/payment/
           volumeMounts:

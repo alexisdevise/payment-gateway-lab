@@ -7,7 +7,7 @@ output "fqdn" {
 }
 
 output "jdbc_url" {
-  description = "Valeur de DB_URL pour l'appli (TLS obligatoire côté serveur)."
+  description = "DB_URL value for the app (TLS enforced server-side)."
   value       = "jdbc:postgresql://${azurerm_postgresql_flexible_server.this.fqdn}:5432/${azurerm_postgresql_flexible_server_database.this.name}?sslmode=require"
 }
 

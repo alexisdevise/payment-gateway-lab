@@ -1,11 +1,11 @@
 terraform {
-  # 1.11 : attributs write-only + ressources éphémères (mot de passe DB jamais dans le state).
+  # 1.11: write-only attributes + ephemeral resources (the DB password never reaches the state).
   required_version = ">= 1.11"
 
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "~> 4.45" # ~> : accepte les 4.x >= 4.45 (ACNS du module AKS), refuse une 5.0 (changements cassants)
+      version = "~> 4.45" # ~>: accepts 4.x >= 4.45 (ACNS in the AKS module), rejects 5.0 (breaking changes)
     }
     random = {
       source  = "hashicorp/random"
@@ -16,5 +16,5 @@ terraform {
       version = "~> 0.13"
     }
   }
-  # Le fichier .terraform.lock.hcl (versions exactes + hash des providers) est commité : même provider partout.
+  # .terraform.lock.hcl (exact versions + provider hashes) is committed: same provider everywhere.
 }

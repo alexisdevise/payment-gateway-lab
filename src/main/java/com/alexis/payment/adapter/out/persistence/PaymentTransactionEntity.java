@@ -44,6 +44,10 @@ public class PaymentTransactionEntity {
     @Column(name = "psp_code", nullable = false, updatable = false)
     private String pspCode;
 
+    /** PSP account the authorization was sent on (V3). Null for older rows that had no matching contract. */
+    @Column(name = "psp_merchant_account_ref", updatable = false)
+    private String pspMerchantAccountRef;
+
     @Column(name = "psp_token", nullable = false, updatable = false)
     private String pspToken;
 
@@ -59,6 +63,26 @@ public class PaymentTransactionEntity {
 
     @Column(name = "failure_code")
     private String failureCode;
+
+    @Column(name = "pending_op_type")
+    private String pendingOpType;
+
+    @Column(name = "pending_op_amount_minor")
+    private Long pendingOpAmountMinor;
+
+    @Column(name = "pending_op_key")
+    private String pendingOpKey;
+
+    @Column(name = "pending_op_started_at")
+    private Instant pendingOpStartedAt;
+
+    /**
+     * Reconciliation job metadata (V3), read-only for the entity: only written by
+     * {@link PaymentTransactionJpaRepository#deferLookup}, a bulk UPDATE that leaves version and updated_at alone, so
+     * a save of the aggregate can neither overwrite it nor be failed by it.
+     */
+    @Column(name = "next_lookup_at", insertable = false, updatable = false)
+    private Instant nextLookupAt;
 
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
@@ -94,6 +118,9 @@ public class PaymentTransactionEntity {
     void setRefundedMinor(long refundedMinor) { this.refundedMinor = refundedMinor; }
     String getPspCode() { return pspCode; }
     void setPspCode(String pspCode) { this.pspCode = pspCode; }
+    String getPspMerchantAccountRef() { return pspMerchantAccountRef; }
+    void setPspMerchantAccountRef(String pspMerchantAccountRef) { this.pspMerchantAccountRef = pspMerchantAccountRef; }
+    Instant getNextLookupAt() { return nextLookupAt; }
     String getPspToken() { return pspToken; }
     void setPspToken(String pspToken) { this.pspToken = pspToken; }
     String getPspReference() { return pspReference; }
@@ -104,6 +131,14 @@ public class PaymentTransactionEntity {
     void setPayloadKeyId(String payloadKeyId) { this.payloadKeyId = payloadKeyId; }
     String getFailureCode() { return failureCode; }
     void setFailureCode(String failureCode) { this.failureCode = failureCode; }
+    String getPendingOpType() { return pendingOpType; }
+    void setPendingOpType(String pendingOpType) { this.pendingOpType = pendingOpType; }
+    Long getPendingOpAmountMinor() { return pendingOpAmountMinor; }
+    void setPendingOpAmountMinor(Long pendingOpAmountMinor) { this.pendingOpAmountMinor = pendingOpAmountMinor; }
+    String getPendingOpKey() { return pendingOpKey; }
+    void setPendingOpKey(String pendingOpKey) { this.pendingOpKey = pendingOpKey; }
+    Instant getPendingOpStartedAt() { return pendingOpStartedAt; }
+    void setPendingOpStartedAt(Instant pendingOpStartedAt) { this.pendingOpStartedAt = pendingOpStartedAt; }
     Instant getCreatedAt() { return createdAt; }
     void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
     Instant getUpdatedAt() { return updatedAt; }

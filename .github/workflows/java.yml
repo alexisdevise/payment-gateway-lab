@@ -1,4 +1,4 @@
-# CI Java : compilation, tests unitaires, ArchUnit (règles du CLAUDE.md) et tests d'intégration Testcontainers.
+# Build, unit tests, ArchUnit (CLAUDE.md rules) and Testcontainers integration tests.
 name: java
 
 on:
@@ -23,11 +23,11 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-24.04 # Docker disponible : Testcontainers démarre PostgreSQL
+    runs-on: ubuntu-24.04 # ships Docker, which Testcontainers needs for PostgreSQL
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          persist-credentials: false # pas de jeton GitHub laissé dans .git/config
+          persist-credentials: false # no GitHub token left in .git/config
 
       - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:

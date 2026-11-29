@@ -28,6 +28,8 @@ import java.net.URI;
 import java.util.Base64;
 import java.util.UUID;
 
+import static com.alexis.payment.adapter.in.web.InvalidRequestException.parse;
+
 /** ECOMMERCE channel. */
 @RestController
 @RequestMapping("/api/v1/checkout/payments")
@@ -52,18 +54,25 @@ class CheckoutPaymentController {
     ResponseEntity<PaymentResponse> authorize(@RequestHeader(IDEMPOTENCY_HEADER) String idempotencyKey,
                                               @Valid @RequestBody AuthorizePaymentRequest body,
                                               @RequestAttribute(ConsumerPrincipal.REQUEST_ATTRIBUTE) ConsumerPrincipal consumer) {
-        AuthorizationResult result = authorize.authorize(new AuthorizePaymentCommand(
-                consumer.merchantId(),
-                new IdempotencyKey(idempotencyKey),
-                Money.of(body.amountMinor(), body.currency()),
-                new PspToken(body.pspToken()),
-                new EncryptedPayload(Base64.getDecoder().decode(body.encryptedConsumerPayload()), body.payloadKeyId())));
+        AuthorizationResult result = authorize.authorize(toCommand(idempotencyKey, body, consumer));
 
         PaymentResponse response = PaymentResponse.from(result.payment());
         return ResponseEntity.status(result.replayed() ? HttpStatus.OK : HttpStatus.CREATED)
                 .location(URI.create("/api/v1/checkout/payments/" + response.paymentId()))
                 .header(REPLAYED_HEADER, Boolean.toString(result.replayed()))
                 .body(response);
+    }
+
+    private static AuthorizePaymentCommand toCommand(String idempotencyKey, AuthorizePaymentRequest body,
+                                                     ConsumerPrincipal consumer) {
+        byte[] ciphertext = parse(() -> Base64.getDecoder().decode(body.encryptedConsumerPayload()),
+                "encrypted_consumer_payload must be valid base64");
+        return new AuthorizePaymentCommand(
+                consumer.merchantId(),
+                parse(() -> new IdempotencyKey(idempotencyKey)),
+                parse(() -> Money.of(body.amountMinor(), body.currency()), "currency must be a known ISO-4217 code"),
+                parse(() -> new PspToken(body.pspToken())),
+                parse(() -> new EncryptedPayload(ciphertext, body.payloadKeyId())));
     }
 
     @GetMapping("/{paymentId}")

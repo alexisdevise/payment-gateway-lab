@@ -1,6 +1,6 @@
 {{- if .Values.consumers }}
-# Registre des consommateurs (non secret). Le SHA-256 de chaque clé API reste un secret : ici, seulement un
-# placeholder ${<fichier>} résolu par Spring à partir des fichiers de /run/secrets/payment (configtree).
+# Consumer registry (not secret). The SHA-256 of each API key stays a secret: only a ${<file>} placeholder here,
+# resolved by Spring from the files in /run/secrets/payment (configtree).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,13 +13,13 @@ data:
     payment:
       consumers:
         {{- range .Values.consumers }}
-        {{- $file := required "consumers[].apiKeyFile est requis" .apiKeyFile }}
+        {{- $file := required "consumers[].apiKeyFile is required" .apiKeyFile }}
         {{- if not (regexMatch "^API_KEY_SHA256_[A-Z0-9_]+$" $file) }}
-        {{- fail (printf "consumers[].apiKeyFile %q : attendu API_KEY_SHA256_<NOM> (fichier de secret, jamais une valeur)" $file) }}
+        {{- fail (printf "consumers[].apiKeyFile %q: expected API_KEY_SHA256_<NAME> (a secret file name, never a value)" $file) }}
         {{- end }}
-        - id: {{ required "consumers[].id est requis" .id | quote }}
-          channel: {{ required "consumers[].channel est requis" .channel | quote }}
-          merchant-id: {{ required "consumers[].merchantId est requis" .merchantId | quote }}
+        - id: {{ required "consumers[].id is required" .id | quote }}
+          channel: {{ required "consumers[].channel is required" .channel | quote }}
+          merchant-id: {{ required "consumers[].merchantId is required" .merchantId | quote }}
           api-key-sha256: ${ {{- $file -}} }
         {{- end }}
 {{- end }}

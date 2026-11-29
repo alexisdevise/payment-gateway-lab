@@ -6,16 +6,20 @@ import com.alexis.payment.domain.exception.DomainException;
 import com.alexis.payment.domain.exception.IdempotencyConflictException;
 import com.alexis.payment.domain.exception.InvalidStateTransitionException;
 import com.alexis.payment.domain.exception.NoPspContractException;
+import com.alexis.payment.domain.exception.OperationInProgressException;
 import com.alexis.payment.domain.exception.PaymentNotFoundException;
 import com.alexis.payment.domain.exception.PspDeclinedException;
 import com.alexis.payment.domain.exception.PspUnavailableException;
+import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
@@ -33,12 +37,13 @@ class ProblemDetailsHandler extends ResponseEntityExceptionHandler {
             case PaymentNotFoundException ignored -> HttpStatus.NOT_FOUND;
             case InvalidStateTransitionException ignored -> HttpStatus.CONFLICT;
             case ConcurrentPaymentUpdateException ignored -> HttpStatus.CONFLICT;
-            case IdempotencyConflictException ignored -> HttpStatus.UNPROCESSABLE_ENTITY;
-            case AmountExceededException ignored -> HttpStatus.UNPROCESSABLE_ENTITY;
-            case NoPspContractException ignored -> HttpStatus.UNPROCESSABLE_ENTITY;
+            case OperationInProgressException ignored -> HttpStatus.CONFLICT;
+            case IdempotencyConflictException ignored -> HttpStatus.UNPROCESSABLE_CONTENT;
+            case AmountExceededException ignored -> HttpStatus.UNPROCESSABLE_CONTENT;
+            case NoPspContractException ignored -> HttpStatus.UNPROCESSABLE_CONTENT;
             case PspDeclinedException ignored -> HttpStatus.PAYMENT_REQUIRED;
             case PspUnavailableException ignored -> HttpStatus.SERVICE_UNAVAILABLE;
-            default -> HttpStatus.UNPROCESSABLE_ENTITY;
+            default -> HttpStatus.UNPROCESSABLE_CONTENT;
         };
         ResponseEntity.BodyBuilder response = ResponseEntity.status(status);
         if (status == HttpStatus.SERVICE_UNAVAILABLE) {
@@ -48,10 +53,35 @@ class ProblemDetailsHandler extends ResponseEntityExceptionHandler {
         return response.body(problem(status, e.code(), e.getMessage()));
     }
 
-    /** Value-object validation (bad currency, idempotency key format, base64...). */
-    @ExceptionHandler(IllegalArgumentException.class)
-    ResponseEntity<ProblemDetail> handleInvalidInput(IllegalArgumentException e) {
+    /** Raised by the controllers' request mapping: the message is worded for the client. */
+    @ExceptionHandler(InvalidRequestException.class)
+    ResponseEntity<ProblemDetail> handleInvalidRequest(InvalidRequestException e) {
         return ResponseEntity.badRequest().body(problem(HttpStatus.BAD_REQUEST, "invalid_request", e.getMessage()));
+    }
+
+    /**
+     * Fallback for an IllegalArgumentException that escaped request mapping (library, service...): still most likely
+     * bad input, but its message is not meant for the client, so it is only logged.
+     */
+    @ExceptionHandler(IllegalArgumentException.class)
+    ResponseEntity<ProblemDetail> handleIllegalArgument(IllegalArgumentException e) {
+        log.debug("Request rejected: {}", e.getMessage());
+        return ResponseEntity.badRequest().body(problem(HttpStatus.BAD_REQUEST, "invalid_request", "Invalid request"));
+    }
+
+    /**
+     * Last resort. Spring MVC's own exceptions keep their status: the more specific handlers inherited from
+     * {@link ResponseEntityExceptionHandler} take precedence, and {@code @ResponseStatus} exceptions are rethrown
+     * to {@code ResponseStatusExceptionResolver}. Logs method and path only, never the request body.
+     */
+    @ExceptionHandler(Exception.class)
+    ResponseEntity<ProblemDetail> handleUnexpected(Exception e, HttpServletRequest request) throws Exception {
+        if (AnnotatedElementUtils.hasAnnotation(e.getClass(), ResponseStatus.class)) {
+            throw e;
+        }
+        log.error("Unhandled exception on {} {}", request.getMethod(), request.getRequestURI(), e);
+        return ResponseEntity.internalServerError()
+                .body(problem(HttpStatus.INTERNAL_SERVER_ERROR, "internal_error", "An unexpected error occurred"));
     }
 
     private static ProblemDetail problem(HttpStatus status, String code, String detail) {

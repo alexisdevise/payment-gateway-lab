@@ -1,4 +1,4 @@
-# Lors d'une interruption VOLONTAIRE (drain, mise à jour du cluster), garde au moins minAvailable pods.
+# During a VOLUNTARY disruption (drain, cluster upgrade), keeps at least minAvailable pods.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

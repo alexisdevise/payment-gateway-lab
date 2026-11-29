@@ -1,4 +1,4 @@
-# Tests du module ACR, hors ligne (provider simulé).
+# ACR module tests, offline (mocked provider).
 
 mock_provider "azurerm" {}
 
@@ -18,17 +18,17 @@ run "basic_sans_private_endpoint" {
 
   assert {
     condition     = length(azurerm_private_endpoint.this) == 0
-    error_message = "Aucun Private Endpoint ne doit être créé par défaut."
+    error_message = "No Private Endpoint must be created by default."
   }
 
   assert {
     condition     = azurerm_container_registry.this.admin_enabled == false
-    error_message = "Le compte admin de l'ACR doit rester désactivé."
+    error_message = "The ACR admin account must stay disabled."
   }
 
   assert {
     condition     = azurerm_container_registry.this.public_network_access_enabled == true
-    error_message = "Hors Premium, l'accès public ne peut pas être coupé : il doit rester true."
+    error_message = "Outside Premium, public access cannot be disabled: it must stay true."
   }
 }
 
@@ -43,12 +43,12 @@ run "premium_avec_private_endpoint" {
 
   assert {
     condition     = length(azurerm_private_endpoint.this) == 1
-    error_message = "En Premium avec private_endpoint, un Private Endpoint est attendu."
+    error_message = "With Premium and private_endpoint, a Private Endpoint is expected."
   }
 
   assert {
     condition     = azurerm_container_registry.this.public_network_access_enabled == false
-    error_message = "En Premium, l'accès public doit suivre public_network_access_enabled."
+    error_message = "With Premium, public access must follow public_network_access_enabled."
   }
 }
 

@@ -26,8 +26,8 @@ Retries must be safe at two levels: between consumer and us, and between us and 
 ## Consequences
 - + Exactly-once *effect* without distributed transactions.
 - − Relies on PSPs honouring idempotency keys (all major ones do; the sandbox simulates it).
-- − If the consumer never retries, a payment can stay INITIATED. Needed next: a reconciliation job that queries the
-  PSP for stale INITIATED payments (not implemented yet).
+- − If the consumer never retries, a payment can stay INITIATED. The reconciliation job replays it with the same PSP key,
+  then looks its status up once it is too old to replay (ADR-0004, revisions 2026-11-28 and 2026-11-29).
 
 ## Rejected
 - **Redis idempotency cache**: one more moving part, and the key must be durable as long as the payment anyway.

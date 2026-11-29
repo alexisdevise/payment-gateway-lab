@@ -79,17 +79,17 @@
   }
   function fractionDigits(currency) {
     try {
-      return new Intl.NumberFormat("fr-FR", { style: "currency", currency }).resolvedOptions().maximumFractionDigits;
+      return new Intl.NumberFormat("en-GB", { style: "currency", currency }).resolvedOptions().maximumFractionDigits;
     } catch { return 2; }
   }
-  /** Display only: minor units -> "49,90 €". Uses string maths, no float rounding on the amount itself. */
+  /** Display only: minor units -> "€49.90". Uses string maths, no float rounding on the amount itself. */
   function formatMinor(minor, currency) {
     if (minor === null || minor === undefined || !currency) return "—";
     const digits = fractionDigits(currency);
     const s = String(minor).padStart(digits + 1, "0");
     const major = digits ? s.slice(0, -digits) + "." + s.slice(-digits) : s;
     try {
-      return new Intl.NumberFormat("fr-FR", { style: "currency", currency, minimumFractionDigits: digits })
+      return new Intl.NumberFormat("en-GB", { style: "currency", currency, minimumFractionDigits: digits })
         .format(major); // string input keeps exactness in modern browsers
     } catch { return major + " " + currency; }
   }
@@ -107,11 +107,11 @@
   }
   async function encryptPayload(aesKeyBase64, merchantId, idempotencyKey, plaintextJson) {
     if (!window.crypto || !crypto.subtle) {
-      throw new Error("WebCrypto indisponible : ouvrez la page via http://localhost (contexte sécurisé), pas file://.");
+      throw new Error("WebCrypto unavailable: open the page via http://localhost (secure context), not file://.");
     }
     let raw;
-    try { raw = b64ToBytes(aesKeyBase64); } catch { throw new Error("Clé AES : base64 invalide."); }
-    if (raw.length !== 32) throw new Error("Clé AES : 32 octets attendus (AES-256), reçu " + raw.length + ".");
+    try { raw = b64ToBytes(aesKeyBase64); } catch { throw new Error("AES key: invalid base64."); }
+    if (raw.length !== 32) throw new Error("AES key: expected 32 bytes (AES-256), got " + raw.length + ".");
     const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt"]);
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const enc = new TextEncoder();
@@ -124,8 +124,7 @@
     return bytesToB64(out);
   }
 
-  // ---- HTTP
-  function maskKey(k) { return !k ? "(vide)" : k.length <= 8 ? "****" : k.slice(0, 4) + "…" + k.slice(-4); }
+  function maskKey(k) { return !k ? "(empty)" : k.length <= 8 ? "****" : k.slice(0, 4) + "…" + k.slice(-4); }
 
   /** Calls the API and returns { request, status, ok, headers, body, isProblem, networkError }. Never throws. */
   async function callApi({ method, path, apiKey, idempotencyKey, body }) {
@@ -142,8 +141,8 @@
     try {
       res = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     } catch (e) {
-      return { request, networkError: "Requête impossible (" + e.message + "). L'API tourne-t-elle sur " + base +
-        " avec le profil local ? Le CORS n'accepte que http://localhost:5500 et http://127.0.0.1:5500." };
+      return { request, networkError: "Request failed (" + e.message + "). Is the API running on " + base +
+        " with the local profile? CORS only allows http://localhost:5500 and http://127.0.0.1:5500." };
     }
     const type = res.headers.get("Content-Type") || "";
     const text = await res.text();
@@ -157,7 +156,6 @@
       isProblem: type.includes("application/problem+json") };
   }
 
-  // ---- Rendering
   function el(tag, attrs, ...children) {
     const e = document.createElement(tag);
     Object.entries(attrs || {}).forEach(([k, v]) => {
@@ -171,24 +169,24 @@
   /** Prepends an exchange (request + response, ProblemDetail highlighted) to a log container. */
   function renderExchange(container, label, r) {
     const entry = el("div", { class: "log-entry" });
-    const statusText = r.networkError ? "erreur réseau" : r.status;
+    const statusText = r.networkError ? "network error" : r.status;
     entry.append(el("div", { class: "http-line" },
-      new Date().toLocaleTimeString("fr-FR") + " · " + label + " → ",
+      new Date().toLocaleTimeString("en-GB") + " · " + label + " → ",
       el("span", { class: "badge " + (r.ok ? "CAPTURED" : "FAILED"), text: String(statusText) })));
     entry.append(el("div", { class: "small muted", text: r.request.method + " " + r.request.url }));
 
     if (r.networkError) entry.append(el("div", { class: "problem", text: r.networkError }));
     if (r.isProblem && r.body && typeof r.body === "object") {
       entry.append(el("div", { class: "problem" },
-        el("strong", { text: "ProblemDetail (RFC 7807) : " + (r.body.title || "") + " — " + (r.body.code || "") }),
+        el("strong", { text: "ProblemDetail (RFC 7807): " + (r.body.title || "") + " — " + (r.body.code || "") }),
         r.body.detail || ""));
     }
-    const req = el("details", {}, el("summary", { class: "small", text: "Requête envoyée" }),
+    const req = el("details", {}, el("summary", { class: "small", text: "Request sent" }),
       pre({ headers: r.request.headers, body: r.request.body }));
     entry.append(req);
     if (!r.networkError) {
-      entry.append(el("details", { open: "" }, el("summary", { class: "small", text: "Réponse" }),
-        Object.keys(r.headers).length ? pre(r.headers) : null, pre(r.body === null ? "(corps vide)" : r.body)));
+      entry.append(el("details", { open: "" }, el("summary", { class: "small", text: "Response" }),
+        Object.keys(r.headers).length ? pre(r.headers) : null, pre(r.body === null ? "(empty body)" : r.body)));
     }
     container.prepend(entry);
     container.closest(".card").hidden = false;

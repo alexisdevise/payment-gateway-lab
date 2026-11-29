@@ -1,10 +1,10 @@
-# Configuration tflint (lancé par la CI : tflint --init puis tflint --recursive).
+# tflint configuration (run by CI: tflint --init then tflint --recursive).
 plugin "terraform" {
   enabled = true
   preset  = "recommended"
 }
 
-# Règles propres à Azure : SKU de VM inexistants, noms invalides, etc.
+# Azure-specific rules: non-existent VM SKUs, invalid names, etc.
 plugin "azurerm" {
   enabled = true
   version = "0.28.0"

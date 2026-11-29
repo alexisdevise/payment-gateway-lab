@@ -1,9 +1,9 @@
-# Key Vault des secrets applicatifs (clé AES des payloads consommateurs, hash des clés API, mot de passe DB).
+# Key Vault for the app secrets (AES key of the consumer payloads, API key hashes, DB password).
 #
-# Terraform crée le coffre et les droits, PAS les secrets métier : la clé AES est partagée avec les applis
-# consommatrices et générée hors Terraform (sinon elle finirait en clair dans le state).
-# Dans le cluster, External Secrets Operator lit le coffre avec l'identité workload et crée le Secret
-# "payment-secrets" (même nom qu'en local avec kind) : les manifests de l'appli ne changent pas.
+# Terraform creates the vault and the access rights, NOT the business secrets: the AES key is shared with the
+# consumer apps and generated outside Terraform (otherwise it would end up in clear in the state).
+# In the cluster, External Secrets Operator reads the vault with the workload identity and creates the
+# "payment-secrets" Secret (same name as locally on kind), so the app manifests do not change.
 
 terraform {
   required_version = ">= 1.11"
@@ -21,20 +21,20 @@ terraform {
 }
 
 resource "azurerm_key_vault" "this" {
-  name                = var.name # global à Azure, 3-24 caractères
+  name                = var.name # globally unique in Azure, 3-24 characters
   resource_group_name = var.resource_group_name
   location            = var.location
   tenant_id           = var.tenant_id
   sku_name            = "standard"
 
-  rbac_authorization_enabled = true # RBAC Azure plutôt que les access policies (héritées, non auditables pareil)
-  purge_protection_enabled   = true # un secret supprimé ne peut pas être purgé avant la fin de la rétention
+  rbac_authorization_enabled = true # Azure RBAC rather than access policies (legacy, harder to audit)
+  purge_protection_enabled   = true # a deleted secret cannot be purged before the retention period ends
   soft_delete_retention_days = var.soft_delete_retention_days
 
-  # Accès au plan de données :
-  #  - dev  : accès public, default_action = "Allow" ; la protection repose sur Entra ID + RBAC (pas de clé ni
-  #           d'access policy). Les runners GitHub hébergés ont des IP changeantes : un filtre IP les bloquerait.
-  #  - prod : accès public coupé ; runners self-hosted dans le VNet, qui passent par le Private Endpoint.
+  # Data-plane access:
+  #  - dev:  public access, default_action = "Allow"; protection relies on Entra ID + RBAC (no key, no access
+  #          policy). GitHub-hosted runners have changing IPs, so an IP filter would block them.
+  #  - prod: public access off; self-hosted runners in the VNet go through the Private Endpoint.
   public_network_access_enabled = var.public_network_access_enabled
   network_acls {
     default_action = var.network_default_action
@@ -45,7 +45,7 @@ resource "azurerm_key_vault" "this" {
   tags = var.tags
 }
 
-# Rôles du plan de données. Le moindre privilège : l'appli LIT (Secrets User), seul le déployeur ÉCRIT.
+# Data-plane roles, least privilege: the app READS (Secrets User), only the deployer WRITES.
 resource "azurerm_role_assignment" "this" {
   for_each = var.role_assignments
 
@@ -54,8 +54,8 @@ resource "azurerm_role_assignment" "this" {
   principal_id         = each.value.principal_id
 }
 
-# Propagation RBAC Azure : un rôle tout juste attribué peut mettre plusieurs minutes à être effectif sur le plan
-# de données. Sans cette attente, l'écriture d'un secret juste après échoue en 403 au premier apply.
+# Azure RBAC propagation: a freshly assigned role can take minutes to apply on the data plane. Without this wait,
+# writing a secret right after fails with 403 on the first apply.
 resource "time_sleep" "rbac_propagation" {
   create_duration = "90s"
 
@@ -64,7 +64,7 @@ resource "time_sleep" "rbac_propagation" {
   }
 }
 
-# Journal d'audit (qui a lu quel secret, quand) vers Log Analytics.
+# Audit log (who read which secret, when) to Log Analytics.
 resource "azurerm_monitor_diagnostic_setting" "this" {
   name                       = "diag-${var.name}"
   target_resource_id         = azurerm_key_vault.this.id

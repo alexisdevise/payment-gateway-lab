@@ -1,13 +1,13 @@
-# Déploiement local sur kind (Docker Desktop, multi-node). Ordre des objets = ordre de création par kubectl apply.
+# Local deployment on kind (Docker Desktop, multi-node). Object order = creation order for kubectl apply.
 #
-# Le Secret "payment-secrets" n'est PAS dans ce fichier : launchK8s.cmd le crée à partir de .env (ignoré par git) :
+# The "payment-secrets" Secret is NOT in this file: scripts/launchK8s.cmd (or scripts/k8s-up.sh) creates it from
+# the git-ignored .env:
 #   kubectl create secret generic payment-secrets -n payment --from-env-file=.env
-# En preprod / prod, c'est un ExternalSecret (Key Vault) qui crée ce même Secret ; les workloads ne changent pas.
+# In preprod / prod, an ExternalSecret (Key Vault) creates the same Secret; the workloads do not change.
 #
-# Labels standard app.kubernetes.io/* : lisibles par tous les outils (Helm, Lens, dashboards...).
-# Les selectors n'utilisent que "app.kubernetes.io/name" : un selector de Deployment / StatefulSet est immuable.
+# Selectors only use "app.kubernetes.io/name": a Deployment / StatefulSet selector is immutable.
 
-# 0. Namespace dédié : isole les objets du lab, et périmètre des NetworkPolicies ci-dessous.
+# 0. Dedicated namespace: isolates the lab objects and scopes the NetworkPolicies below.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -15,7 +15,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: payment-gateway-lab
 ---
-# 1. Configuration non sensible
+# 1. Non-sensitive configuration
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -27,11 +27,11 @@ metadata:
     app.kubernetes.io/part-of: payment-gateway-lab
 data:
   SPRING_PROFILES_ACTIVE: "local"
-  # "postgres" = Service headless ci-dessous ; résout directement l'IP du pod postgres-0.
+  # "postgres" = the headless Service below; resolves straight to the postgres-0 pod IP.
   DB_URL: "jdbc:postgresql://postgres:5432/payment_db"
 ---
-# 2. Base de données PostgreSQL (Service headless + StatefulSet)
-# Headless (clusterIP: None) : obligatoire pour un StatefulSet, donne un DNS stable par pod (postgres-0.postgres).
+# 2. PostgreSQL (headless Service + StatefulSet)
+# Headless (clusterIP: None): required by a StatefulSet, gives each pod a stable DNS name (postgres-0.postgres).
 apiVersion: v1
 kind: Service
 metadata:
@@ -50,9 +50,9 @@ spec:
       port: 5432
       targetPort: 5432
 ---
-# StatefulSet (et pas Deployment + PVC à part) : identité stable (postgres-0), un volume par replica créé par
-# volumeClaimTemplates (PVC "postgres-data-postgres-0"), arrêt du pod AVANT création du suivant (jamais deux
-# Postgres sur le même volume RWO). Le PVC n'est PAS supprimé avec le StatefulSet : les données survivent.
+# StatefulSet rather than Deployment + separate PVC: stable identity (postgres-0), one volume per replica from
+# volumeClaimTemplates (PVC "postgres-data-postgres-0"), and the old pod stops BEFORE the next one starts (never two
+# Postgres on the same RWO volume). The PVC is NOT deleted with the StatefulSet: the data survives.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -75,10 +75,10 @@ spec:
         app.kubernetes.io/component: database
         app.kubernetes.io/part-of: payment-gateway-lab
     spec:
-      automountServiceAccountToken: false # Postgres n'appelle pas l'API Kubernetes : pas de token monté
+      automountServiceAccountToken: false # Postgres never calls the Kubernetes API
       securityContext:
         runAsNonRoot: true
-        runAsUser: 70 # utilisateur "postgres" de l'image alpine : l'entrypoint saute alors son chown root
+        runAsUser: 70 # "postgres" user of the alpine image: the entrypoint then skips its root chown
         runAsGroup: 70
         fsGroup: 70
         seccompProfile:
@@ -91,10 +91,10 @@ spec:
               containerPort: 5432
           securityContext:
             allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true # seuls les volumes ci-dessous sont inscriptibles
+            readOnlyRootFilesystem: true # only the volumes below are writable
             capabilities:
               drop: ["ALL"]
-          # Clé par clé (pas envFrom) : Postgres ne reçoit que ce qui le concerne, pas la clé AES.
+          # Key by key (not envFrom): Postgres only gets what it needs, not the AES key.
           env:
             - name: POSTGRES_DB
               valueFrom:
@@ -111,39 +111,38 @@ spec:
                 secretKeyRef:
                   name: payment-secrets
                   key: POSTGRES_PASSWORD
-            # Sous-dossier du volume : la racine d'un volume peut contenir "lost+found", ce qui fait échouer initdb.
+            # Subdirectory: a volume root can contain "lost+found", which makes initdb fail.
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
           volumeMounts:
             - name: postgres-data
               mountPath: /var/lib/postgresql/data
-            - name: run # socket Unix et fichier de lock de Postgres
+            - name: run # Unix socket and lock file
               mountPath: /var/run/postgresql
             - name: tmp
               mountPath: /tmp
-          # Sans ce bloc, le pod serait en QoS "BestEffort" : premier évincé si le node manque de RAM.
-          # Avec une request, il passe en "Burstable".
+          # A request makes the pod "Burstable" instead of "BestEffort" (first evicted under memory pressure).
           resources:
             requests:
-              memory: "256Mi" # shared_buffers (128MB par défaut) + connexions Hikari des replicas + cache
+              memory: "256Mi" # shared_buffers (128MB default) + Hikari connections of the replicas + cache
               cpu: "100m"
             limits:
-              memory: "512Mi" # Protège le node si Postgres s'emballe (OOMKill au-delà)
-              # Pas de limite CPU, volontairement : le throttling d'une DB provoque des timeouts en cascade côté app.
-          # startup : au 1er démarrage sur volume vide, initdb tourne avec un serveur temporaire SANS écoute TCP.
-          # Sans cette probe, la liveness (TCP) pourrait tuer Postgres en pleine initialisation du volume.
+              memory: "512Mi"
+              # No CPU limit on purpose: throttling a database causes cascading timeouts in the app.
+          # On first start on an empty volume, initdb runs a temporary server WITHOUT TCP; without this probe the
+          # TCP liveness probe could kill Postgres in the middle of the initialisation.
           startupProbe:
             exec:
               command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
             periodSeconds: 5
-            failureThreshold: 30 # jusqu'à 150 s pour démarrer
-          # readiness stricte : dès que Postgres ne répond plus, il sort du Service (pas de redémarrage).
+            failureThreshold: 30 # up to 150 s
+          # Strict readiness: as soon as Postgres stops answering, it leaves the Service (no restart).
           readinessProbe:
             exec:
               command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
             periodSeconds: 5
-          # liveness tolérante : un simple test du port, et 1 minute d'échecs avant de redémarrer.
-          # Une base lente mais vivante ne doit pas être redémarrée (on transformerait une lenteur en panne).
+          # Lenient liveness: a port check, and 1 minute of failures before a restart. Restarting a slow but alive
+          # database turns slowness into an outage.
           livenessProbe:
             tcpSocket:
               port: 5432
@@ -154,8 +153,7 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
-  # Un PVC par replica, créé automatiquement : postgres-data-postgres-0.
-  # StorageClass par défaut du cluster (kind / Docker Desktop : "standard", local-path, lié à un node).
+  # Default StorageClass of the cluster (kind / Docker Desktop: "standard", local-path, bound to one node).
   volumeClaimTemplates:
     - metadata:
         name: postgres-data
@@ -164,12 +162,12 @@ spec:
           app.kubernetes.io/part-of: payment-gateway-lab
       spec:
         accessModes:
-          - ReadWriteOnce # Un seul node à la fois peut monter le volume
+          - ReadWriteOnce
         resources:
           requests:
             storage: 1Gi
 ---
-# 3. Application Spring Boot (Deployment + Service exposé)
+# 3. Spring Boot application (Deployment + Service)
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -180,8 +178,8 @@ metadata:
     app.kubernetes.io/component: api
     app.kubernetes.io/part-of: payment-gateway-lab
 spec:
-  # Pas de "replicas" : c'est le HorizontalPodAutoscaler (plus bas) qui fixe le nombre de pods.
-  # Avec un replicas ici, chaque kubectl apply écraserait la décision du HPA.
+  # No "replicas": the HorizontalPodAutoscaler below owns the pod count; a value here would be reset by every
+  # kubectl apply.
   selector:
     matchLabels:
       app.kubernetes.io/name: payment-app
@@ -192,15 +190,14 @@ spec:
         app.kubernetes.io/component: api
         app.kubernetes.io/part-of: payment-gateway-lab
     spec:
-      automountServiceAccountToken: false # l'appli n'appelle pas l'API Kubernetes : pas de token monté
+      automountServiceAccountToken: false # the app never calls the Kubernetes API
       securityContext:
         runAsNonRoot: true
-        runAsUser: 10001 # = USER 10001 du Dockerfile
+        runAsUser: 10001 # = USER 10001 in the Dockerfile
         runAsGroup: 10001
         seccompProfile:
           type: RuntimeDefault
-      # Répartition des pods sur les nodes : jamais plus d'1 pod d'écart entre deux nodes.
-      # Sans ça, le scheduler peut mettre les 3 pods sur le même node, et la perte de ce node coupe tout.
+      # At most 1 pod of difference between nodes: otherwise the scheduler may put all 3 pods on one node.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -208,13 +205,13 @@ spec:
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: payment-app
-          # Honor : ignore le control-plane (taint NoSchedule). Sans ça, il compterait comme un node à 0 pod
-          # et bloquerait le 3e pod (écart 2 avec les workers).
+          # Honor: skip the control plane (NoSchedule taint). Otherwise it counts as a node with 0 pods and blocks
+          # the 3rd pod (skew of 2 with the workers).
           nodeTaintsPolicy: Honor
-          # Pendant un rolling update, ne compter que les pods de la nouvelle version.
+          # During a rolling update, only count the pods of the new revision.
           matchLabelKeys:
             - pod-template-hash
-      # Équivalent du depends_on: service_healthy
+      # Equivalent of compose's depends_on: service_healthy
       initContainers:
         - name: wait-for-postgres
           image: busybox:1.36
@@ -227,24 +224,27 @@ spec:
       containers:
         - name: app
           image: payment-gateway-lab:local
-          imagePullPolicy: Never # Obligatoire pour utiliser l'image locale sans registry externe
+          imagePullPolicy: Never # local image imported into the nodes, no registry
           ports:
             - name: http
               containerPort: 8080
+            # Actuator (management.server.port in application.yml): probes only, not exposed by the Service.
+            - name: management
+              containerPort: 8081
           securityContext:
             allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true # Tomcat / JVM n'écrivent que dans /tmp (emptyDir ci-dessous)
+            readOnlyRootFilesystem: true # Tomcat / the JVM only write to /tmp (emptyDir below)
             capabilities:
               drop: ["ALL"]
           envFrom:
             - configMapRef:
                 name: app-config
           env:
-            - name: DB_USER # nom de la variable vue par Spring
+            - name: DB_USER
               valueFrom:
                 secretKeyRef:
-                  name: payment-secrets # le Secret
-                  key: POSTGRES_USER # la clé dans ce Secret
+                  name: payment-secrets
+                  key: POSTGRES_USER
             - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -273,8 +273,8 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-          # Exploitée par JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75" dans ton Dockerfile
-          # Le HPA calcule son % de CPU par rapport à requests.cpu (250m).
+          # The heap is sized from limits.memory (MaxRAMPercentage=75 in the Dockerfile); the HPA computes its CPU %
+          # against requests.cpu.
           resources:
             requests:
               memory: "512Mi"
@@ -282,26 +282,24 @@ spec:
             limits:
               memory: "1Gi"
               cpu: "1000m"
-          # Remplace le HEALTHCHECK du Dockerfile (désactivé par Kubernetes)
-          # startup : teste toutes les 5 s dès le lancement, tolère jusqu'à 150 s de démarrage (CPU limité,
-          # 3 pods en parallèle, Flyway...). Tant qu'elle n'a pas réussi, readiness et liveness sont en pause,
-          # donc plus besoin d'initialDelaySeconds devinés à la main.
+          # Replaces the Dockerfile HEALTHCHECK (ignored by Kubernetes). Up to 150 s to start (CPU limit, 3 pods at
+          # once, Flyway); readiness and liveness wait for it, so no hand-tuned initialDelaySeconds.
           startupProbe:
             httpGet:
               path: /actuator/health/liveness
-              port: http
+              port: management
             periodSeconds: 5
             failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
-              port: http
+              port: management
             periodSeconds: 10
-          # Le groupe liveness de Spring ne vérifie pas la DB : une panne Postgres ne redémarre pas les pods app.
+          # The Spring liveness group does not check the DB: a Postgres outage does not restart the app pods.
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
-              port: http
+              port: management
             periodSeconds: 15
             failureThreshold: 3
       volumes:
@@ -319,8 +317,8 @@ metadata:
     app.kubernetes.io/component: api
     app.kubernetes.io/part-of: payment-gateway-lab
 spec:
-  # LoadBalancer : en mode kind, Docker Desktop crée un conteneur "kindccm-..." qui publie ce port sur la machine
-  # -> http://localhost:8080 sans kubectl port-forward. Sur AKS / EKS, ce même type crée un vrai load balancer cloud.
+  # LoadBalancer: in kind mode, Docker Desktop runs a "kindccm-..." container that publishes this port on the host
+  # (http://localhost:8080, no port-forward). On AKS / EKS the same type creates a real cloud load balancer.
   type: LoadBalancer
   selector:
     app.kubernetes.io/name: payment-app
@@ -329,9 +327,9 @@ spec:
       port: 8080
       targetPort: http
 ---
-# 4. Disponibilité et scaling
-# PodDisruptionBudget : lors d'une interruption VOLONTAIRE (kubectl drain d'un node, mise à jour du cluster),
-# Kubernetes refuse d'évincer un pod si moins de 2 resteraient disponibles. (Ne protège pas d'une panne de node.)
+# 4. Availability and scaling
+# During a VOLUNTARY disruption (node drain, cluster upgrade), Kubernetes will not evict a pod if fewer than 2 would
+# remain. It does not protect against a node failure.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -346,7 +344,7 @@ spec:
     matchLabels:
       app.kubernetes.io/name: payment-app
 ---
-# HPA : entre 3 et 6 pods, vise 70 % de requests.cpu en moyenne. Nécessite metrics-server (installé par launchK8s.cmd).
+# 3 to 6 pods, targeting 70 % of requests.cpu. Needs metrics-server (installed by the launch scripts).
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -371,21 +369,21 @@ spec:
           averageUtilization: 70
   behavior:
     scaleDown:
-      stabilizationWindowSeconds: 300 # attend 5 min de charge basse avant de retirer des pods (évite le yo-yo)
+      stabilizationWindowSeconds: 300 # 5 min of low load before removing pods (avoids flapping)
 ---
-# 5. Réseau zéro-confiance : tout trafic ENTRANT est refusé dans le namespace, sauf ce qui est autorisé ensuite.
-# (Le trafic sortant reste libre : le restreindre impose aussi d'autoriser le DNS, à faire plus tard.)
+# 5. Zero-trust network: all INGRESS traffic in the namespace is denied, except what is allowed below.
+# Egress stays open here: restricting it also means allowing DNS (done in the Helm chart, not in this local file).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: default-deny-ingress
   namespace: payment
 spec:
-  podSelector: {} # tous les pods du namespace
+  podSelector: {}
   policyTypes:
     - Ingress
 ---
-# Seuls les pods payment-app peuvent joindre Postgres, et seulement sur 5432.
+# Only payment-app pods can reach Postgres, and only on 5432.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -406,7 +404,7 @@ spec:
         - protocol: TCP
           port: 5432
 ---
-# L'API reste joignable de partout sur 8080 (load balancer, clients) : l'authentification se fait par API key.
+# The API stays reachable from anywhere on 8080 (load balancer, clients): authentication is by API key.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

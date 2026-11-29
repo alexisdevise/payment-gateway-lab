@@ -13,9 +13,9 @@ import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
 import reactor.core.publisher.Mono;
 
 import javax.sql.DataSource;
@@ -64,7 +64,7 @@ class AzureEntraAuthenticationTest {
     static final List<List<String>> REQUESTED_SCOPES = new CopyOnWriteArrayList<>();
 
     @Container
-    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
+    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:16-alpine")
             // Cleartext password requested by the server (TLS on Azure), like Entra ID auth on Flexible Server.
             .withEnv("POSTGRES_HOST_AUTH_METHOD", "password");
 

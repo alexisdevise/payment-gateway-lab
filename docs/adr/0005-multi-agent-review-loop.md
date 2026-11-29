@@ -9,7 +9,7 @@ and then checks its own work tends to confirm its own assumptions. On a payment 
 change can expose a secret, widen a permission or open a network path; that is worse than an application bug.
 
 ## Decision
-Every roadmap batch runs through an orchestrated loop of subagents. The main Claude Code session is the orchestrator.
+Every infrastructure / delivery batch (Terraform, Helm, CI, cluster) runs through an orchestrated loop of subagents. The main Claude Code session is the orchestrator.
 
 | Role | Access | Responsibility |
 |---|---|---|

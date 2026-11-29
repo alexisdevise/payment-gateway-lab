@@ -51,8 +51,10 @@ their merchants call from. The target also has to be reproducible per environmen
 - − Residual risk: the cluster-wide `container-azm-ms-agentconfig` ConfigMap (no env var collection) is a **manual
   step**; since secrets are files now, it is defense in depth only (with `AZMON_COLLECT_ENV=false` per container).
 - − Residual risk: two Kubernetes ServiceAccounts (`payment-eso`, `payment-migrations-eso`) can obtain tokens for
-  the ESO identity. No pod runs with them, but anyone allowed to create pods or tokens in the `payment` namespace
-  can use them: namespace RBAC is part of the Key Vault boundary.
+  the ESO identity. Pods, TokenRequests (except by the ESO controller) and legacy token Secrets for them are refused
+  at admission (`deploy/k8s/policies/eso-serviceaccounts-vap.yml`), but anyone allowed to create an `ExternalSecret`
+  or a `SecretStore` in the `payment` namespace still reads the vault through ESO: namespace RBAC is part of the Key
+  Vault boundary.
 - − Moving a database from profile `local` to `azure` is not supported: the applied repeatable seed migration is
   missing in `azure`, so Flyway validation fails. A fresh database is required (no `ignore-migration-patterns`).
 - − Secret rotation / revocation needs a pod restart (`kubectl rollout restart` after the External Secrets refresh,
@@ -97,7 +99,11 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
   `allowPatterns`, no multi-tenant domain); `strict` also carries every other prod guard and requires
   `image.requireDigest`. The list is driven by the PSP
   connectors: today the only PSP (`SANDBOX`) is simulated in-process, so the app calls no external host, the dev list
-  is empty and the prod list must be filled with the real PSP API hosts before deployment.
+  is empty and the prod list must be filled with the real PSP API hosts before deployment. The sandbox connector
+  also has an HTTP transport (`payment.psp.sandbox.mode=http`, default `simulated`): when a sandbox stub is deployed
+  for dev, its host joins the dev FQDN list (443/TCP, https required by the app outside localhost) and its API key
+  file is mounted from Key Vault through ESO like the other secrets. No Helm or Terraform change was made for it
+  yet: the chart still runs the simulated mode.
 
 - **Passwordless Postgres for the app** (`db_passwordless`, default `true`; chart `postgres.auth: entra`, required
   by `strict`). Dedicated user-assigned identity `id-<env>-app`, federated with
@@ -133,10 +139,11 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
     would capture and replay it until its `exp`.
   - The Flyway history is revoked from `payment_app` by an `afterMigrate` callback run by the migrator (table owner)
     on every migration, so it no longer depends on the order of the SQL scripts and the first install.
-  - − Netty / Reactor Netty are managed by the Spring Boot BOM (4.1.x), not by the Azure SDK: the 4.2-only modules
-    (HTTP/3, QUIC, `netty-codec-base`), the BoringSSL native library and the MSAL cache persistence (JNA) are
-    excluded, so the classpath has a single Netty line and Netty uses the JDK SSL engine.
-    `AzureIdentityHttpStackTest` checks that the HTTP stack works, not every code path. The local test hook
+  - azure-identity calls Entra ID through the JDK `java.net.http` client (`azure-core-http-jdk-httpclient`):
+    `azure-core-http-netty` is excluded, so no Netty / Reactor Netty (no version mix with the Spring Boot BOM, no
+    native library); the MSAL cache persistence (JNA) is excluded too. `azure-core-http-jdk-httpclient` must stay
+    aligned on the `azure-core` version of azure-identity. `AzureIdentityHttpStackTest` checks that it is the only
+    `HttpClientProvider` and that the HTTP stack works, not every code path. The local test hook
     (`TokenCredentialProvider`) is an internal API of the library and may change on upgrade.
   - − Token replay window: a captured token stays valid until its own `exp` (Workload Identity tokens may last up to
     about 24 h; to be measured, `exp - iat`, at the first deployment), whatever Hikari `maxLifetime` is.
@@ -162,8 +169,11 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
 - **Kubernetes RBAC limited to two principals** (Azure RBAC for Kubernetes, `local_account_disabled`): the platform
   group (`aks_cluster_admin_group_object_id`, RBAC Cluster Admin) and the CI deployer
   (`aks_namespace_deployer_principal_id`, RBAC Admin scoped to `<cluster id>/namespaces/payment`), both with Cluster
-  User Role for the kubeconfig; they must differ (variable validation), so the deployer cannot remove the admission
-  policy.
+  User Role for the kubeconfig. The deployer has no right on cluster-scoped objects, so it cannot remove the
+  admission policy, provided it is neither the platform group itself nor a member of it.
+  - − The variable validation only checks that the two object ids differ. It does not see a deployer that is a
+    (nested) member of the platform group, which would inherit RBAC Cluster Admin. This is the same limit as the
+    Entra-admin postconditions above.
   - − The deployer still reads every secret of the namespace and the whole app vault (it creates the
     `ExternalSecret`s): it is a high-value identity, its federated credential must stay bound to a protected GitHub
     environment.
@@ -177,8 +187,7 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
   until then).
 - Tenant Restrictions v2 for the cluster egress to `login.microsoftonline.com`.
 - Entra admin group: role-assignable group, membership through PIM (just-in-time), access reviews.
-- Separate vault for the migrator password (`DB-MIGRATOR-*`), so that the ESO identity of the app no longer reads it.
-- `azure-core-http-jdk-httpclient` instead of Netty for azure-identity (one less HTTP stack; new artifact).
+- ~~Separate vault for the migrator password~~: superseded by the next item (no migrator password left to store).
 - Migrator in Entra ID too (identity dedicated to the migrations Job, same pattern), then
   `password_auth_enabled = false` on the server: removes the last application password and lets
   `PG-ADMIN-PASSWORD` leave Terraform. `pgadmin` then stays only as a break-glass account (password auth turned
@@ -191,7 +200,8 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
   userDefinedRouting` (UDR to the firewall instead of the NAT Gateway) and an application-rule allowlist limited to
   the FQDNs AKS requires plus the PSPs. This also covers node and `hostNetwork` egress and adds SNI filtering. The
   firewall's public IP then becomes the one given to the PSPs.
-- Image signing (Notation) and verification at admission (Ratify + Azure Policy).
+- Image signing (Notation for ACR-native, or cosign keyless) and verification at admission (Ratify + Azure Policy):
+  roadmap phase 6.
 - Cluster-side control of the chart's prod guards: `--set strict=false` (or rendering without
   `values-azure-prod.yaml`) disables them all, by design (break-glass). Enforce from the cluster instead: a
   namespace label read with `lookup`, or admission rules (Kyverno / Azure Policy) requiring the CiliumNetworkPolicy,

@@ -1,50 +1,50 @@
 variable "location" {
-  description = "Région Azure du compte de stockage du state."
+  description = "Azure region of the state storage account."
   type        = string
   default     = "francecentral"
 }
 
 variable "location_short" {
-  description = "Abréviation de la région, utilisée dans les noms (convention CAF)."
+  description = "Region abbreviation used in names (CAF convention)."
   type        = string
   default     = "frc"
 
   validation {
     condition     = can(regex("^[a-z]{2,4}$", var.location_short))
-    error_message = "location_short : 2 à 4 lettres minuscules (le nom du compte de stockage est limité à 24 caractères)."
+    error_message = "location_short: 2 to 4 lowercase letters (the storage account name is limited to 24 characters)."
   }
 }
 
 variable "environments" {
-  description = "Environnements : un conteneur tfstate-<env> chacun."
+  description = "Environments: one tfstate-<env> container each."
   type        = list(string)
   default     = ["dev", "prod"]
 }
 
 variable "state_writers" {
-  description = "Object id des identités d'apply, par environnement (Storage Blob Data Contributor sur son conteneur)."
+  description = "Object ids of the apply identities, per environment (Storage Blob Data Contributor on its container)."
   type        = map(list(string))
   default     = {}
 
   validation {
     condition     = alltrue([for env in keys(var.state_writers) : contains(var.environments, env)])
-    error_message = "state_writers : chaque clé doit être un environnement de var.environments."
+    error_message = "state_writers: every key must be an environment of var.environments."
   }
 }
 
 variable "state_readers" {
-  description = "Object id des identités de plan, par environnement (Storage Blob Data Reader sur son conteneur)."
+  description = "Object ids of the plan identities, per environment (Storage Blob Data Reader on its container)."
   type        = map(list(string))
   default     = {}
 
   validation {
     condition     = alltrue([for env in keys(var.state_readers) : contains(var.environments, env)])
-    error_message = "state_readers : chaque clé doit être un environnement de var.environments."
+    error_message = "state_readers: every key must be an environment of var.environments."
   }
 }
 
 variable "tags" {
-  description = "Tags appliqués à toutes les ressources."
+  description = "Tags applied to all resources."
   type        = map(string)
   default = {
     workload   = "terraform-state"

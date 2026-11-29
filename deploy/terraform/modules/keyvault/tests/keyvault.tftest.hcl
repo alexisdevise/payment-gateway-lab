@@ -1,4 +1,4 @@
-# Tests du module Key Vault, hors ligne (providers simulés).
+# Key Vault module tests, offline (mocked providers).
 
 mock_provider "azurerm" {}
 
@@ -27,32 +27,32 @@ run "rbac_par_cle_et_coffre_ferme_par_defaut" {
 
   assert {
     condition     = toset(keys(azurerm_role_assignment.this)) == toset(["deployer", "payment_app"])
-    error_message = "Une attribution de rôle par clé logique attendue (deployer, payment_app)."
+    error_message = "One role assignment per logical key expected (deployer, payment_app)."
   }
 
   assert {
     condition     = azurerm_role_assignment.this["payment_app"].role_definition_name == "Key Vault Secrets User"
-    error_message = "L'appli ne doit avoir que la lecture des secrets."
+    error_message = "The app must only be able to read secrets."
   }
 
   assert {
     condition     = azurerm_key_vault.this.rbac_authorization_enabled && azurerm_key_vault.this.purge_protection_enabled
-    error_message = "RBAC et purge protection sont obligatoires."
+    error_message = "RBAC and purge protection are required."
   }
 
   assert {
     condition     = azurerm_key_vault.this.network_acls[0].default_action == "Deny"
-    error_message = "Par défaut, le pare-feu du coffre refuse (Deny)."
+    error_message = "By default, the vault firewall denies (Deny)."
   }
 
   assert {
     condition     = length(azurerm_private_endpoint.this) == 0
-    error_message = "Pas de Private Endpoint sans private_endpoint."
+    error_message = "No Private Endpoint without private_endpoint."
   }
 
   assert {
     condition     = time_sleep.rbac_propagation.create_duration == "90s"
-    error_message = "L'attente de propagation RBAC doit précéder l'écriture des secrets."
+    error_message = "The RBAC propagation wait must come before writing the secrets."
   }
 }
 
@@ -69,12 +69,12 @@ run "private_endpoint_et_dev_en_allow" {
 
   assert {
     condition     = length(azurerm_private_endpoint.this) == 1
-    error_message = "Un Private Endpoint est attendu."
+    error_message = "A Private Endpoint is expected."
   }
 
   assert {
     condition     = azurerm_key_vault.this.network_acls[0].default_action == "Allow"
-    error_message = "network_default_action doit être appliqué."
+    error_message = "network_default_action must be applied."
   }
 }
 

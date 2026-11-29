@@ -1,13 +1,13 @@
-# Stack "payment" : assemble les modules pour UN environnement. Elle est appelée par envs/dev et envs/prod, qui ne
-# portent que leurs valeurs, leur backend (un state par env) et leur provider : le code de l'assemblage n'existe
-# qu'une fois. On préfère un dossier par env aux workspaces Terraform : un dossier se relit et s'isole mieux en CI.
+# "payment" stack: wires the modules together for ONE environment. Called by envs/dev and envs/prod, which only hold
+# their values, their backend (one state per env) and their provider, so the wiring exists once. One directory per
+# env rather than Terraform workspaces: a directory is easier to review and to isolate in CI.
 
 data "azurerm_client_config" "current" {}
 
 locals {
-  # Convention de nommage CAF : <type>-<workload>-<env>-<région>, ex. aks-payment-dev-frc.
+  # CAF naming convention: <type>-<workload>-<env>-<region>, e.g. aks-payment-dev-frc.
   name    = "${var.workload}-${var.environment}-${var.location_short}"
-  name_az = replace(local.name, "-", "") # pour les ressources sans tiret autorisé (ACR)
+  name_az = replace(local.name, "-", "") # for resources that do not allow dashes (ACR)
 
   tags = merge(var.tags, {
     workload    = var.workload
@@ -15,15 +15,15 @@ locals {
     managed_by  = "terraform"
   })
 
-  # Identités dans Kubernetes : namespace et ServiceAccounts du chart deploy/helm/payment-app.
+  # Kubernetes identities: namespace and ServiceAccounts of the deploy/helm/payment-app chart.
   k8s_namespace           = "payment"
-  k8s_service_account     = "payment-app" # pods de l'appli (serviceAccount.name)
-  k8s_eso_service_account = "payment-eso" # SecretStore de l'appli (secrets.externalSecrets.serviceAccountName)
+  k8s_service_account     = "payment-app" # app pods (serviceAccount.name)
+  k8s_eso_service_account = "payment-eso" # app SecretStore (secrets.externalSecrets.serviceAccountName)
 
-  # Plan d'adressage, calculé (cidrsubnet(base, bits ajoutés, index)) plutôt que recopié à la main.
-  cidr_aks      = cidrsubnet(var.vnet_cidr, 6, 0) # /22 : nodes seulement (pods en overlay)
+  # Address plan, computed (cidrsubnet(base, added bits, index)) rather than copied by hand.
+  cidr_aks      = cidrsubnet(var.vnet_cidr, 6, 0) # /22: nodes only (pods use overlay)
   cidr_postgres = cidrsubnet(var.vnet_cidr, 8, 4) # /24
-  cidr_pe       = cidrsubnet(var.vnet_cidr, 8, 5) # /24 : Private Endpoints
+  cidr_pe       = cidrsubnet(var.vnet_cidr, 8, 5) # /24: Private Endpoints
 }
 
 resource "azurerm_resource_group" "this" {
@@ -32,23 +32,23 @@ resource "azurerm_resource_group" "this" {
   tags     = local.tags
 }
 
-# --- Journaux ---------------------------------------------------------------------------------------------------
+# --- Logs -------------------------------------------------------------------------------------------------------
 
 resource "azurerm_log_analytics_workspace" "this" {
   name                = "log-${local.name}"
   resource_group_name = azurerm_resource_group.this.name
   location            = azurerm_resource_group.this.location
   sku                 = "PerGB2018"
-  retention_in_days   = var.log_retention_days # rétention « interactive » (requêtable), la plus chère
-  # Pas de clé partagée (primary_shared_key) : ingestion et requêtes en Entra ID uniquement (agents AKS en MSI).
+  retention_in_days   = var.log_retention_days # "interactive" (queryable) retention, the most expensive
+  # No shared key (primary_shared_key): ingestion and queries through Entra ID only (AKS agents use MSI).
   local_authentication_enabled = false
   tags                         = local.tags
 }
 
-# Journaux d'audit (Key Vault, AKS, Postgres, ACR) dans AzureDiagnostics, logs de l'appli (stdout JSON ECS) dans
-# ContainerLogV2 (Container Insights, via la DCR de modules/aks). Rétention totale plus longue que la rétention
-# interactive : au-delà, les données sont archivées (restaurables, peu coûteuses).
-# ContainerLogV2 n'existe dans le workspace qu'une fois Container Insights activé : le cluster passe avant.
+# Audit logs (Key Vault, AKS, Postgres, ACR) go to AzureDiagnostics, app logs (ECS JSON stdout) to ContainerLogV2
+# (Container Insights, through the DCR in modules/aks). Total retention is longer than interactive retention:
+# beyond it, data is archived (restorable, cheap).
+# ContainerLogV2 only exists in the workspace once Container Insights is on, so the cluster comes first.
 resource "azurerm_log_analytics_workspace_table" "audit" {
   for_each = toset(["AzureDiagnostics", "ContainerLogV2"])
 
@@ -60,7 +60,7 @@ resource "azurerm_log_analytics_workspace_table" "audit" {
   depends_on = [module.aks]
 }
 
-# --- Réseau -----------------------------------------------------------------------------------------------------
+# --- Network ----------------------------------------------------------------------------------------------------
 
 module "network" {
   source = "../../modules/network"
@@ -71,7 +71,7 @@ module "network" {
   address_space       = [var.vnet_cidr]
 
   subnets = {
-    # Pas de NSG ici : AKS gère le sien sur les nodes, et un NSG mal réglé casse le trafic du plan de contrôle.
+    # No NSG here: AKS manages its own on the nodes, and a misconfigured NSG breaks control-plane traffic.
     aks = {
       address_prefixes = [local.cidr_aks]
     }
@@ -82,13 +82,13 @@ module "network" {
         service = "Microsoft.DBforPostgreSQL/flexibleServers"
         actions = ["Microsoft.Network/virtualNetworks/subnets/join/action"]
       }
-      # Seuls les nodes AKS joignent Postgres. Le trafic interne au sous-réseau reste permis (réplication HA).
+      # Only the AKS nodes reach Postgres. Traffic inside the subnet stays allowed (HA replication).
       nsg_rules = concat(
         [
           { name = "allow-aks-postgres", priority = 100, access = "Allow", protocol = "Tcp", source_address_prefixes = [local.cidr_aks], destination_port_ranges = ["5432"] },
           { name = "allow-intra-subnet", priority = 110, access = "Allow", protocol = "*", source_address_prefixes = [local.cidr_postgres], destination_port_ranges = ["*"] },
         ],
-        # Runners self-hosted : exécution du script sql/001-app-roles.sql (création des rôles Postgres).
+        # Self-hosted runners: run sql/001-app-roles.sql (Postgres roles).
         length(var.private_endpoint_allowed_cidrs) > 0 ? [
           { name = "allow-runners-postgres", priority = 120, access = "Allow", protocol = "Tcp", source_address_prefixes = var.private_endpoint_allowed_cidrs, destination_port_ranges = ["5432"] },
         ] : [],
@@ -99,11 +99,11 @@ module "network" {
     }
     pe = {
       address_prefixes = [local.cidr_pe]
-      # "Enabled" : les NSG s'appliquent aussi aux Private Endpoints (désactivé par défaut par Azure).
+      # "Enabled": NSGs also apply to Private Endpoints (off by default in Azure).
       private_endpoint_network_policies = "Enabled"
       nsg_rules = [
         { name = "allow-aks-https", priority = 100, access = "Allow", protocol = "Tcp", source_address_prefixes = [local.cidr_aks], destination_port_ranges = ["443"] },
-        # Runners CI self-hosted (prod) : écriture des secrets Key Vault, push d'images ACR.
+        # Self-hosted CI runners (prod): write Key Vault secrets, push ACR images.
         { name = "allow-runners-https", priority = 110, access = "Allow", protocol = "Tcp", source_address_prefixes = length(var.private_endpoint_allowed_cidrs) > 0 ? var.private_endpoint_allowed_cidrs : [local.cidr_aks], destination_port_ranges = ["443"] },
         { name = "deny-all-inbound", priority = 4096, access = "Deny", protocol = "*", source_address_prefixes = ["*"], destination_port_ranges = ["*"] },
       ]
@@ -143,26 +143,26 @@ module "aks" {
   system_node_pool                = var.aks_system_node_pool
   apps_node_pool                  = var.aks_apps_node_pool
 
-  # Filtrage FQDN du trafic sortant (ACNS, payant) : utilisé par la CiliumNetworkPolicy du chart.
+  # FQDN filtering of egress (ACNS, paid): used by the chart's CiliumNetworkPolicy.
   advanced_networking_security_enabled = var.aks_fqdn_filtering_enabled
 
   tags = local.tags
 }
 
-# Accès à l'API Kubernetes : Azure RBAC pour Kubernetes (local_account_disabled), aucun RoleBinding Kubernetes géré
-# ici. Personne d'autre n'a de rôle sur le plan de données du cluster (Owner / Contributor de l'abonnement n'en
-# donnent pas). "Cluster User Role" ne sert qu'à récupérer le kubeconfig Entra (listClusterUserCredential).
-# - Groupe plateforme : administrateur du cluster ; il applique deploy/k8s/policies (ValidatingAdmissionPolicy des
-#   ServiceAccounts d'External Secrets), installe ESO et les CRD.
-# - Déployeur CI : "RBAC Admin" limité au namespace payment (CRD comprises : ExternalSecret, SecretStore,
-#   CiliumNetworkPolicy), sans aucun droit sur les objets cluster : il ne peut ni modifier ni supprimer la
-#   politique d'admission. C'est lui seul qui crée des ExternalSecret, donc qui lit le coffre par ESO.
+# Kubernetes API access: Azure RBAC for Kubernetes (local_account_disabled), no Kubernetes RoleBinding managed here.
+# Nobody else has a role on the cluster data plane (subscription Owner / Contributor do not grant one). "Cluster User
+# Role" only fetches the Entra kubeconfig (listClusterUserCredential).
+# - Platform group: cluster admin; applies deploy/k8s/policies (ValidatingAdmissionPolicy for the External Secrets
+#   ServiceAccounts), installs ESO and the CRDs.
+# - CI deployer: "RBAC Admin" scoped to the payment namespace (CRDs included: ExternalSecret, SecretStore,
+#   CiliumNetworkPolicy), with no right on cluster-scoped objects, so it can neither change nor delete the admission
+#   policy. It is the only one creating ExternalSecrets, hence the only one reading the vault through ESO.
 locals {
   aks_rbac = {
     platform_user  = { principal_id = var.aks_cluster_admin_group_object_id, role = "Azure Kubernetes Service Cluster User Role", scope = module.aks.id }
     platform_admin = { principal_id = var.aks_cluster_admin_group_object_id, role = "Azure Kubernetes Service RBAC Cluster Admin", scope = module.aks.id }
     deployer_user  = { principal_id = var.aks_namespace_deployer_principal_id, role = "Azure Kubernetes Service Cluster User Role", scope = module.aks.id }
-    # Portée namespace : <id du cluster>/namespaces/<nom> (le namespace n'a pas besoin d'exister).
+    # Namespace scope: <cluster id>/namespaces/<name> (the namespace does not need to exist yet).
     deployer_namespace = { principal_id = var.aks_namespace_deployer_principal_id, role = "Azure Kubernetes Service RBAC Admin", scope = "${module.aks.id}/namespaces/${local.k8s_namespace}" }
   }
 }
@@ -175,7 +175,7 @@ resource "azurerm_role_assignment" "aks" {
   principal_id         = each.value.principal_id
 }
 
-# --- Registre d'images ------------------------------------------------------------------------------------------
+# --- Container registry -----------------------------------------------------------------------------------------
 
 module "acr" {
   source = "../../modules/acr"
@@ -200,14 +200,14 @@ module "acr" {
   tags = local.tags
 }
 
-# --- Identités workload ------------------------------------------------------------------------------------------
-# Un pod obtient un token Entra d'une identité managée sans aucun secret : AKS signe le token du ServiceAccount,
-# Entra ID vérifie la signature via l'OIDC issuer et l'identité fédérée (sujet = namespace + ServiceAccount).
-# DEUX identités distinctes, jamais partagées :
-# - ESO (id-...-eso) : lecture de Key Vault par External Secrets Operator, via des ServiceAccounts sur lesquels
-#   aucun pod ne tourne (payment-eso, payment-migrations-eso) ;
-# - appli (id-...-app) : connexion à Postgres avec un token Entra (db_passwordless), AUCUN rôle Key Vault. Un pod
-#   compromis obtient un token Postgres (droits DML de payment_app), pas les secrets du coffre.
+# --- Workload identities ----------------------------------------------------------------------------------------
+# A pod gets an Entra token for a managed identity without any secret: AKS signs the ServiceAccount token, Entra ID
+# checks the signature through the OIDC issuer and the federated identity (subject = namespace + ServiceAccount).
+# TWO separate identities, never shared:
+# - ESO (id-...-eso): Key Vault reads by External Secrets Operator, through ServiceAccounts no pod runs as
+#   (payment-eso, payment-migrations-eso);
+# - app (id-...-app): Postgres login with an Entra token (db_passwordless), NO Key Vault role. A compromised pod
+#   gets a Postgres token (payment_app DML rights), not the vault secrets.
 
 resource "azurerm_user_assigned_identity" "eso" {
   name                = "id-${local.name}-eso"
@@ -218,22 +218,22 @@ resource "azurerm_user_assigned_identity" "eso" {
   lifecycle {
     postcondition {
       condition     = !contains([for a in values(var.postgres_entra_administrators) : a.object_id], self.principal_id)
-      error_message = "L'identité ESO ne doit pas être administrateur Entra de Postgres."
+      error_message = "The ESO identity must not be a Postgres Entra administrator."
     }
   }
 }
 
-# ServiceAccount du SecretStore de l'appli (payment-keyvault) : aucun pod ne tourne avec.
+# ServiceAccount of the app SecretStore (payment-keyvault): no pod runs as it.
 resource "azurerm_federated_identity_credential" "eso" {
   name      = "fic-${local.k8s_namespace}-${local.k8s_eso_service_account}"
-  parent_id = azurerm_user_assigned_identity.eso.id # resource_group_name : déprécié en 4.x, déduit du parent
+  parent_id = azurerm_user_assigned_identity.eso.id # resource_group_name: deprecated in 4.x, derived from the parent
   audience  = ["api://AzureADTokenExchange"]
   issuer    = module.aks.oidc_issuer_url
   subject   = "system:serviceaccount:${local.k8s_namespace}:${local.k8s_eso_service_account}"
 }
 
-# Même identité ESO, ServiceAccount du SecretStore des migrations (créé en hook Helm pre-install, avant les objets
-# ordinaires de la release) : External Secrets peut lire Key Vault avant même le premier démarrage de l'appli.
+# Same ESO identity, ServiceAccount of the migrations SecretStore (created by a pre-install Helm hook, before the
+# ordinary release objects): External Secrets can read Key Vault before the app first starts.
 resource "azurerm_federated_identity_credential" "payment_migrations_eso" {
   name      = "fic-${local.k8s_namespace}-payment-migrations-eso"
   parent_id = azurerm_user_assigned_identity.eso.id
@@ -241,13 +241,13 @@ resource "azurerm_federated_identity_credential" "payment_migrations_eso" {
   issuer    = module.aks.oidc_issuer_url
   subject   = "system:serviceaccount:${local.k8s_namespace}:payment-migrations-eso"
 
-  # Azure refuse les écritures concurrentes d'identités fédérées sur une même identité (409 Conflict) :
-  # Terraform les crée donc l'une après l'autre.
+  # Azure rejects concurrent federated-credential writes on the same identity (409 Conflict), so Terraform creates
+  # them one after the other.
   depends_on = [azurerm_federated_identity_credential.eso]
 }
 
-# Identité de l'APPLI : son nom est aussi celui du rôle Postgres (../../sql/002-app-entra-principal.sql) et le
-# DB_USER du chart (postgres.entra.principalName). Créée seulement en mode passwordless.
+# APP identity: its name is also the Postgres role name (../../sql/002-app-entra-principal.sql) and the chart's
+# DB_USER (postgres.entra.principalName). Only created in passwordless mode.
 resource "azurerm_user_assigned_identity" "payment_app" {
   count = var.db_passwordless ? 1 : 0
 
@@ -257,10 +257,10 @@ resource "azurerm_user_assigned_identity" "payment_app" {
   tags                = local.tags
 
   lifecycle {
-    # L'appli ne doit jamais pouvoir administrer le serveur (créer des rôles, lire toutes les bases).
+    # The app must never be able to administer the server (create roles, read every database).
     postcondition {
       condition     = !contains([for a in values(var.postgres_entra_administrators) : a.object_id], self.principal_id)
-      error_message = "L'identité de l'appli ne doit pas être administrateur Entra de Postgres."
+      error_message = "The app identity must not be a Postgres Entra administrator."
     }
   }
 }
@@ -291,13 +291,13 @@ module "keyvault" {
   log_analytics_workspace_id    = azurerm_log_analytics_workspace.this.id
 
   role_assignments = {
-    # Principal explicite (identité d'apply de l'environnement), pas « celui qui lance Terraform » : un plan lancé
-    # par quelqu'un d'autre ne doit pas déplacer le rôle.
+    # Explicit principal (the environment's apply identity), not "whoever runs Terraform": a plan run by someone
+    # else must not move the role.
     deployer = {
-      role         = "Key Vault Secrets Officer" # secrets applicatifs créés à la main (rôles Postgres, clé AES...)
+      role         = "Key Vault Secrets Officer" # app secrets created by hand (Postgres roles, AES key...)
       principal_id = var.key_vault_secrets_officer_principal_id
     }
-    # Lecture seule, par External Secrets Operator uniquement. L'identité de l'appli n'a AUCUN rôle ici.
+    # Read-only, for External Secrets Operator only. The app identity has NO role here.
     eso = {
       role         = "Key Vault Secrets User"
       principal_id = azurerm_user_assigned_identity.eso.principal_id
@@ -312,10 +312,9 @@ module "keyvault" {
   tags = local.tags
 }
 
-# Coffre ADMIN : uniquement les secrets d'administration (PG-ADMIN-PASSWORD). Ni l'identité ESO ni celle de l'appli
-# n'y ont de rôle : même en cas de compromission du pod (ou d'ESO), le mot de passe admin du serveur reste hors
-# d'atteinte.
-# Un seul coffre ne suffit pas : un rôle par secret n'est possible que pour des secrets créés par Terraform.
+# ADMIN vault: administration secrets only (PG-ADMIN-PASSWORD). Neither the ESO nor the app identity has a role on
+# it: even if the pod (or ESO) is compromised, the server admin password stays out of reach.
+# One vault is not enough: per-secret roles are only possible for secrets created by Terraform.
 module "keyvault_admin" {
   source = "../../modules/keyvault"
 
@@ -346,13 +345,13 @@ module "keyvault_admin" {
 
 # --- PostgreSQL -------------------------------------------------------------------------------------------------
 
-# Ressource éphémère : le mot de passe existe le temps du plan/apply, il n'est jamais écrit dans le state.
-# Il n'est consommé que par des attributs write-only (Postgres et le secret Key Vault), poussés à la même
-# version : les deux restent cohérents.
+# Ephemeral resource: the password only exists during plan/apply and is never written to the state. It is only
+# consumed by write-only attributes (Postgres and the Key Vault secret), pushed with the same version, so both stay
+# consistent.
 ephemeral "random_password" "postgres_admin" {
   length           = 32
   special          = true
-  override_special = "-_.~" # caractères sans risque dans une URL JDBC ou un fichier .env
+  override_special = "-_.~" # characters that are safe in a JDBC URL or a .env file
 }
 
 module "postgres" {
@@ -380,15 +379,15 @@ module "postgres" {
   tags = local.tags
 }
 
-# Mot de passe ADMIN du serveur : réservé à l'administration (création des rôles, voir ../../sql/001-app-roles.sql).
-# Il n'est PAS exposé à l'appli. db_passwordless (défaut) : l'appli n'a plus de mot de passe du tout (token Entra de
-# son identité) ; sinon, l'ExternalSecret lit DB-USER / DB-PASSWORD (rôle payment_app), créés hors Terraform.
+# Server ADMIN password: administration only (role creation, see ../../sql/001-app-roles.sql). It is NOT exposed
+# to the app. db_passwordless (default): the app has no password at all (Entra token of its identity); otherwise
+# the ExternalSecret reads DB-USER / DB-PASSWORD (payment_app role), created outside Terraform.
 resource "azurerm_key_vault_secret" "pg_admin_password" {
   name             = "PG-ADMIN-PASSWORD"
-  key_vault_id     = module.keyvault_admin.id # coffre admin ; attend la propagation RBAC (time_sleep du module)
+  key_vault_id     = module.keyvault_admin.id # admin vault; waits for RBAC propagation (the module's time_sleep)
   value_wo         = ephemeral.random_password.postgres_admin.result
   value_wo_version = var.postgres_password_version
   content_type     = "password"
-  # Pas d'expiration_date : un secret expiré n'est plus lisible, la rotation se fait en incrémentant
-  # postgres_password_version (voir .checkov.yaml, CKV_AZURE_41).
+  # No expiration_date: an expired secret can no longer be read; rotate by incrementing postgres_password_version
+  # (see .checkov.yaml, CKV_AZURE_41).
 }

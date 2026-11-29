@@ -31,7 +31,11 @@ Card data (PAN/CVV) must never reach us at all (PCI-DSS scope reduction).
   payload is detected at authorization time and results in `FAILED / invalid_consumer_payload`.
 
 ## Next steps (not done yet)
+Order and dependencies: README roadmap (revised 2026-11-29).
+- Replace API keys by OAuth2 client credentials (Entra ID app roles) through Spring Security; API keys only in
+  profile `local`. mTLS is left to the ingress / mesh.
+- Retention, step 1: purge `encrypted_payload` once the payment is terminal + N days (no KMS needed).
 - Envelope encryption with a KMS (Vault Transit / cloud KMS): per-payment data keys, consumer encrypts with the
-  payment API **public** key (HPKE / RSA-OAEP + AES-GCM) so consumers cannot decrypt each other's data.
-- Retention policy: crypto-shred `encrypted_payload` once the payment reaches a terminal state + N days.
-- Replace API keys by mTLS or OAuth2 client credentials.
+  payment API **public** key (HPKE / RSA-OAEP + AES-GCM) so consumers cannot decrypt each other's data. The app
+  identity then needs an unwrap-only role on one Key Vault key, which reverses ADR-0006 §5 ("no Key Vault role").
+- Retention, step 2: crypto-shred = delete the wrapped per-payment data key.

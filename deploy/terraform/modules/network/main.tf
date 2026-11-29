@@ -1,5 +1,5 @@
-# Réseau du spoke "payment" : VNet, sous-réseaux, NAT Gateway (egress à IP fixe), zones DNS privées.
-# En landing zone CAF, ce VNet serait appairé (peering) au hub de l'équipe plateforme (firewall, DNS, VPN).
+# Network of the "payment" spoke: VNet, subnets, NAT Gateway (fixed egress IP), private DNS zones.
+# In a CAF landing zone, this VNet would be peered with the platform team's hub (firewall, DNS, VPN).
 
 terraform {
   required_version = ">= 1.11"
@@ -20,8 +20,8 @@ resource "azurerm_virtual_network" "this" {
   tags                = var.tags
 }
 
-# for_each sur une map (et pas count sur une liste) : chaque sous-réseau a une clé stable ("aks", "postgres"...).
-# Avec count, retirer un élément au milieu de la liste décalerait les index et recréerait les suivants.
+# for_each over a map (not count over a list): each subnet has a stable key ("aks", "postgres"...). With count,
+# removing an item in the middle would shift the indexes and recreate the following subnets.
 resource "azurerm_subnet" "this" {
   for_each = var.subnets
 
@@ -32,7 +32,7 @@ resource "azurerm_subnet" "this" {
 
   private_endpoint_network_policies = each.value.private_endpoint_network_policies
 
-  # Bloc présent seulement si le sous-réseau est délégué (ex. PostgreSQL Flexible Server).
+  # Only present when the subnet is delegated (e.g. PostgreSQL Flexible Server).
   dynamic "delegation" {
     for_each = each.value.delegation == null ? [] : [each.value.delegation]
     content {
@@ -45,10 +45,10 @@ resource "azurerm_subnet" "this" {
   }
 }
 
-# --- NSG : filtrage L4 par sous-réseau ----------------------------------------------------------------------------
-# Un NSG n'est créé que pour les sous-réseaux qui déclarent des nsg_rules. Les règles par défaut d'Azure
-# (AllowVnetInBound, priorité 65000) laissent tout le VNet entrer : chaque liste se termine donc par un refus
-# explicite, de priorité plus forte (numéro plus petit) que 65000.
+# --- NSG: L4 filtering per subnet -------------------------------------------------------------------------------
+# An NSG is only created for subnets that declare nsg_rules. The Azure default rules (AllowVnetInBound, priority
+# 65000) let the whole VNet in, so each list ends with an explicit deny with a higher priority (lower number) than
+# 65000.
 
 locals {
   subnets_with_nsg = { for k, s in var.subnets : k => s if s.nsg_rules != null }
@@ -72,7 +72,7 @@ resource "azurerm_network_security_group" "this" {
       protocol                   = security_rule.value.protocol
       source_port_range          = "*"
       destination_address_prefix = security_rule.value.destination_address_prefix
-      # Azure distingue « une valeur » (attribut singulier, accepte "*" ou un service tag) et « une liste ».
+      # Azure distinguishes "one value" (singular attribute, accepts "*" or a service tag) from "a list".
       source_address_prefix   = length(security_rule.value.source_address_prefixes) == 1 ? security_rule.value.source_address_prefixes[0] : null
       source_address_prefixes = length(security_rule.value.source_address_prefixes) > 1 ? security_rule.value.source_address_prefixes : null
       destination_port_range  = length(security_rule.value.destination_port_ranges) == 1 ? security_rule.value.destination_port_ranges[0] : null
@@ -88,9 +88,9 @@ resource "azurerm_subnet_network_security_group_association" "this" {
   network_security_group_id = azurerm_network_security_group.this[each.key].id
 }
 
-# --- Egress : NAT Gateway ---------------------------------------------------------------------------------------
-# Toutes les sorties d'AKS (appels aux PSP) partent de CETTE IP publique fixe : les PSP peuvent la whitelister.
-# Sans NAT Gateway, l'IP sortante d'un load balancer AKS peut changer et les ports SNAT s'épuisent sous charge.
+# --- Egress: NAT Gateway ----------------------------------------------------------------------------------------
+# All AKS egress (PSP calls) leaves from THIS fixed public IP, which PSPs can allowlist. Without a NAT Gateway, the
+# outbound IP of an AKS load balancer can change and SNAT ports run out under load.
 
 resource "azurerm_public_ip" "nat" {
   name                = "pip-nat-${var.name}"
@@ -108,7 +108,7 @@ resource "azurerm_nat_gateway" "this" {
   location                = var.location
   sku_name                = "Standard"
   idle_timeout_in_minutes = 4
-  zones                   = length(var.nat_zones) > 0 ? [var.nat_zones[0]] : null # une NAT Gateway est zonale
+  zones                   = length(var.nat_zones) > 0 ? [var.nat_zones[0]] : null # a NAT Gateway is zonal
   tags                    = var.tags
 }
 
@@ -124,9 +124,9 @@ resource "azurerm_subnet_nat_gateway_association" "this" {
   nat_gateway_id = azurerm_nat_gateway.this.id
 }
 
-# --- DNS privé --------------------------------------------------------------------------------------------------
-# Les Private Endpoints (Key Vault, ACR) et Postgres en VNet ont une IP privée : ces zones font résoudre leur
-# FQDN public vers cette IP depuis le VNet. En landing zone, les zones vivent dans le hub (partagées).
+# --- Private DNS ------------------------------------------------------------------------------------------------
+# The Private Endpoints (Key Vault, ACR) and VNet-integrated Postgres have private IPs: these zones make their
+# public FQDN resolve to that IP from the VNet. In a landing zone, the zones live in the hub (shared).
 
 resource "azurerm_private_dns_zone" "this" {
   for_each = var.private_dns_zones

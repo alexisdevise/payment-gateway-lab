@@ -15,7 +15,9 @@ class HexagonalArchitectureTest {
     static final ArchRule domain_is_framework_agnostic = noClasses()
             .that().resideInAnyPackage("..domain..", "..application..")
             .should().dependOnClassesThat().resideInAnyPackage(
-                    "org.springframework..", "jakarta.persistence..", "com.fasterxml.jackson..", "org.hibernate..");
+                    // Jackson 3 lives in tools.jackson (com.fasterxml.jackson kept: Jackson 2 annotations, azure-core)
+                    "org.springframework..", "jakarta.persistence..", "com.fasterxml.jackson..", "tools.jackson..",
+                    "org.hibernate..");
 
     @ArchTest
     static final ArchRule domain_does_not_depend_on_adapters = noClasses()
@@ -30,6 +32,13 @@ class HexagonalArchitectureTest {
     @ArchTest
     static final ArchRule only_psp_adapters_use_the_payload_cipher = noClasses()
             .that().resideOutsideOfPackages("..adapter.out.psp..", "..adapter.out.crypto..", "..config..")
+            .should().dependOnClassesThat().haveSimpleName("AesGcmPayloadCipher");
+
+    /** Inside the PSP adapters, only the connector (anti-corruption layer) decrypts: never a transport. */
+    @ArchTest
+    static final ArchRule only_the_connector_decrypts_among_psp_adapters = noClasses()
+            .that().resideInAPackage("..adapter.out.psp..")
+            .and().doNotHaveSimpleName("SandboxPspConnector")
             .should().dependOnClassesThat().haveSimpleName("AesGcmPayloadCipher");
 
     @ArchTest

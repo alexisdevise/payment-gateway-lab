@@ -1,4 +1,4 @@
-# Values come from .env (git-ignored, read automatically by compose). Start from: copy .env.example .env
+# Values come from .env (git-ignored, read automatically by compose). Start from: cp .env.example .env
 # ":?" makes compose stop with a clear message if a variable is missing, instead of starting with an empty secret.
 services:
   postgres:
@@ -9,7 +9,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:?set it in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"   # loopback only, like the app below
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]   # $$ = read inside the container
       interval: 5s
@@ -32,5 +32,7 @@ services:
       API_KEY_SHA256_CHECKOUT_WEB: ${API_KEY_SHA256_CHECKOUT_WEB:?set it in .env}
       API_KEY_SHA256_MERCHANT_BACKOFFICE: ${API_KEY_SHA256_MERCHANT_BACKOFFICE:?set it in .env}
       API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE: ${API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE:?set it in .env}
+    # Loopback only: the dev API is not reachable from the LAN. The actuator port (8081) is not published at all
+    # (the container HEALTHCHECK reads it from inside).
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"

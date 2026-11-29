@@ -1,14 +1,14 @@
 provider "azurerm" {
-  # subscription_id : ARM_SUBSCRIPTION_ID. Authentification : az login en local, OIDC (identité fédérée) en CI.
+  # subscription_id: ARM_SUBSCRIPTION_ID. Auth: az login locally, OIDC (federated identity) in CI.
   storage_use_azuread = true
 
   features {
     resource_group {
-      # Refuse de supprimer un resource group qui contient encore des ressources créées hors Terraform.
+      # Refuse to delete a resource group that still holds resources created outside Terraform.
       prevent_deletion_if_contains_resources = true
     }
     key_vault {
-      # Purge protection activée : on ne tente pas de purger, le coffre reste récupérable pendant la rétention.
+      # Purge protection is on: do not try to purge, the vault stays recoverable during retention.
       purge_soft_delete_on_destroy = false
     }
   }

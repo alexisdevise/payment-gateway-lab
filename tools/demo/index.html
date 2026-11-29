@@ -1,28 +1,28 @@
 <!doctype html>
-<html lang="fr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Démo payment-gateway-lab</title>
+  <title>payment-gateway-lab demo</title>
   <link rel="stylesheet" href="demo.css">
 </head>
 <body>
 <main>
-  <h1>Démo payment-gateway-lab</h1>
-  <p class="lead">Deux applications clientes simulées, chacune sur son canal et avec sa propre clé API.
-    Outil de développement : uniquement contre l'API locale (profil <code>local</code>).</p>
+  <h1>payment-gateway-lab demo</h1>
+  <p class="lead">Two simulated client apps, each on its own channel with its own API key.
+    Development tool: use only against the local API (<code>local</code> profile).</p>
   <div class="card">
-    <h2>1. Checkout e-commerce · <code>ECOMMERCE</code></h2>
-    <p>Chiffre les données client dans le navigateur (AES-256-GCM) et autorise un paiement avec un token PSP.</p>
-    <a class="btn" href="ecommerce.html">Ouvrir le checkout</a>
+    <h2>1. E-commerce checkout · <code>ECOMMERCE</code></h2>
+    <p>Encrypts customer data in the browser (AES-256-GCM) and authorizes a payment with a PSP token.</p>
+    <a class="btn" href="ecommerce.html">Open the checkout</a>
   </div>
   <div class="card">
-    <h2>2. Back-office marchand · <code>MERCHANT_BO</code></h2>
-    <p>Capture, annulation et remboursement (partiel ou total) d'un paiement autorisé.</p>
-    <a class="btn" href="backoffice.html">Ouvrir le back-office</a>
+    <h2>2. Merchant back office · <code>MERCHANT_BO</code></h2>
+    <p>Capture, void and refund (partial or full) of an authorized payment.</p>
+    <a class="btn" href="backoffice.html">Open the back office</a>
   </div>
-  <p class="small muted">Scénario : autoriser 4990 EUR → ouvrir dans le back-office → capturer → rembourser 1000 →
-    tenter de rembourser plus que le reste (ProblemDetail 422) → changer la clé API (401).</p>
+  <p class="small muted">Walkthrough: authorize 4990 EUR → open in the back office → capture → refund 1000 →
+    try to refund more than the remainder (ProblemDetail 422) → change the API key (401).</p>
 </main>
 </body>
 </html>
