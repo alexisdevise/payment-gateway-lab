@@ -145,6 +145,10 @@ jobs:
           refuse "app using the External Secrets identity" "must differ" "${prod[@]}" $PROD_SET --set secrets.externalSecrets.workloadIdentity.clientId=00000000-0000-0000-0000-000000000001
           refuse "External Secrets without an identity" "requires secrets.externalSecrets.workloadIdentity.clientId" "${dev[@]}" --set secrets.externalSecrets.workloadIdentity.clientId=
           refuse "External Secrets on the app ServiceAccount" "ServiceAccount dedicated to External Secrets" "${prod[@]}" $PROD_SET --set secrets.externalSecrets.serviceAccountName=payment-app
+          # Actuator never on an API port (its health / prometheus / metrics are open without authentication).
+          refuse "management port = container API port" "must differ from the API ports" --set management.port=8080
+          refuse "management port = service port" "must differ from the API ports" --set management.port=9090 --set service.port=9090
+          refuse "management port not a number" 'management.port: "abc" rejected' --set management.port=abc
           # Monitoring: no silent alerting (PCI DSS 10.7.2), no arbitrary sidecar label.
           refuse "PodMonitor behind a NetworkPolicy closed to Prometheus" "requires networkPolicy.ingress.monitoringNamespaces" --set monitoring.podMonitor.enabled=true
           refuse "alert rules without the PodMonitor" "monitoring.prometheusRule.enabled requires monitoring.podMonitor.enabled" --set monitoring.prometheusRule.enabled=true

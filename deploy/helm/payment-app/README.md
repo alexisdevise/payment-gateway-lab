@@ -205,6 +205,9 @@ The `local` profile also applies the `db/seed` repeatable migration (demo PSP co
   once. That is intended (an operator decision during an incident); nothing in the chart can prevent it. A
   cluster-side control (namespace label read with `lookup`, or Kyverno / Azure Policy admission) is in the backlog
   (ADR-0006).
+- `management.port`: a port number that differs from the API ports (container 8080 and `service.port`): the
+  actuator endpoints health / info / prometheus / metrics are open without authentication on that port only. The app
+  refuses the same mistake at startup.
 - `secrets.flywayUser.enabled` requires `secrets.externalSecrets.enabled`; mutually exclusive with
   `migrations.job.enabled`.
 - `postgres.auth`: `password` or `entra`. `entra` requires `serviceAccount.workloadIdentity.enabled` + `clientId`,

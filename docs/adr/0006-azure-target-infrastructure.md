@@ -185,6 +185,11 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
     matches the AKS install.
 
 ## Next steps (not done yet)
+- With the API ingress: set `server.forward-headers-strategy: native` and `server.tomcat.remoteip.internal-proxies`
+  to a regex of the ingress subnet only (values-azure-*.yaml, from the Terraform subnet output), so that the
+  security WARN logs record the client address instead of the ingress pod (PCI DSS 10.2.2). Never without that
+  restriction: any caller could then forge `X-Forwarded-For` / `X-Forwarded-Proto`. HSTS is set by the ingress (TLS
+  ends there; the app sees plain HTTP and writes no `Strict-Transport-Security`).
 - Read audit of the Terraform state: diagnostic setting (StorageRead / StorageWrite / StorageDelete) on
   `blobServices/default` of the tfstate account, to a central Log Analytics workspace (checkov CKV2_AZURE_21, skipped
   until then).

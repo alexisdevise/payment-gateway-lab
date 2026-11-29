@@ -1,0 +1,178 @@
+package com.alexis.payment.config;
+
+import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationConverter;
+import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationProvider;
+import com.alexis.payment.adapter.in.web.security.ApiSecurityProblemHandler;
+import com.alexis.payment.adapter.in.web.security.ConsumerChannel;
+import jakarta.servlet.DispatcherType;
+import org.springframework.boot.actuate.autoconfigure.web.server.ManagementPortType;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.boot.security.autoconfigure.actuate.web.servlet.EndpointRequest;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.annotation.Order;
+import org.springframework.core.env.Environment;
+import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.ProviderManager;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.AccessDeniedHandler;
+import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
+import org.springframework.security.web.authentication.AuthenticationEntryPointFailureHandler;
+import org.springframework.security.web.authentication.AuthenticationFilter;
+import org.springframework.security.web.context.NullSecurityContextRepository;
+import org.springframework.security.web.savedrequest.NullRequestCache;
+import tools.jackson.databind.json.JsonMapper;
+
+/**
+ * Spring Security, one {@link SecurityFilterChain} per consumer channel (roadmap phase 2, ADR-0002), checked in order:
+ * <ol>
+ *   <li>{@code /api/v1/checkout/**}: {@code X-Api-Key} authentication, requires {@code ROLE_ECOMMERCE};</li>
+ *   <li>{@code /api/v1/merchant/**}: {@code X-Api-Key} authentication, requires {@code ROLE_MERCHANT_BO};</li>
+ *   <li>any other {@code /api/**}: authenticated or not, denied (401 without a valid key, 403 {@code wrong_channel}
+ *       with one), as the hand-written filter did before;</li>
+ *   <li>actuator, matched on the management port only ({@link EndpointRequest} ignores the API port when
+ *       {@code management.server.port} differs; Boot registers the same filter chain proxy in the management child
+ *       context): health, info, prometheus and metrics are open without authentication, every other actuator path
+ *       (links page, any endpoint exposed later by mistake) is denied with a 404. That port is reached by the kubelet probes and Prometheus only: it is not in the K8s Service and
+ *       the NetworkPolicy limits who reaches it (deploy/helm/payment-app);</li>
+ *   <li>everything else, on either port: 404 {@code not_found} whoever asks (deny by default: a controller added
+ *       outside {@code /api/**} stays unreachable until it gets a chain; error dispatches are let through so that an
+ *       error raised behind a chain above still gets its body).</li>
+ * </ol>
+ * Every chain is STATELESS: no session, no {@code JSESSIONID}, no saved request, no security context stored between
+ * requests ({@link NullSecurityContextRepository}); no form login, no HTTP basic, no logout. The default security
+ * headers (nosniff, frame DENY, no-store, HSTS on HTTPS) are kept on every chain.
+ *
+ * <p>Servlet web application only: the migrate-only mode and {@code WebApplicationType.NONE} tests have no filter
+ * chain (the {@link ApiKeyAuthenticationProvider} bean, which fails fast without consumers, is declared in
+ * {@code PaymentConfiguration} and exists in every mode).
+ */
+@Configuration(proxyBeanMethods = false)
+@ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
+@EnableWebSecurity
+class ApiSecurityConfiguration {
+
+    private static final String[] OPEN_ACTUATOR_ENDPOINTS = {"health", "info", "prometheus", "metrics"};
+
+    ApiSecurityConfiguration(Environment environment) {
+        requireSeparateManagementPort(environment);
+    }
+
+    /**
+     * The open actuator endpoints are only safe on their own port: with {@code management.server.port} unset or
+     * equal to {@code server.port}, health / prometheus / metrics would be served on the API port, which the ingress
+     * exposes (and {@link EndpointRequest} would then match there too). Disabled management ({@code -1}) is refused as
+     * well: the K8s probes need it. Checked when the security configuration is created, before the web server
+     * starts; tests run on random ports for both (0 / 0 is DIFFERENT), so no test-only escape hatch exists.
+     */
+    static void requireSeparateManagementPort(Environment environment) {
+        ManagementPortType type = ManagementPortType.get(environment);
+        if (type != ManagementPortType.DIFFERENT) {
+            throw new IllegalStateException("management.server.port must be set and differ from server.port "
+                    + "(actuator on its own port, never on the API port): management port type is " + type);
+        }
+    }
+
+    /** Also the firewall's {@code RequestRejectedHandler} (picked up as a bean by {@code WebSecurity}). */
+    @Bean
+    ApiSecurityProblemHandler apiSecurityProblemHandler(JsonMapper jsonMapper) {
+        return new ApiSecurityProblemHandler(jsonMapper);
+    }
+
+    @Bean
+    @Order(1)
+    SecurityFilterChain ecommerceChain(HttpSecurity http, ApiKeyAuthenticationProvider provider,
+                                       ApiSecurityProblemHandler problems) throws Exception {
+        return channelChain(http, ConsumerChannel.ECOMMERCE, provider, problems);
+    }
+
+    @Bean
+    @Order(2)
+    SecurityFilterChain merchantBackOfficeChain(HttpSecurity http, ApiKeyAuthenticationProvider provider,
+                                                ApiSecurityProblemHandler problems) throws Exception {
+        return channelChain(http, ConsumerChannel.MERCHANT_BO, provider, problems);
+    }
+
+    /** {@code /api/**} outside both channels: no consumer may call it, a valid key gets 403 rather than 404. */
+    @Bean
+    @Order(3)
+    SecurityFilterChain otherApiChain(HttpSecurity http, ApiKeyAuthenticationProvider provider,
+                                      ApiSecurityProblemHandler problems) throws Exception {
+        apiDefaults(http.securityMatcher("/api/**"), provider, problems)
+                .authorizeHttpRequests(authorize -> authorize.anyRequest().denyAll());
+        return http.build();
+    }
+
+    @Bean
+    @Order(4)
+    SecurityFilterChain managementChain(HttpSecurity http, ApiSecurityProblemHandler problems) throws Exception {
+        statelessDefaults(http.securityMatcher(EndpointRequest.toAnyEndpoint()),
+                problems.notFound(), problems.notFound())
+                // No API key, no cookie, no session here, and only read-only endpoints are open: nothing to forge.
+                .csrf(AbstractHttpConfigurer::disable)
+                .authorizeHttpRequests(authorize -> authorize
+                        .requestMatchers(EndpointRequest.to(OPEN_ACTUATOR_ENDPOINTS)).permitAll()
+                        .anyRequest().denyAll());
+        return http.build();
+    }
+
+    @Bean
+    @Order(5)
+    SecurityFilterChain denyByDefaultChain(HttpSecurity http, ApiSecurityProblemHandler problems) throws Exception {
+        statelessDefaults(http, problems.notFound(), problems.notFound())
+                // Nothing is permitted here (and no session could hold a token): CSRF protection has nothing to guard.
+                .csrf(AbstractHttpConfigurer::disable)
+                .authorizeHttpRequests(authorize -> authorize
+                        .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
+                        .anyRequest().denyAll());
+        return http.build();
+    }
+
+    private static SecurityFilterChain channelChain(HttpSecurity http, ConsumerChannel channel,
+                                                    ApiKeyAuthenticationProvider provider,
+                                                    ApiSecurityProblemHandler problems) throws Exception {
+        apiDefaults(http.securityMatcher(channel.pathPattern()), provider, problems)
+                .authorizeHttpRequests(authorize -> authorize.anyRequest().hasRole(channel.role()));
+        return http.build();
+    }
+
+    /**
+     * API chains: {@code X-Api-Key} authentication on every request. CSRF protection is disabled because it defends
+     * ambient browser credentials (session cookie, HTTP basic) and these chains have none: the key is an explicit
+     * header a cross-site page cannot make a browser send, and no session exists.
+     */
+    private static HttpSecurity apiDefaults(HttpSecurity http, ApiKeyAuthenticationProvider provider,
+                                            ApiSecurityProblemHandler problems) throws Exception {
+        AuthenticationManager authenticationManager = new ProviderManager(provider);
+        AuthenticationFilter apiKeyFilter = new AuthenticationFilter(authenticationManager,
+                new ApiKeyAuthenticationConverter());
+        // Default success handler = saved-request redirect: here, just go on down the chain.
+        apiKeyFilter.setSuccessHandler((request, response, authentication) -> { });
+        apiKeyFilter.setFailureHandler(new AuthenticationEntryPointFailureHandler(problems));
+        apiKeyFilter.setSecurityContextRepository(new NullSecurityContextRepository());
+        return statelessDefaults(http, problems, problems)
+                .csrf(AbstractHttpConfigurer::disable)
+                .addFilterBefore(apiKeyFilter, AnonymousAuthenticationFilter.class);
+    }
+
+    private static HttpSecurity statelessDefaults(HttpSecurity http, AuthenticationEntryPoint entryPoint,
+                                                  AccessDeniedHandler accessDeniedHandler) throws Exception {
+        return http
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .securityContext(context -> context.securityContextRepository(new NullSecurityContextRepository()))
+                .requestCache(cache -> cache.requestCache(new NullRequestCache()))
+                .formLogin(AbstractHttpConfigurer::disable)
+                .httpBasic(AbstractHttpConfigurer::disable)
+                .logout(AbstractHttpConfigurer::disable)
+                .headers(Customizer.withDefaults())
+                .exceptionHandling(exceptions -> exceptions
+                        .authenticationEntryPoint(entryPoint)
+                        .accessDeniedHandler(accessDeniedHandler));
+    }
+}

@@ -29,6 +29,7 @@ running on **Kubernetes**: `kind` locally, AKS on Azure (Helm chart + Terraform)
 - **The payment API owns PSP contracts and routing.** Consumers never choose or talk to a PSP.
 - **Two channels, isolated.** `ECOMMERCE` can only authorize/read; `MERCHANT_BO` can only capture/void/refund/read.
   The merchant scope comes from the API key, never from the body; other merchants' payments answer 404.
+  Enforced by Spring Security, one filter chain per channel, see [Security](#security).
 - **Idempotency enforced by PostgreSQL** (`UNIQUE (merchant_id, idempotency_key)` + request fingerprint), and
   propagated to the PSP so a retry after a timeout never double-charges. → [ADR-0003](./docs/adr/0003-idempotency-strategy.md)
 - **No DB transaction held during PSP calls**; optimistic locking. → [ADR-0004](./docs/adr/0004-psp-call-outside-transaction.md)
@@ -47,12 +48,12 @@ com.alexis.payment
 ├── domain          model, ports (in/out), exceptions — zero framework imports (checked by ArchUnit)
 ├── application     PaymentService: use-case orchestration, framework-free
 ├── adapter
-│   ├── in/web      REST controllers per channel, API-key filter, RFC 7807 errors
+│   ├── in/web      REST controllers per channel, RFC 7807 errors; security/: API-key AuthenticationProvider
 │   └── out
 │       ├── persistence   JPA entities + adapter (Flyway owns the schema)
 │       ├── psp           RoutingPspAdapter + one connector per PSP (Sandbox: simulated or HTTP; acquirer_b: HTTP)
 │       └── crypto        AES-256-GCM key ring
-└── config          composition root
+└── config          composition root, Spring Security filter chains (ApiSecurityConfiguration)
 ```
 
 ## Run it locally
@@ -175,6 +176,36 @@ API URL, API keys and AES key are editable in each page's settings panel, pre-fi
 created from the checkout page in localStorage. Errors are shown as the raw RFC 7807 `ProblemDetail`.
 CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 
+## Security
+
+Spring Security 7, all stateless (no session, no cookie, no saved request, no form login / HTTP basic, no generated
+default user), default security headers kept (`nosniff`, `X-Frame-Options: DENY`, `Cache-Control: no-store`). `config/ApiSecurityConfiguration` declares one `SecurityFilterChain` per URL space, first match wins:
+
+| Chain | Matches | Rule |
+|---|---|---|
+| ECOMMERCE | `/api/v1/checkout/**` | `X-Api-Key` → `ROLE_ECOMMERCE` required |
+| MERCHANT_BO | `/api/v1/merchant/**` | `X-Api-Key` → `ROLE_MERCHANT_BO` required |
+| other API | `/api/**` | denied: 401 without a valid key, 403 `wrong_channel` with one |
+| management | actuator, **management port 8081 only** | `health`, `info`, `prometheus`, `metrics` open (kubelet probes, Prometheus; the port is not in the Service and the NetworkPolicy limits who reaches it); any other actuator path 404. The app refuses to start, and the chart to render, if that port is not distinct from the API port |
+| default | everything else, both ports | 404 `not_found` (deny by default) |
+
+`ApiKeyAuthenticationProvider` hashes the presented key (SHA-256) and compares it in constant time with every hash of
+`payment.consumers` (only hashes are configured). The authenticated principal is a `ConsumerPrincipal` (consumer,
+channel, merchant) that the controllers read with `@AuthenticationPrincipal`: the merchant never comes from the
+request. Errors are RFC 7807: 401 `unauthenticated` (+ `WWW-Authenticate: ApiKey ...`), 403 `wrong_channel`, 400
+`invalid_request` for URLs refused by the firewall (`;`, encoded `/`...). Each 401 / 403 is logged at WARN with
+method, sanitized path, remote address and reason (`missing_api_key`, `invalid_api_key`, `wrong_channel`), never the
+key. Browser preflights (profile `local` only) are answered by the dev CORS filter, which runs before the chains.
+Next: OAuth2 client credentials (roadmap phase 2, [ADR-0002](./docs/adr/0002-zero-trust-consumer-data.md)).
+
+Behind the ingress (not deployed yet, roadmap phase 6), TLS ends at the ingress and the app sees plain HTTP:
+- **HSTS is set at the ingress**, not by the app. Spring Security only writes `Strict-Transport-Security` on requests
+  it sees as secure, so the app sends none today.
+- **Remote address**: the WARN logs record `request.getRemoteAddr()`, which is the ingress pod, not the client, until
+  prod sets `server.forward-headers-strategy: native` with `server.tomcat.remoteip.internal-proxies` limited to the
+  ingress CIDR (PCI DSS 10.2.2: origination of the event). Not enabled now: without that CIDR, any caller could
+  forge `X-Forwarded-For` and write the address of its choice in the audit log. Tracked in ADR-0006, next steps.
+
 ## Tests
 
 ```bash
@@ -194,7 +225,11 @@ CORS is only enabled by the `local` profile, with explicit origins (never `*`).
 | `AcquirerBPspIntegrationTest` | real PostgreSQL, a merchant routed to `acquirer_b` by its contract: authorize → capture → refund through the REST API, PSP payment id stored as `psp_reference`, `psp="acquirer_b"` breaker gauge and meters; a refund answered `received` (503, claim kept) settled later and resolved by the reconciliation lookup to APPROVED, lookups only, refunded once; an operations search failing alone (503, 404) leaves the refund claim in place until it answers |
 | `CircuitBreakerTest`, `BulkheadTest`, `ResilientPspAdapterTest`, `PspResiliencePropertiesTest`, `ProblemDetailsHandlerTest` | breaker state machine with a mutable clock (minimum calls, threshold over a sliding window, open wait, half-open success / failure, trial slots under 16 concurrent callers, late results of an earlier state ignored); bulkhead full / max wait / interrupt; decorator: open → PSP not called and `Unavailable("psp_circuit_open")`, declines, invalid payloads and 3xx / 4xx / pending answers (no `pspFault`) never open it nor use a half-open trial, 5xx / timeouts and exceptions (sneaky checked ones included) do, one breaker per PSP, lookups share it and never answer not found when open, full bulkhead → `psp_bulkhead_full` without opening, slots released on exception and handed back in half-open; meters as Prometheus scrapes them; transition counters from startup; Retry-After from the open wait in 10 s buckets |
 | `PspCircuitBreakerIntegrationTest` | real PostgreSQL + `mode=http`: 8 rejected requests (4xx) leave the circuit closed, then the stub answers 5xx until the circuit opens, then nothing reaches it (503 + Retry-After, payment `INITIATED`), after the wait a client retry closes it, and the reconciliation job authorizes the payment rejected while open with `<id>:authorize`, sent exactly once |
-| `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit), only `SandboxPspConnector` and `AcquirerBPspConnector` decrypt among the PSP adapters or use the plaintext `ConsumerPayload` |
+| `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit), only `SandboxPspConnector` and `AcquirerBPspConnector` decrypt among the PSP adapters or use the plaintext `ConsumerPayload`, only `adapter.in.web` and `config` use Spring Security |
+| `ApiSecurityDefaultProfileTest` | without profile `local`: HEAD / OPTIONS / GET / POST without key → 401 on both channels, no `Access-Control-Allow-Origin` on a preflight nor a 401, no CORS filter in any of the 5 chains |
+| `ManagementPortStartupTest` | the app refuses to start when the actuator is not on its own port (unset, same as `server.port`, 8080 by default, disabled); accepts a separate or random port |
+| `ApiKeyAuthenticationProviderTest` | registered key → its consumer and only its channel role, no credential kept; unknown / empty / padded key → bad credentials without the key in the message; a presented key never in `toString` and cannot be flipped to authenticated; startup fails on no consumer, a hash shared by two entries (one id may hold two keys for a rotation), a hash that is not 32 bytes of hex, a missing id / channel / merchant, never with the hash in the message |
+| `ApiSecurityIntegrationTest` | real PostgreSQL: every endpoint (authorize, checkout GET, capture, void, refund, merchant GET) × no key / invalid key / other channel / other merchant / owner → 401 + `WWW-Authenticate` / 401 / 403 `wrong_channel` / 404 `payment_not_found` (authorize: a new payment, never another merchant's replay) / 2xx, refused calls change nothing; `/api/**` outside both channels refused; anything else 404; `/error` and upper-case `/API/...` → 404; `;`, `%2F`, `%2e%2e`, `%5C`, `//` → 400 (firewall ProblemDetail, or Tomcat); an error dispatch behind an API chain keeps its status (500, not 404); 404s tagged `uri="NOT_FOUND"`; open actuator endpoints without key on the management port only, other actuator paths 404; no generated password, no `UserDetailsService`, no `Set-Cookie`, security headers present; WARN logs with reason, never the key; local CORS preflight and CORS headers on a 401 |
 | `MigrateOnlyApplicationTest`, `AzureEntraAuthenticationTest` | migrate-only mode used by the Helm migration Job; passwordless (Entra token) login to PostgreSQL |
 | `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, old never-processed authorization expired, lookup on the stored PSP account after a contract correction, lookup deferral without version bump, rejected API keys logged without the key (`uri="UNKNOWN"` metric), actuator only on the management port, channel isolation, **raw DB row contains no customer data** |
 | `HttpSandboxPspIntegrationTest` | real PostgreSQL + `mode=http` against the stub: authorize → capture → refund through the REST API, PSP keys `<id>:authorize`, `<id>:capture:<amount>`, `<id>:refund:<key>`, no in-process PSP bean left |
@@ -216,7 +251,7 @@ reference or a PSP reason code.
 | `payment_reconciliation_manual_review_payments` (gauge, last run only: capped by the batch size, each payment reported once per `manual-review-backoff`) | | `ReconciliationScheduler` |
 | `payment_reconciliation_stale_payments` (gauge, backlog) | | `ReconciliationScheduler` (count of every unresolved payment past `max-age`, deferred ones included) |
 | `payment_reconciliation_last_success_seconds` (gauge, epoch s) | | `ReconciliationScheduler` |
-| `http_server_requests_seconds` (histogram) | Spring MVC defaults (requests rejected by the API-key filter: `uri="UNKNOWN"`) | Spring Boot |
+| `http_server_requests_seconds` (histogram) | Spring MVC defaults (401 / 403 rejected by the security chains: `uri="UNKNOWN"`; deny-by-default 404: `uri="NOT_FOUND"`) | Spring Boot |
 
 Alert rules: [`files/payment-alerts.rules.yml`](./deploy/helm/payment-app/files/payment-alerts.rules.yml) (metrics
 absent / scrape failing, reconciliation gauge absent, PSP unknown-outcome ratio, PSP circuit open, PSP bulkhead
@@ -241,7 +276,8 @@ small batch, in order. Revised 2026-11-29: Java first, each item lists what it n
   ([ADR-0004](./docs/adr/0004-psp-call-outside-transaction.md))
 - [x] Reconciliation job (replay with the same PSP idempotency key) + PSP status lookup past `max-age` (expire,
   manual review only for PSPs without lookup)
-- [x] Channel isolation, merchant scope taken from the credential (other merchant → 404)
+- [x] Channel isolation, merchant scope taken from the credential (other merchant → 404), with Spring Security
+  (one filter chain per channel, see [Security](#security))
 - [x] Observability: Micrometer business metrics, Prometheus alert rules, Grafana dashboard, ECS JSON logs, see
   [Observability](#observability)
 - [x] Tests: unit, ArchUnit, Testcontainers integration (concurrency, lost PSP answers, no plaintext in DB)
@@ -270,8 +306,8 @@ small batch, in order. Revised 2026-11-29: Java first, each item lists what it n
   `PspCalls` transitions; reconciliation becomes the fallback. Needs: second connector, Spring Security.
 
 ### Phase 2 — Channel security (Java)
-- [ ] Spring Security: API keys as an `AuthenticationProvider`, one `SecurityFilterChain` per channel, same
-  ProblemDetails; BOLA test parameterized over every endpoint and both channels.
+- [x] Spring Security: API keys as an `AuthenticationProvider`, one `SecurityFilterChain` per channel, same
+  ProblemDetails; BOLA test parameterized over every endpoint and both channels (`ApiSecurityIntegrationTest`).
 - [ ] OAuth2 client credentials (JWT resource server): Entra ID app roles `payments.authorize` / `payments.manage`,
   merchant from a claim, local issuer in tests, API keys only in profile `local`. Needs: Spring Security. Replaces
   the mTLS option (mTLS is ingress / mesh configuration rather than Java).

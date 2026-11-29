@@ -16,10 +16,10 @@ import com.alexis.payment.domain.port.in.VoidPaymentUseCase;
 import com.alexis.payment.domain.port.in.VoidPaymentUseCase.VoidPaymentCommand;
 import jakarta.validation.Valid;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -30,7 +30,10 @@ import java.util.UUID;
 
 import static com.alexis.payment.adapter.in.web.InvalidRequestException.parse;
 
-/** MERCHANT_BO channel. */
+/**
+ * MERCHANT_BO channel: only a consumer holding {@code ROLE_MERCHANT_BO} gets here (config.ApiSecurityConfiguration).
+ * The merchant is the authenticated consumer's, never a request field: another merchant's payment is a 404.
+ */
 @RestController
 @RequestMapping("/api/v1/merchant/payments")
 class MerchantPaymentController {
@@ -51,7 +54,7 @@ class MerchantPaymentController {
     @PostMapping("/{paymentId}/capture")
     PaymentResponse capture(@PathVariable UUID paymentId,
                             @Valid @RequestBody(required = false) CaptureRequest body,
-                            @RequestAttribute(ConsumerPrincipal.REQUEST_ATTRIBUTE) ConsumerPrincipal consumer) {
+                            @AuthenticationPrincipal(errorOnInvalidType = true) ConsumerPrincipal consumer) {
         OptionalLong amount = body == null || body.amountMinor() == null
                 ? OptionalLong.empty() : OptionalLong.of(body.amountMinor());
         return PaymentResponse.from(capture.capture(
@@ -60,7 +63,7 @@ class MerchantPaymentController {
 
     @PostMapping("/{paymentId}/void")
     PaymentResponse voidPayment(@PathVariable UUID paymentId,
-                                @RequestAttribute(ConsumerPrincipal.REQUEST_ATTRIBUTE) ConsumerPrincipal consumer) {
+                                @AuthenticationPrincipal(errorOnInvalidType = true) ConsumerPrincipal consumer) {
         return PaymentResponse.from(voidPayment.voidPayment(
                 new VoidPaymentCommand(consumer.merchantId(), new PaymentId(paymentId))));
     }
@@ -69,7 +72,7 @@ class MerchantPaymentController {
     ResponseEntity<PaymentResponse> refund(@PathVariable UUID paymentId,
                                            @RequestHeader(CheckoutPaymentController.IDEMPOTENCY_HEADER) String idempotencyKey,
                                            @Valid @RequestBody RefundRequest body,
-                                           @RequestAttribute(ConsumerPrincipal.REQUEST_ATTRIBUTE) ConsumerPrincipal consumer) {
+                                           @AuthenticationPrincipal(errorOnInvalidType = true) ConsumerPrincipal consumer) {
         RefundResult result = refund.refund(new RefundPaymentCommand(consumer.merchantId(), new PaymentId(paymentId),
                 body.amountMinor(), parse(() -> new IdempotencyKey(idempotencyKey))));
         return ResponseEntity.ok()
@@ -79,7 +82,7 @@ class MerchantPaymentController {
 
     @GetMapping("/{paymentId}")
     PaymentResponse get(@PathVariable UUID paymentId,
-                        @RequestAttribute(ConsumerPrincipal.REQUEST_ATTRIBUTE) ConsumerPrincipal consumer) {
+                        @AuthenticationPrincipal(errorOnInvalidType = true) ConsumerPrincipal consumer) {
         return PaymentResponse.from(query.get(consumer.merchantId(), new PaymentId(paymentId)));
     }
 }

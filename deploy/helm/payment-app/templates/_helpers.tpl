@@ -62,11 +62,31 @@ config.allowLocalProfile keep their own effect (an environment can turn one on w
 {{- if and $strict (not (and .Values.networkPolicy.enabled .Values.networkPolicy.defaultDeny)) }}
 {{- fail "strict (prod): networkPolicy.enabled and networkPolicy.defaultDeny are required (default deny in the namespace)" }}
 {{- end }}
+{{- include "payment-app.guardsManagementPort" . }}
 {{- include "payment-app.guardsEgressFqdn" . }}
 {{- include "payment-app.guardsPostgresAuth" . }}
 {{- include "payment-app.guardsMonitoring" . }}
 {{- if and .Values.migrations.job.enabled (not .Values.secrets.externalSecrets.enabled) }}
 {{- fail "migrations.job.enabled requires secrets.externalSecrets.enabled (payment-migrator-secrets Secret from Key Vault)" }}
+{{- end }}
+{{- end }}
+
+{{/*
+Guard for management.port: the actuator (health, info, prometheus, metrics open without authentication, see the app's
+ApiSecurityConfiguration) must never share the API port. The container API port is 8080 (deployment.yaml, port
+"http") and the Service publishes service.port: the management port must differ from both. The app refuses the same
+mistake at startup (management.server.port not different from server.port); this catches it at render time.
+*/}}
+{{- define "payment-app.guardsManagementPort" -}}
+{{- $mgmt := .Values.management.port | toString }}
+{{- if not (regexMatch "^[1-9][0-9]{0,4}$" $mgmt) }}
+{{- fail (printf "management.port: %q rejected (expected a port number 1-65535)" $mgmt) }}
+{{- end }}
+{{- if gt (atoi $mgmt) 65535 }}
+{{- fail (printf "management.port: %q rejected (expected a port number 1-65535)" $mgmt) }}
+{{- end }}
+{{- if or (eq $mgmt "8080") (eq $mgmt (.Values.service.port | toString)) }}
+{{- fail (printf "management.port %s must differ from the API ports (container 8080, service.port %v): the actuator endpoints are open without authentication" $mgmt .Values.service.port) }}
 {{- end }}
 {{- end }}
 

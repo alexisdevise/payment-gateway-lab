@@ -1,6 +1,6 @@
 package com.alexis.payment.config;
 
-import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationFilter;
+import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationProvider;
 import com.alexis.payment.adapter.in.web.security.ConsumerProperties;
 import com.alexis.payment.adapter.out.crypto.AesGcmPayloadCipher;
 import com.alexis.payment.adapter.out.psp.MeteredPspAdapter;
@@ -24,7 +24,6 @@ import com.alexis.payment.domain.port.out.PspAdapterPort;
 import com.alexis.payment.domain.port.out.PspContractPort;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
@@ -138,11 +137,14 @@ class PaymentConfiguration {
         return new MeteredPspAdapter(guarded, meterRegistry);
     }
 
+    /**
+     * The {@code X-Api-Key} check of the security filter chains (ApiSecurityConfiguration). Declared here, in every
+     * mode (also without a web server), so that a missing consumer list fails the startup. Being an
+     * AuthenticationProvider bean, it also makes Boot's UserDetailsServiceAutoConfiguration back off: no default user,
+     * no generated password.
+     */
     @Bean
-    FilterRegistrationBean<ApiKeyAuthenticationFilter> apiKeyFilter(ConsumerProperties consumers,
-                                                                    JsonMapper jsonMapper) {
-        var registration = new FilterRegistrationBean<>(new ApiKeyAuthenticationFilter(consumers, jsonMapper));
-        registration.addUrlPatterns("/api/*");
-        return registration;
+    ApiKeyAuthenticationProvider apiKeyAuthenticationProvider(ConsumerProperties consumers) {
+        return new ApiKeyAuthenticationProvider(consumers);
     }
 }

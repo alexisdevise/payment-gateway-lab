@@ -16,8 +16,12 @@ import java.util.List;
  * DEV ONLY: lets the demo pages of {@code tools/demo/} (served on another localhost port) call the API from a browser.
  * Explicit origins, never {@code *}. Not active outside the {@code local} profile: real consumers are server-side apps.
  *
- * <p>Ordered before {@code ApiKeyAuthenticationFilter}: a browser preflight carries no {@code X-Api-Key}, so it must be
- * answered here, and the CORS headers must already be on a 401/403 so the page can read the ProblemDetail.
+ * <p>A servlet filter ordered before Spring Security's filter chain proxy (order -100, {@code ApiSecurityConfiguration}):
+ * a browser preflight carries no {@code X-Api-Key}, so it must be answered here (the API chains would reject it with a
+ * 401), and the CORS headers must already be on a 401/403 so the page can read the ProblemDetail. The security
+ * chains contain no CORS filter of their own. Tested: preflight answered and CORS headers on a 401 in profile
+ * {@code local} ({@code ApiSecurityIntegrationTest}); no CORS header at all and no CORS filter in any chain without
+ * it ({@code ApiSecurityDefaultProfileTest}).
  */
 @Configuration
 @Profile("local")

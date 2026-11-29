@@ -15,10 +15,10 @@ import com.alexis.payment.domain.port.in.GetPaymentQuery;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -30,7 +30,10 @@ import java.util.UUID;
 
 import static com.alexis.payment.adapter.in.web.InvalidRequestException.parse;
 
-/** ECOMMERCE channel. */
+/**
+ * ECOMMERCE channel: only a consumer holding {@code ROLE_ECOMMERCE} gets here (config.ApiSecurityConfiguration). The
+ * merchant is the authenticated consumer's, never a request field: another merchant's payment is a 404.
+ */
 @RestController
 @RequestMapping("/api/v1/checkout/payments")
 class CheckoutPaymentController {
@@ -53,7 +56,7 @@ class CheckoutPaymentController {
     @PostMapping
     ResponseEntity<PaymentResponse> authorize(@RequestHeader(IDEMPOTENCY_HEADER) String idempotencyKey,
                                               @Valid @RequestBody AuthorizePaymentRequest body,
-                                              @RequestAttribute(ConsumerPrincipal.REQUEST_ATTRIBUTE) ConsumerPrincipal consumer) {
+                                              @AuthenticationPrincipal(errorOnInvalidType = true) ConsumerPrincipal consumer) {
         AuthorizationResult result = authorize.authorize(toCommand(idempotencyKey, body, consumer));
 
         PaymentResponse response = PaymentResponse.from(result.payment());
@@ -77,7 +80,7 @@ class CheckoutPaymentController {
 
     @GetMapping("/{paymentId}")
     PaymentResponse get(@PathVariable UUID paymentId,
-                        @RequestAttribute(ConsumerPrincipal.REQUEST_ATTRIBUTE) ConsumerPrincipal consumer) {
+                        @AuthenticationPrincipal(errorOnInvalidType = true) ConsumerPrincipal consumer) {
         return PaymentResponse.from(query.get(consumer.merchantId(), new PaymentId(paymentId)));
     }
 }

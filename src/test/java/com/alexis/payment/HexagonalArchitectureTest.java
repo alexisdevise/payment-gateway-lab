@@ -29,6 +29,16 @@ class HexagonalArchitectureTest {
             .that().resideInAPackage("..adapter.in..")
             .should().dependOnClassesThat().resideInAPackage("..adapter.out..");
 
+    /**
+     * Authentication is an inbound web concern: the domain, the application and the outbound adapters receive a
+     * {@code MerchantId}, never a Spring Security type (a future OAuth2 client-credentials switch stays in the web
+     * adapter and its configuration).
+     */
+    @ArchTest
+    static final ArchRule only_the_web_adapter_and_config_use_spring_security = noClasses()
+            .that().resideOutsideOfPackages("..adapter.in.web..", "..config..")
+            .should().dependOnClassesThat().resideInAPackage("org.springframework.security..");
+
     @ArchTest
     static final ArchRule only_psp_adapters_use_the_payload_cipher = noClasses()
             .that().resideOutsideOfPackages("..adapter.out.psp..", "..adapter.out.crypto..", "..config..")
