@@ -117,7 +117,7 @@ operation types and outcomes only, never amounts, tokens, PSP references or payl
 - + Past `max-age`, a human is needed only for PSPs without a status lookup.
 - − Every replica replays the same batch: N replicas mean up to N identical PSP calls per unresolved payment and
   run. Acceptable while unresolved payments are rare; otherwise batch with `FOR UPDATE SKIP LOCKED` or move to a
-  single scheduled Job.
+  single scheduled Job (roadmap, phase 4).
 - − Payments still `Unavailable` stay first in the `updated_at` order (nothing is written): with more than
   `batch-size` of them during a long PSP outage, newer ones wait for the outage to end.
 - − Key rotation: a removed crypto key makes the connector decline the replayed authorization locally
@@ -139,4 +139,5 @@ grow forever) and the epoch second of the last successful run. Alerts `PaymentRe
 ## Rejected
 - `SELECT ... FOR UPDATE` across the PSP call: simplest correctness, worst scalability.
 - Outbox + async worker for PSP calls: right answer for capture/refund at scale, but the checkout flow needs a
-  synchronous authorization answer. Possible evolution for back-office operations.
+  synchronous authorization answer. Back-office operations stay synchronous (claim +
+  reconciliation); an outbox is planned for payment events / merchant notifications instead (roadmap, phase 5).

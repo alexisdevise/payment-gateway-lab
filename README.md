@@ -175,25 +175,90 @@ Both are deployed by the chart as a `PrometheusRule` and a Grafana sidecar Confi
 
 ## Roadmap
 
-- [x] Hexagonal domain, AES-256-GCM payload, PSP routing port + sandbox connector
-- [x] PostgreSQL schema (Flyway), DB-enforced idempotency, operation journal
-- [x] Unit, architecture and Testcontainers integration tests
-- [x] ADRs, `CLAUDE.md`, `AI.md`
-- [x] Multi-stage `Dockerfile`, app service in `docker-compose.yml`
-- [x] Kubernetes manifests on `kind` (Deployment, Service, ConfigMap, Secret, probes, limits)
-- [x] Observability: Micrometer business metrics, Prometheus alert rules, Grafana dashboard (logs are already ECS
-  JSON), see [Observability](#observability)
-- [x] GitHub Actions: Maven verify, Helm chart checks, Terraform fmt / validate / test / plan / apply, gitleaks history scan
-- [ ] CI image build, push to ACR and deployment
-- [ ] SQL performance: 1M+ rows, merchant reporting queries, index + `EXPLAIN ANALYZE` before/after
-- [x] Reconciliation job for stale `INITIATED` payments and unresolved pending follow-ups (replay with the same PSP
-  idempotency key, [ADR-0004](./docs/adr/0004-psp-call-outside-transaction.md))
-- [x] PSP status lookup for payments too old to replay: found outcome applied, never-processed ones expired
-  (`reconciliation_timeout`), manual review only for PSPs without lookup
-- [ ] Outbox for back-office operations
-- [x] Helm chart ([`deploy/helm/payment-app`](./deploy/helm/payment-app)) and Terraform for Azure: AKS, PostgreSQL,
-  Key Vault, ACR ([`deploy/terraform`](./deploy/terraform), [ADR-0006](./docs/adr/0006-azure-target-infrastructure.md))
-- [ ] ArgoCD
+Java / application batches are done and reviewed in the main session. Infra and delivery batches (Terraform, Helm,
+CI, cluster), marked 🔁, go through the [ADR-0005](./docs/adr/0005-multi-agent-review-loop.md) loop. One line = one
+small batch, in order. Revised 2026-11-29: Java first, each item lists what it needs.
+
+### Done
+- [x] Hexagonal domain + ArchUnit, state machine in `PaymentTransaction`, AES-256-GCM payload bound to merchant +
+  idempotency key, PSP routing port + sandbox connector
+- [x] PostgreSQL / Flyway, DB-enforced idempotency + request fingerprint, operation journal, money invariants as
+  `CHECK` constraints
+- [x] PSP call outside the transaction: pending-operation claim, optimistic locking
+  ([ADR-0004](./docs/adr/0004-psp-call-outside-transaction.md))
+- [x] Reconciliation job (replay with the same PSP idempotency key) + PSP status lookup past `max-age` (expire,
+  manual review only for PSPs without lookup)
+- [x] Channel isolation, merchant scope taken from the credential (other merchant → 404)
+- [x] Observability: Micrometer business metrics, Prometheus alert rules, Grafana dashboard, ECS JSON logs, see
+  [Observability](#observability)
+- [x] Tests: unit, ArchUnit, Testcontainers integration (concurrency, lost PSP answers, no plaintext in DB)
+- [x] Docker, kind manifests, Helm chart, Terraform for Azure (AKS, PostgreSQL, Key Vault, ACR, FQDN egress,
+  [ADR-0006](./docs/adr/0006-azure-target-infrastructure.md)), Spring Boot 4.2
+- [x] Passwordless Postgres for the app (Entra ID), ESO admission policy, AKS RBAC limited to two principals
+- [x] CI: Maven verify, Helm checks, Terraform fmt / validate / test / plan / apply (OIDC), gitleaks history scan
+
+### Phase 0 — Housekeeping
+- [ ] LICENSE + threat model `docs/threat-model.md` (data flows, trust boundaries, STRIDE per boundary, links to
+  ADRs). Why: orders the items below by risk.
+
+### Phase 1 — Real PSP integration (Java)
+- [ ] HTTP transport for the sandbox PSP: `RestClient`, explicit connect / read timeouts, error → `Unavailable`,
+  WireMock contract tests. Why: the PSP is in-process today, so timeouts, egress and load tests have nothing real
+  to act on.
+- [ ] Resilience per PSP: circuit breaker (open → `Unavailable` → 503, never a decline) + bulkhead + metrics.
+  Needs: HTTP transport.
+- [ ] Second connector modelled on a public PSP API (manual capture, `Idempotency-Key`, lookup by merchant
+  reference), contract tests from its docs; check that its "not found" comes from a durable record (ADR-0004).
+  Needs: HTTP transport. Proves "one new connector, nothing else changes".
+- [ ] Inbound PSP webhooks: HMAC signature (constant-time), timestamp window, dedupe by event id, applied through the
+  `PspCalls` transitions; reconciliation becomes the fallback. Needs: second connector, Spring Security.
+
+### Phase 2 — Channel security (Java)
+- [ ] Spring Security: API keys as an `AuthenticationProvider`, one `SecurityFilterChain` per channel, same
+  ProblemDetails; BOLA test parameterized over every endpoint and both channels.
+- [ ] OAuth2 client credentials (JWT resource server): Entra ID app roles `payments.authorize` / `payments.manage`,
+  merchant from a claim, local issuer in tests, API keys only in profile `local`. Needs: Spring Security. Replaces
+  the mTLS option (mTLS is ingress / mesh configuration rather than Java).
+- [ ] Rate limiting per consumer (token bucket, 429 + `Retry-After` ProblemDetail). Needs: Spring Security.
+
+### Phase 3 — Domain and test depth (Java)
+- [ ] Property-based tests (jqwik) on `PaymentTransaction`: any sequence keeps `refunded ≤ captured ≤ amount` and
+  legal transitions only.
+- [ ] Mutation testing (PIT) on `domain` + `application`, threshold enforced in CI.
+- [ ] Capture rules ADR + code: partial capture releases the remainder, authorization expiry (auto-void or expire
+  through the reconciliation job).
+- [ ] OpenAPI contract, test that every response (ProblemDetail included) matches it.
+
+### Phase 4 — Data at scale (Java + SQL)
+- [ ] Merchant list endpoint `GET /merchant/payments` (status, date range, keyset pagination); the demo back-office
+  drops localStorage.
+- [ ] SQL performance: 1M+ rows generator, reporting queries, indexes with `EXPLAIN (ANALYZE, BUFFERS)` before /
+  after recorded in an ADR. Needs: list endpoint.
+- [ ] Reconciliation batch with `FOR UPDATE SKIP LOCKED` (ends N replicas × the same PSP call, ADR-0004).
+- [ ] Load test (Gatling or k6) with PSP latency injected: prove that the pool is sized by DB work, not PSP latency
+  (ADR-0004). Needs: HTTP transport, resilience.
+
+### Phase 5 — Consumer data lifecycle (Java, then 🔁 for Key Vault)
+- [ ] Retention: purge `encrypted_payload` of terminal payments after N days (scheduled job, metric). No KMS yet.
+- [ ] Transactional outbox: payment events (also from webhooks and reconciliation) → signed merchant notifications,
+  at-least-once, retry with backoff. Needs: webhooks.
+- [ ] Envelope encryption: per-payment DEK wrapped by a KEK behind a `KeyWrapPort` (local KEK, Azure Key Vault
+  `unwrapKey` adapter), consumers encrypt to the API public key; crypto-shred = delete the wrapped DEK. Revises
+  ADR-0002 and ADR-0006 (app identity gets unwrap-only on one key). 🔁 for the Terraform / Helm part.
+
+### Phase 6 — Delivery and supply chain 🔁
+- [ ] CI image build: SBOM (CycloneDX), vulnerability scan, push by digest, signing + provenance attestation.
+- [ ] Ingress for the API (AKS application routing or Application Gateway for Containers, TLS, WAF): needed by the
+  channels and the PSP webhooks.
+- [ ] GitOps with Argo CD on kind (chart from the repo, image by digest), then signature verification at admission.
+- [ ] Deploy to AKS dev from CI (only if the Azure spend is accepted: ADR-0006 is validated offline, never applied).
+
+### Phase 7 — Platform hardening 🔁 (needs a real tenant / cluster)
+- [ ] Migrator on Entra ID, then `password_auth_enabled = false` (makes a separate migrator vault unnecessary).
+- [ ] DR: geo-redundant Postgres backup in prod, restore drill with RPO / RTO.
+- [ ] Azure Firewall in prod (PCI-DSS 1.3 / 1.4), Tenant Restrictions v2, PIM on the admin group, cluster-side prod
+  guards.
+- [ ] Chores: `parent_id` → `user_assigned_identity_id`, `postgres-ca` ConfigMap, DNS smoke test.
 
 ## How it is built: multi-agent review loop → [ADR-0005](./docs/adr/0005-multi-agent-review-loop.md)
 

@@ -180,7 +180,7 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
 ## Next steps (not done yet)
 - Tenant Restrictions v2 for the cluster egress to `login.microsoftonline.com`.
 - Entra admin group: role-assignable group, membership through PIM (just-in-time), access reviews.
-- Separate vault for the migrator password (`DB-MIGRATOR-*`), so that the ESO identity of the app no longer reads it.
+- ~~Separate vault for the migrator password~~: superseded by the next item (no migrator password left to store).
 - Migrator in Entra ID too (identity dedicated to the migrations Job, same pattern), then
   `password_auth_enabled = false` on the server: removes the last application password and lets
   `PG-ADMIN-PASSWORD` leave Terraform. `pgadmin` then stays only as a break-glass account (password auth turned
@@ -193,7 +193,8 @@ Key Vault secret naming for the app vault: `DB-MIGRATOR-USER` / `DB-MIGRATOR-PAS
   userDefinedRouting` (UDR to the firewall instead of the NAT Gateway) and an application-rule allowlist limited to
   the FQDNs AKS requires plus the PSPs. This also covers node and `hostNetwork` egress and adds SNI filtering. The
   firewall's public IP then becomes the one given to the PSPs.
-- Image signing (Notation) and verification at admission (Ratify + Azure Policy).
+- Image signing (Notation for ACR-native, or cosign keyless) and verification at admission (Ratify + Azure Policy):
+  roadmap phase 6.
 - Cluster-side control of the chart's prod guards: `--set strict=false` (or rendering without
   `values-azure-prod.yaml`) disables them all, by design (break-glass). Enforce from the cluster instead: a
   namespace label read with `lookup`, or admission rules (Kyverno / Azure Policy) requiring the CiliumNetworkPolicy,
