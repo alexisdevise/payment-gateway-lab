@@ -15,4 +15,12 @@ regexes = [
   '''180571dc3b0a005f768df736f1f36be396b48b5827f9caf4bc8352f4efdec9c6''',
   '''f42484cc93a1f4e1fff048dbb7d6b1f0a8884901c4cd369a3d4a4123dc3c5799''',
   '''937158f3e31cbaa45fab25a1a6d82b119eb8e17bd9c1ffdcea3d85e1692a43cd''',
+  # Demo API keys of the local profile (README curl examples, tools/demo).
+  '''dev-ecommerce-key-local''',
+  '''dev-merchant-bo-key-change-me''',
+  # Test-only fixtures: second AES test key (bytes 0..31), PSP stub API key and signing secrets.
+  '''AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=''',
+  '''psp-test-api-key-5f1c9e''',
+  '''acqb-test-signing-secret-0123456789abcdef''',
+  '''it-acquirer-b-signing-secret-7c1e5a9d3f''',
 ]
