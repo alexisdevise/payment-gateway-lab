@@ -19,18 +19,21 @@ import java.time.Clock;
  * (first attempt or client retry) and {@link ReconciliationService} (replay by the job), so that both send exactly
  * the same request with exactly the same PSP idempotency key.
  *
- * <p>A final answer (Approved / Declined) is applied to the aggregate but NOT saved: the caller saves it with the
- * version it loaded (optimistic lock). Unavailable changes nothing.
+ * <p>A final answer (Approved / Declined) is applied to the aggregate ({@link PspOutcomes}, also used for the outcomes
+ * pushed by PSP webhooks) but NOT saved: the caller saves it with the version it loaded (optimistic lock). Unavailable
+ * changes nothing.
  */
 final class PspCalls {
 
     private final PspContractPort contracts;
     private final PspAdapterPort psp;
+    private final PspOutcomes outcomes;
     private final Clock clock;
 
     PspCalls(PspContractPort contracts, PspAdapterPort psp, Clock clock) {
         this.contracts = contracts;
         this.psp = psp;
+        this.outcomes = new PspOutcomes(clock);
         this.clock = clock;
     }
 
@@ -41,7 +44,7 @@ final class PspCalls {
         }
         PspResponse response = psp.authorize(new AuthorizationRequest(contract, payment.id(), payment.merchantId(),
                 payment.idempotencyKey(), payment.amount(), payment.pspToken(), payment.encryptedPayload()));
-        applyAuthorization(payment, response);
+        outcomes.applyAuthorization(payment, response);
         return response;
     }
 
@@ -59,7 +62,7 @@ final class PspCalls {
             case REFUND -> psp.refund(contract, payment.pspReference(), pending.amount(), key);
             case AUTHORIZATION -> throw new IllegalStateException("An authorization is never pending");
         };
-        applyPending(payment, pending, response);
+        outcomes.applyPending(payment, pending, response);
         return response;
     }
 
@@ -82,9 +85,9 @@ final class PspCalls {
         switch (lookup) {
             case PspLookup.Found found -> {
                 if (authorization) {
-                    applyAuthorization(payment, found.outcome());
+                    outcomes.applyAuthorization(payment, found.outcome());
                 } else {
-                    applyPending(payment, pending, found.outcome());
+                    outcomes.applyPending(payment, pending, found.outcome());
                 }
             }
             case PspLookup.NotFound ignored -> {
@@ -104,35 +107,6 @@ final class PspCalls {
         return lookup;
     }
 
-    private void applyAuthorization(PaymentTransaction payment, PspResponse response) {
-        switch (response) {
-            case PspResponse.Approved approved -> payment.markAuthorized(approved.reference(), clock.instant());
-            case PspResponse.Declined declined -> payment.markAuthorizationDeclined(declined.reasonCode(), clock.instant());
-            case PspResponse.Unavailable ignored -> {
-                // Outcome unknown: the payment stays INITIATED.
-            }
-        }
-    }
-
-    private void applyPending(PaymentTransaction payment, PendingOperation pending, PspResponse response) {
-        switch (response) {
-            case PspResponse.Approved approved -> {
-                switch (pending.type()) {
-                    case CAPTURE -> payment.capture(pending.amount(), approved.reference(), clock.instant());
-                    case VOID -> payment.voidAuthorization(approved.reference(), clock.instant());
-                    case REFUND -> payment.refund(pending.amount(), approved.reference(), pending.idempotencyKey(),
-                            clock.instant());
-                    case AUTHORIZATION -> throw new IllegalStateException("An authorization is never pending");
-                }
-            }
-            case PspResponse.Declined declined -> payment.recordDeclinedOperation(pending.type(), pending.amount(),
-                    declined.reasonCode(), pending.idempotencyKey(), clock.instant());
-            case PspResponse.Unavailable ignored -> {
-                // Outcome unknown: the claim stays, to be resumed by the same request or by reconciliation.
-            }
-        }
-    }
-
     /**
      * Contract a payment was authorized with: follow-ups, retries and lookups must go to the same PSP account. The
      * account stored with the payment wins over the merchant's current contract (a corrected or migrated account ref
@@ -140,6 +114,10 @@ final class PspCalls {
      * only a fallback for payments stored before the account was recorded.
      */
     PspContract contractOf(PaymentTransaction payment) {
+        return contractOf(contracts, payment);
+    }
+
+    static PspContract contractOf(PspContractPort contracts, PaymentTransaction payment) {
         if (payment.pspMerchantAccountRef() != null) {
             return new PspContract(payment.merchantId(), payment.pspCode(), payment.pspMerchantAccountRef());
         }

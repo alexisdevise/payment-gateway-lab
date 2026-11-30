@@ -1,15 +1,12 @@
 package com.alexis.payment.adapter.out.psp.acquirerb;
 
+import com.alexis.payment.adapter.psp.SecretFiles;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.DefaultValue;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URI;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.Locale;
 import java.util.Set;
 
@@ -40,10 +37,6 @@ public record AcquirerBProperties(@DefaultValue("false") boolean enabled, URI ba
     /** {@code connect-timeout + read-timeout <= min-age / 4}. */
     public static final int MAX_FRACTION_OF_MIN_AGE = 4;
 
-    /** 32..512 printable ASCII without spaces: at least 256 bits for a random secret, catches an empty file. */
-    static final int MIN_SECRET_LENGTH = 32;
-    static final int MAX_SECRET_LENGTH = 512;
-
     private static final Set<String> PLAIN_HTTP_HOSTS = Set.of("localhost", "127.0.0.1");
 
     public AcquirerBProperties {
@@ -69,45 +62,11 @@ public record AcquirerBProperties(@DefaultValue("false") boolean enabled, URI ba
     }
 
     /**
-     * File content as bytes (never a String: the caller wipes the array once the key is built, best effort), stripped
-     * of leading / trailing ASCII whitespace (a mounted Secret often ends with a newline), then required to be
-     * {@value #MIN_SECRET_LENGTH}..{@value #MAX_SECRET_LENGTH} printable ASCII bytes without spaces (0x21..0x7E).
-     * Error messages name the path only, never the content.
+     * The signing secret, read with the rules of {@link SecretFiles#readHmacSecret} (32..512 printable ASCII without
+     * spaces, surrounding whitespace stripped). The caller wipes the array once the key is built.
      */
     public byte[] readSigningSecret() {
-        byte[] raw;
-        try {
-            raw = Files.readAllBytes(signingSecretFile);
-        } catch (IOException e) {
-            throw new UncheckedIOException(
-                    "payment.psp.acquirer-b.signing-secret-file is not readable: " + signingSecretFile, e);
-        }
-        try {
-            int from = 0;
-            int to = raw.length;
-            while (from < to && isAsciiWhitespace(raw[from])) {
-                from++;
-            }
-            while (to > from && isAsciiWhitespace(raw[to - 1])) {
-                to--;
-            }
-            boolean valid = to - from >= MIN_SECRET_LENGTH && to - from <= MAX_SECRET_LENGTH;
-            for (int i = from; valid && i < to; i++) {
-                valid = raw[i] >= 0x21 && raw[i] <= 0x7E;
-            }
-            if (!valid) {
-                throw new IllegalArgumentException("payment.psp.acquirer-b.signing-secret-file must hold "
-                        + MIN_SECRET_LENGTH + ".." + MAX_SECRET_LENGTH + " printable ASCII characters without spaces: "
-                        + signingSecretFile);
-            }
-            return Arrays.copyOfRange(raw, from, to);
-        } finally {
-            Arrays.fill(raw, (byte) 0);
-        }
-    }
-
-    private static boolean isAsciiWhitespace(byte b) {
-        return b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0C; // space, tab, LF, CR, FF
+        return SecretFiles.readHmacSecret(signingSecretFile, "payment.psp.acquirer-b.signing-secret-file");
     }
 
     private static void requireValidBaseUrl(URI baseUrl) {

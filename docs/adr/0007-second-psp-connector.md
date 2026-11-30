@@ -87,7 +87,8 @@ from the sandbox on every axis the port has to absorb:
 - − Duplicated transport code between the two HTTP connectors (see above).
 
 ## Next steps
-- Inbound webhooks for `received` operations (HMAC, constant-time comparison, timestamp window, dedupe by event id).
+- Inbound webhooks for `received` operations (HMAC, constant-time comparison, timestamp window, dedupe by event id):
+  done, [ADR-0008](./0008-psp-webhooks.md).
 - When deployed: its API host joins the FQDN egress list and its signing secret is mounted from Key Vault through
   ESO (ADR-0006). No Helm or Terraform change in this batch.
 - Extract the shared HTTP pieces when a third connector is written.

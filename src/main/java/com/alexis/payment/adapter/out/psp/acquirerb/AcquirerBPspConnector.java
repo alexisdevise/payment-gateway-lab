@@ -8,6 +8,7 @@ import com.alexis.payment.adapter.out.psp.acquirerb.AcquirerBHttpClient.CreatePa
 import com.alexis.payment.adapter.out.psp.acquirerb.AcquirerBHttpClient.PaymentMethod;
 import com.alexis.payment.adapter.out.psp.acquirerb.AcquirerBHttpClient.Reply;
 import com.alexis.payment.adapter.out.psp.acquirerb.AcquirerBHttpClient.Shopper;
+import com.alexis.payment.adapter.psp.acquirerb.AcquirerBCodes;
 import com.alexis.payment.domain.model.Money;
 import com.alexis.payment.domain.model.PaymentId;
 import com.alexis.payment.domain.model.PspContract;
@@ -50,21 +51,13 @@ import java.util.stream.Stream;
  */
 public class AcquirerBPspConnector implements PspConnector {
 
-    public static final String PSP_CODE = "acquirer_b";
-    static final String UNSPECIFIED_REFUSAL = "psp_refused";
+    public static final String PSP_CODE = AcquirerBCodes.PSP_CODE;
+    static final String UNSPECIFIED_REFUSAL = AcquirerBCodes.UNSPECIFIED_REFUSAL;
     /** Accepted, final result later: the claim stays and is resolved by the reconciliation job. */
     static final String RECEIVED = "psp_received";
 
-    /** Bounded set of failure codes stored as failure_code: the acquirer's numeric codes never reach the DB as is. */
-    static final Map<Integer, String> REFUSALS = Map.of(
-            100, "card_declined",
-            101, "insufficient_funds",
-            102, "expired_card",
-            103, "suspected_fraud",
-            104, "invalid_payment_method",
-            200, "authorization_expired",
-            201, "amount_exceeds_authorization",
-            202, "amount_exceeds_captured");
+    /** Shared with the webhook endpoint (signed outcomes): {@link AcquirerBCodes#REFUSALS}. */
+    static final Map<Integer, String> REFUSALS = AcquirerBCodes.REFUSALS;
 
     private static final Logger log = LoggerFactory.getLogger(AcquirerBPspConnector.class);
 

@@ -83,7 +83,8 @@ class ApiSecurityDefaultProfileTest {
 
     @Test
     void the_security_chains_have_no_cors_filter() {
-        assertThat(filterChainProxy.getFilterChains()).hasSize(5)
+        // ecommerce, merchant, PSP webhooks, other /api/**, management, deny by default
+        assertThat(filterChainProxy.getFilterChains()).hasSize(6)
                 .allSatisfy((SecurityFilterChain chain) -> assertThat(chain.getFilters())
                         .noneMatch(f -> f instanceof CorsFilter));
     }

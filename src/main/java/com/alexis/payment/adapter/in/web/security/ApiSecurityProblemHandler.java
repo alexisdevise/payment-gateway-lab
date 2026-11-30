@@ -44,6 +44,9 @@ public class ApiSecurityProblemHandler implements AuthenticationEntryPoint, Acce
     static final String WWW_AUTHENTICATE = "ApiKey realm=\"payment-gateway\", header=\""
             + ApiKeyAuthenticationConverter.HEADER + "\"";
 
+    /** Webhook chain (docs/adr/0008): the PSP authenticates with a signature of the body, never with an API key. */
+    static final String WEBHOOK_WWW_AUTHENTICATE = "PspSignature realm=\"payment-gateway-webhooks\"";
+
     private static final Logger log = LoggerFactory.getLogger(ApiSecurityProblemHandler.class);
 
     private final JsonMapper jsonMapper;
@@ -88,6 +91,34 @@ public class ApiSecurityProblemHandler implements AuthenticationEntryPoint, Acce
         log.warn("Request rejected by the firewall: 400 {} {} from {}", loggable(request.getMethod()),
                 loggable(request.getRequestURI()), request.getRemoteAddr());
         write(response, HttpStatus.BAD_REQUEST, "invalid_request", "Malformed request URL");
+    }
+
+    /**
+     * Webhook chain: 401 {@code unauthenticated} for a delivery without a valid signature. {@code reason} (bounded:
+     * missing_signature, invalid_signature, stale_timestamp, not_signed) goes to the WARN log only, the body says the
+     * same thing in every case. Never the signature header nor the body.
+     */
+    public void webhookUnauthenticated(HttpServletRequest request, HttpServletResponse response, String reason)
+            throws IOException {
+        log.warn("PSP webhook rejected: 401 {} {} from {} ({})", loggable(request.getMethod()),
+                loggable(request.getRequestURI()), request.getRemoteAddr(), reason);
+        response.setHeader(HttpHeaders.WWW_AUTHENTICATE, WEBHOOK_WWW_AUTHENTICATE);
+        write(response, HttpStatus.UNAUTHORIZED, "unauthenticated", "Missing or invalid webhook signature");
+    }
+
+    /** Webhook chain: 413 {@code too_large} / 415 {@code unsupported_media_type}, before any signature work. */
+    public void webhookRejected(HttpServletRequest request, HttpServletResponse response, HttpStatus status,
+                                String code) throws IOException {
+        log.warn("PSP webhook rejected: {} {} {} from {} ({})", status.value(), loggable(request.getMethod()),
+                loggable(request.getRequestURI()), request.getRemoteAddr(), code);
+        String detail = status == HttpStatus.UNSUPPORTED_MEDIA_TYPE ? "Content-Type must be application/json"
+                : "Request body too large";
+        write(response, status, code, detail);
+    }
+
+    /** Entry point of the webhook chain: a request left unauthenticated by the webhook filter (not a POST). */
+    public AuthenticationEntryPoint webhookEntryPoint() {
+        return (request, response, e) -> webhookUnauthenticated(request, response, "not_signed");
     }
 
     /**

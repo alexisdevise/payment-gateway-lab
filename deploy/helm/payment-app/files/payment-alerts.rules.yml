@@ -2,7 +2,7 @@
 # Rendered as the spec of a PrometheusRule by templates/monitoring.yaml (monitoring.prometheusRule.enabled, which
 # requires monitoring.podMonitor.enabled: PaymentMetricsAbsent matches the PodMonitor's job label).
 # Metrics: MeteredPspAdapter (payment_psp_requests_*, payment_psp_approved_*), ResilientPspAdapter
-# (payment_psp_circuit_*), ReconciliationScheduler (payment_reconciliation_*), Spring MVC
+# (payment_psp_circuit_*), PspWebhookMetrics (payment_psp_webhook_*), ReconciliationScheduler (payment_reconciliation_*), Spring MVC
 # (http_server_requests_*). Labels carry no payment id, merchant or amount of a single payment.
 # Outcomes circuit_open / bulkhead_full: rejected by ResilientPspAdapter WITHOUT calling the PSP (near-zero time). They
 # are left out of the PSP ratios and latency below and have their own rules (PaymentPspCircuitOpen, -BulkheadFull).
@@ -112,6 +112,39 @@ groups:
         annotations:
           summary: "PSP {{ $labels.psp }}: {{ $value | humanizePercentage }} of status lookups answered not found"
           description: "Check the merchant account used by the lookups (psp_merchant_account_ref) and the connector's status mapping before more payments expire."
+
+  - name: payment-psp-webhooks
+    # PSP webhooks (docs/adr/0008): PspWebhookMetrics, counters registered at startup per enabled PSP (0 before the
+    # first delivery). Tags psp + outcome / reason only.
+    rules:
+      - alert: PaymentPspWebhookConflict
+        # A signed PSP outcome contradicts what payment_db recorded (e.g. approved at the PSP, FAILED or released
+        # here). Never applied: the payment is left as is and a human must decide. Every single one matters.
+        expr: sum by (psp) (increase(payment_psp_webhook_events_total{outcome="conflict"}[15m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "PSP {{ $labels.psp }}: {{ $value | humanize }} webhook events contradict our records in 15 min"
+          description: "See the ERROR log 'CONFLICTS with payment' (event id, payment id, reason) and check the payment in the PSP back office before anyone retries it."
+      - alert: PaymentPspWebhookSignatureFailures
+        # Deliveries refused before processing: forged or replayed requests, a webhook secret rotated on one side
+        # only, or a clock drift (stale_timestamp). The PSP keeps retrying a refused delivery: payments then wait for
+        # the reconciliation job.
+        expr: |
+          sum by (psp, reason) (increase(payment_psp_webhook_rejections_total{reason=~"missing_signature|invalid_signature|stale_timestamp"}[10m])) > 10
+        labels:
+          severity: warning
+        annotations:
+          summary: "PSP {{ $labels.psp }}: {{ $value | humanize }} webhook deliveries rejected ({{ $labels.reason }}) in 10 min"
+          description: "Check the webhook secrets (current / previous) on both sides, the node clocks, then the 'PSP webhook rejected' WARN logs (remote address)."
+      - alert: PaymentPspWebhookUnprocessable
+        # Signed but unreadable (400, the PSP will not fix it by retrying) or payment kept changing (503, redelivered).
+        expr: sum by (psp, outcome) (increase(payment_psp_webhook_events_total{outcome=~"malformed|retry_later"}[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "PSP {{ $labels.psp }}: {{ $value | humanize }} webhook events {{ $labels.outcome }} in 30 min"
+          description: "malformed: the PSP changed its event format (connector mapping). retry_later: contention with the reconciliation job or client retries; the PSP redelivers."
 
   - name: payment-reconciliation
     rules:

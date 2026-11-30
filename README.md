@@ -33,6 +33,8 @@ running on **Kubernetes**: `kind` locally, AKS on Azure (Helm chart + Terraform)
 - **Idempotency enforced by PostgreSQL** (`UNIQUE (merchant_id, idempotency_key)` + request fingerprint), and
   propagated to the PSP so a retry after a timeout never double-charges. → [ADR-0003](./docs/adr/0003-idempotency-strategy.md)
 - **No DB transaction held during PSP calls**; optimistic locking. → [ADR-0004](./docs/adr/0004-psp-call-outside-transaction.md)
+- **Signed PSP webhooks** resolve asynchronous outcomes (`received` refunds...) as soon as the PSP knows; the
+  reconciliation job stays the fallback. → [ADR-0008](./docs/adr/0008-psp-webhooks.md)
 
 ### State machine (enforced in `PaymentTransaction`)
 
@@ -46,9 +48,11 @@ INITIATED ──► AUTHORIZED ──► CAPTURED ──► REFUNDED   (partial 
 ```
 com.alexis.payment
 ├── domain          model, ports (in/out), exceptions — zero framework imports (checked by ArchUnit)
-├── application     PaymentService: use-case orchestration, framework-free
+├── application     PaymentService, ReconciliationService, PspEventService (webhooks): framework-free
 ├── adapter
-│   ├── in/web      REST controllers per channel, RFC 7807 errors; security/: API-key AuthenticationProvider
+│   ├── in/web      REST controllers per channel, RFC 7807 errors; security/: API-key AuthenticationProvider;
+│   │               webhook/: signed PSP webhooks (one verifier per PSP)
+│   ├── psp         what inbound and outbound PSP adapters share (secret file rules, acquirer_b codes)
 │   └── out
 │       ├── persistence   JPA entities + adapter (Flyway owns the schema)
 │       ├── psp           RoutingPspAdapter + one connector per PSP (Sandbox: simulated or HTTP; acquirer_b: HTTP)
@@ -185,6 +189,7 @@ default user), default security headers kept (`nosniff`, `X-Frame-Options: DENY`
 |---|---|---|
 | ECOMMERCE | `/api/v1/checkout/**` | `X-Api-Key` → `ROLE_ECOMMERCE` required |
 | MERCHANT_BO | `/api/v1/merchant/**` | `X-Api-Key` → `ROLE_MERCHANT_BO` required |
+| PSP webhooks | `/api/v1/psp/{pspCode}/webhooks` | no API key: HMAC signature of the raw body (404 for a PSP without enabled webhooks, 413 / 415 before the signature, 401 missing / invalid / stale), `ROLE_PSP_WEBHOOK`, POST only ([ADR-0008](./docs/adr/0008-psp-webhooks.md)) |
 | other API | `/api/**` | denied: 401 without a valid key, 403 `wrong_channel` with one |
 | management | actuator, **management port 8081 only** | `health`, `info`, `prometheus`, `metrics` open (kubelet probes, Prometheus; the port is not in the Service and the NetworkPolicy limits who reaches it); any other actuator path 404. The app refuses to start, and the chart to render, if that port is not distinct from the API port |
 | default | everything else, both ports | 404 `not_found` (deny by default) |
@@ -226,10 +231,12 @@ Behind the ingress (not deployed yet, roadmap phase 6), TLS ends at the ingress 
 | `CircuitBreakerTest`, `BulkheadTest`, `ResilientPspAdapterTest`, `PspResiliencePropertiesTest`, `ProblemDetailsHandlerTest` | breaker state machine with a mutable clock (minimum calls, threshold over a sliding window, open wait, half-open success / failure, trial slots under 16 concurrent callers, late results of an earlier state ignored); bulkhead full / max wait / interrupt; decorator: open → PSP not called and `Unavailable("psp_circuit_open")`, declines, invalid payloads and 3xx / 4xx / pending answers (no `pspFault`) never open it nor use a half-open trial, 5xx / timeouts and exceptions (sneaky checked ones included) do, one breaker per PSP, lookups share it and never answer not found when open, full bulkhead → `psp_bulkhead_full` without opening, slots released on exception and handed back in half-open; meters as Prometheus scrapes them; transition counters from startup; Retry-After from the open wait in 10 s buckets |
 | `PspCircuitBreakerIntegrationTest` | real PostgreSQL + `mode=http`: 8 rejected requests (4xx) leave the circuit closed, then the stub answers 5xx until the circuit opens, then nothing reaches it (503 + Retry-After, payment `INITIATED`), after the wait a client retry closes it, and the reconciliation job authorizes the payment rejected while open with `<id>:authorize`, sent exactly once |
 | `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit), only `SandboxPspConnector` and `AcquirerBPspConnector` decrypt among the PSP adapters or use the plaintext `ConsumerPayload`, only `adapter.in.web` and `config` use Spring Security |
-| `ApiSecurityDefaultProfileTest` | without profile `local`: HEAD / OPTIONS / GET / POST without key → 401 on both channels, no `Access-Control-Allow-Origin` on a preflight nor a 401, no CORS filter in any of the 5 chains |
+| `ApiSecurityDefaultProfileTest` | without profile `local`: HEAD / OPTIONS / GET / POST without key → 401 on both channels, no `Access-Control-Allow-Origin` on a preflight nor a 401, no CORS filter in any of the 6 chains |
+| `AcquirerBWebhookVerifierTest`, `AcquirerBWebhookPropertiesTest`, `PspEventServiceTest`, `PspWebhookControllerTest`, `PspWebhookAuthenticationFilterTest`, `PspWebhookConfigurationTest` | webhook signature (current / previous secret, wrong secret, tampered body or timestamp, stale both ways, missing, malformed headers, constant-time comparison checked with ArchUnit), strict event parsing never echoing values; use case: every pending type applied, duplicates, unknown reference / payment, PSP / account / key / amount mismatches ignored, late events ignored, contradictions → CONFLICT without change, one retry on a lost optimistic lock then 503 + Retry-After; a missing / malformed / stale signature header refused before the body is read; startup refused when the connector is off or a webhook secret equals the signing secret |
+| `PspWebhookIntegrationTest` | real PostgreSQL + acquirer_b stub: `received` authorization / capture / refund resolved by a signed webhook, redelivery processed once, late event after reconciliation ignored and a contradicting one counted as conflict, cross-account / cross-PSP events ignored, webhook racing the reconciliation replay applied once, 401 / 404 / 413 (declared and chunked) / 415 / 400, logs without secret or signature |
 | `ManagementPortStartupTest` | the app refuses to start when the actuator is not on its own port (unset, same as `server.port`, 8080 by default, disabled); accepts a separate or random port |
 | `ApiKeyAuthenticationProviderTest` | registered key → its consumer and only its channel role, no credential kept; unknown / empty / padded key → bad credentials without the key in the message; a presented key never in `toString` and cannot be flipped to authenticated; startup fails on no consumer, a hash shared by two entries (one id may hold two keys for a rotation), a hash that is not 32 bytes of hex, a missing id / channel / merchant, never with the hash in the message |
-| `ApiSecurityIntegrationTest` | real PostgreSQL: every endpoint (authorize, checkout GET, capture, void, refund, merchant GET) × no key / invalid key / other channel / other merchant / owner → 401 + `WWW-Authenticate` / 401 / 403 `wrong_channel` / 404 `payment_not_found` (authorize: a new payment, never another merchant's replay) / 2xx, refused calls change nothing; `/api/**` outside both channels refused; anything else 404; `/error` and upper-case `/API/...` → 404; `;`, `%2F`, `%2e%2e`, `%5C`, `//` → 400 (firewall ProblemDetail, or Tomcat); an error dispatch behind an API chain keeps its status (500, not 404); 404s tagged `uri="NOT_FOUND"`; open actuator endpoints without key on the management port only, other actuator paths 404; no generated password, no `UserDetailsService`, no `Set-Cookie`, security headers present; WARN logs with reason, never the key; local CORS preflight and CORS headers on a 401 |
+| `ApiSecurityIntegrationTest` | real PostgreSQL: every endpoint (authorize, checkout GET, capture, void, refund, merchant GET) × no key / invalid key / other channel / other merchant / owner → 401 + `WWW-Authenticate` / 401 / 403 `wrong_channel` / 404 `payment_not_found` (authorize: a new payment, never another merchant's replay) / 2xx, refused calls change nothing; `/api/**` outside both channels refused; webhook path: no API key accepted, a valid webhook signature opens no consumer endpoint, 404 for PSPs without webhooks; anything else 404; `/error` and upper-case `/API/...` → 404; `;`, `%2F`, `%2e%2e`, `%5C`, `//` → 400 (firewall ProblemDetail, or Tomcat); an error dispatch behind an API chain keeps its status (500, not 404); 404s tagged `uri="NOT_FOUND"`; open actuator endpoints without key on the management port only, other actuator paths 404; no generated password, no `UserDetailsService`, no `Set-Cookie`, security headers present; WARN logs with reason, never the key; local CORS preflight and CORS headers on a 401 |
 | `MigrateOnlyApplicationTest`, `AzureEntraAuthenticationTest` | migrate-only mode used by the Helm migration Job; passwordless (Entra token) login to PostgreSQL |
 | `PaymentApiIntegrationTest` | real PostgreSQL (Testcontainers): lifecycle, 8 concurrent same-key requests → 1 row, 8 concurrent refunds never refund more than recorded, lost PSP answers resolved by the reconciliation job, old never-processed authorization expired, lookup on the stored PSP account after a contract correction, lookup deferral without version bump, rejected API keys logged without the key (`uri="UNKNOWN"` metric), actuator only on the management port, channel isolation, **raw DB row contains no customer data** |
 | `HttpSandboxPspIntegrationTest` | real PostgreSQL + `mode=http` against the stub: authorize → capture → refund through the REST API, PSP keys `<id>:authorize`, `<id>:capture:<amount>`, `<id>:refund:<key>`, no in-process PSP bean left |
@@ -251,13 +258,16 @@ reference or a PSP reason code.
 | `payment_reconciliation_manual_review_payments` (gauge, last run only: capped by the batch size, each payment reported once per `manual-review-backoff`) | | `ReconciliationScheduler` |
 | `payment_reconciliation_stale_payments` (gauge, backlog) | | `ReconciliationScheduler` (count of every unresolved payment past `max-age`, deferred ones included) |
 | `payment_reconciliation_last_success_seconds` (gauge, epoch s) | | `ReconciliationScheduler` |
+| `payment_psp_webhook_events_total` | `psp`, `outcome` (applied, ignored, duplicate, conflict, malformed, retry_later) | `PspWebhookMetrics` (webhook controller) |
+| `payment_psp_webhook_rejections_total` | `psp`, `reason` (missing_signature, invalid_signature, stale_timestamp, too_large, unsupported_media_type) | `PspWebhookMetrics` (webhook filter; unknown PSP codes not counted) |
 | `http_server_requests_seconds` (histogram) | Spring MVC defaults (401 / 403 rejected by the security chains: `uri="UNKNOWN"`; deny-by-default 404: `uri="NOT_FOUND"`) | Spring Boot |
 
 Alert rules: [`files/payment-alerts.rules.yml`](./deploy/helm/payment-app/files/payment-alerts.rules.yml) (metrics
 absent / scrape failing, reconciliation gauge absent, PSP unknown-outcome ratio, PSP circuit open, PSP bulkhead
 full, PSP p95, undecryptable payloads,
 decline ratio, lookup not-found ratio, job stalled, manual review, stale backlog, job errors, expired operations
-(refunds critical), API 5xx, 401 / 403 bursts). Dashboard: [`files/payment-dashboard.json`](./deploy/helm/payment-app/files/payment-dashboard.json).
+(refunds critical), webhook conflicts (critical), webhook signature failures, unprocessable webhooks, API 5xx,
+401 / 403 bursts). Dashboard: [`files/payment-dashboard.json`](./deploy/helm/payment-app/files/payment-dashboard.json).
 Both are deployed by the chart as a `PrometheusRule` and a Grafana sidecar ConfigMap, with a `PodMonitor`
 (`monitoring.*`, off by default: they need the Prometheus Operator CRDs).
 
@@ -302,8 +312,12 @@ small batch, in order. Revised 2026-11-29: Java first, each item lists what it n
   signature, asynchronous `received` refunds → `Unavailable` (no fault), numeric refusal codes, lookup by merchant
   reference from durable records. Application unchanged, domain only a tighter `PspReference` allow-list
   ([ADR-0007](./docs/adr/0007-second-psp-connector.md)); no Helm / Terraform change yet (ADR-0006).
-- [ ] Inbound PSP webhooks: HMAC signature (constant-time), timestamp window, dedupe by event id, applied through the
-  `PspCalls` transitions; reconciliation becomes the fallback. Needs: second connector, Spring Security.
+- [x] Inbound PSP webhooks (`acquirer_b`): own `SecurityFilterChain`, HMAC-SHA256 of the raw body (constant-time,
+  current + previous secret, distinct from the signing secret), timestamp window both ways, 64 KiB cap, dedupe by
+  event id in the same transaction as the payment update (Flyway V4), applied through the `PspCalls` transitions
+  only when they match what is pending (PSP, account, key, amount), contradictions → conflict metric + alert;
+  reconciliation becomes the fallback ([ADR-0008](./docs/adr/0008-psp-webhooks.md)). Secrets not wired in Helm yet
+  (connector off in every environment).
 
 ### Phase 2 — Channel security (Java)
 - [x] Spring Security: API keys as an `AuthenticationProvider`, one `SecurityFilterChain` per channel, same

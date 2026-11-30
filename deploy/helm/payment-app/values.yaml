@@ -64,6 +64,14 @@ secrets:
       path: API_KEY_SHA256_MERCHANT_BACKOFFICE
     - key: API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE
       path: API_KEY_SHA256_OTHER_MERCHANT_BACKOFFICE
+  # PSP secrets (HMAC) are files too, read by the app from their path (payment.psp.*-file). Not deployed by this
+  # chart yet (the acquirer_b connector is off: payment.psp.acquirer-b.enabled=false). When it is, add to this
+  # Secret (and to externalSecrets.data) one key per secret, each its own Key Vault secret, and point the app at
+  # the files:
+  #   acquirer-b-signing-secret        -> payment.psp.acquirer-b.signing-secret-file
+  #   acquirer-b-webhook-secret        -> payment.psp.acquirer-b.webhook.secret-file (must differ from the signing one)
+  #   acquirer-b-webhook-secret-prev   -> payment.psp.acquirer-b.webhook.previous-secret-file (only during a rotation)
+  # and expose POST /api/v1/psp/acquirer_b/webhooks to the acquirer only (docs/adr/0008).
   # false: the Secret is created separately (launch scripts, from .env).
   # true:  External Secrets Operator creates it from Key Vault (ESO must be installed in the cluster).
   externalSecrets:

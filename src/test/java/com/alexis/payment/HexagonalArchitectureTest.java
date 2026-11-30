@@ -65,6 +65,17 @@ class HexagonalArchitectureTest {
             .and().doNotHaveFullyQualifiedName("com.alexis.payment.adapter.out.psp.ConsumerPayload$BillingAddress")
             .should().dependOnClassesThat().haveFullyQualifiedName("com.alexis.payment.adapter.out.psp.ConsumerPayload");
 
+    /**
+     * The unscoped payment lookup (no merchant) serves the PSP webhooks only: a consumer use case using it would lose
+     * the merchant scope (BOLA). Its implementation lives in the persistence adapter, its wiring in config.
+     */
+    @ArchTest
+    static final ArchRule only_the_webhook_use_case_looks_payments_up_without_merchant = noClasses()
+            .that().doNotHaveFullyQualifiedName("com.alexis.payment.application.PspEventService")
+            .and().resideOutsideOfPackages("..adapter.out.persistence..", "..config..", "..domain.port.out..")
+            .should().dependOnClassesThat()
+            .haveFullyQualifiedName("com.alexis.payment.domain.port.out.UnscopedPaymentLookupPort");
+
     @ArchTest
     static final ArchRule no_floating_point_money = noClasses()
             .that().resideInAPackage("..domain.model..")

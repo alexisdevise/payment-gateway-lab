@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,6 +24,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -37,13 +39,19 @@ import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletResponse;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -69,7 +77,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 @AutoConfigureRestTestClient
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "PAYMENT_CRYPTO_KEY_DEV=OR+gyWqOKMP+WybfmCTzFW1LYLAZ6u2d5zCW46iv4fI=",
-        "payment.reconciliation.enabled=false"})
+        "payment.reconciliation.enabled=false",
+        // Webhooks of acquirer_b on (its API is never called here: nothing routes to it).
+        "payment.psp.acquirer-b.enabled=true",
+        "payment.psp.acquirer-b.base-url=http://127.0.0.1:9",
+        "payment.psp.acquirer-b.webhook.enabled=true"})
 class ApiSecurityIntegrationTest {
 
     @Container
@@ -81,9 +93,15 @@ class ApiSecurityIntegrationTest {
     private static final String MERCHANT_KEY = "dev-merchant-bo-key-change-me";
     private static final String OTHER_MERCHANT_KEY = "dev-other-merchant-key-change-me";
 
+    private static final String SIGNING_SECRET = "it-acquirer-b-signing-secret-7c1e5a9d3f";
+    private static final String WEBHOOK_SECRET = "it-acquirer-b-webhook-secret-4b8e2f6a1c";
+    private static final String WEBHOOK_PATH = "/api/v1/psp/acquirer_b/webhooks";
+
     /** The consumers of this test replace those of application-local.yml (a list is bound from one source only). */
     @DynamicPropertySource
     static void consumers(DynamicPropertyRegistry registry) {
+        registry.add("payment.psp.acquirer-b.signing-secret-file", () -> secretFile(SIGNING_SECRET));
+        registry.add("payment.psp.acquirer-b.webhook.secret-file", () -> secretFile(WEBHOOK_SECRET));
         String[][] consumers = {
                 {"checkout-web", "ECOMMERCE", "merchant-demo", CHECKOUT_KEY},
                 {"checkout-other", "ECOMMERCE", "merchant-other", OTHER_CHECKOUT_KEY},
@@ -105,6 +123,8 @@ class ApiSecurityIntegrationTest {
     AesGcmPayloadCipher cipher;
     @Autowired
     ApplicationContext context;
+    @Autowired
+    JdbcTemplate jdbc;
     @LocalManagementPort
     int managementPort;
     @LocalServerPort
@@ -198,6 +218,85 @@ class ApiSecurityIntegrationTest {
         if (endpoint.mutates && caller == Caller.OWNER) {
             assertThat(ownerView(id)).isNotEqualTo(statusBefore);
         }
+    }
+
+    // ------------------------------------------------------------------ PSP webhooks (docs/adr/0008)
+
+    /** API keys open nothing on the webhook path: the PSP authenticates with a signature only. */
+    @ParameterizedTest
+    @ValueSource(strings = {CHECKOUT_KEY, MERCHANT_KEY, OTHER_CHECKOUT_KEY, OTHER_MERCHANT_KEY, "invalid-key"})
+    void consumer_api_keys_are_not_accepted_on_the_webhook_path(String apiKey) throws Exception {
+        HttpResponse<String> response = rawPost(WEBHOOK_PATH, Map.of("X-Api-Key", apiKey), webhookBody());
+
+        assertThat(response.statusCode()).isEqualTo(401);
+        assertThat(response.body()).contains("\"code\":\"unauthenticated\"");
+        assertThat(response.headers().firstValue(HttpHeaders.WWW_AUTHENTICATE)).hasValueSatisfying(
+                v -> assertThat(v).startsWith("PspSignature "));
+    }
+
+    /** A valid webhook signature authenticates nothing but the webhook endpoint of its own PSP. */
+    @ParameterizedTest
+    @ValueSource(strings = {"/api/v1/checkout/payments", "/api/v1/merchant/payments/%s/capture",
+            "/api/v1/merchant/payments/%s/refund", "/api/v1/other"})
+    void a_valid_webhook_signature_opens_no_consumer_endpoint(String template) throws Exception {
+        String id = authorize(CHECKOUT_KEY, newKey()).getResponseBody().get("payment_id").asString();
+        String statusBefore = ownerView(id);
+        String body = webhookBody();
+
+        HttpResponse<String> response = rawPost(template.formatted(id),
+                Map.of("X-AcqB-Webhook-Signature", webhookSignature(body), "Idempotency-Key", newKey()), body);
+
+        assertThat(response.statusCode()).isEqualTo(401);
+        assertThat(response.body()).contains("\"code\":\"unauthenticated\"");
+        assertThat(ownerView(id)).isEqualTo(statusBefore);
+    }
+
+    @Test
+    void the_webhook_endpoint_answers_its_signed_psp_and_nobody_else() throws Exception {
+        String body = webhookBody();
+        HttpResponse<String> signed = rawPost(WEBHOOK_PATH,
+                Map.of("X-AcqB-Webhook-Signature", webhookSignature(body)), body);
+        assertThat(signed.statusCode()).as("an event about no payment: processed, ignored").isEqualTo(200);
+        assertThat(signed.headers().firstValue(HttpHeaders.SET_COOKIE)).isEmpty();
+
+        // Not a POST, with a key or not: unauthenticated.
+        assertThat(get(WEBHOOK_PATH, CHECKOUT_KEY).getStatus().value()).isEqualTo(401);
+        // A PSP without enabled webhooks, or no PSP at all: the deny-by-default 404, whoever asks.
+        for (String path : new String[]{"/api/v1/psp/SANDBOX/webhooks", "/api/v1/psp/unknown/webhooks"}) {
+            for (String key : new String[]{null, CHECKOUT_KEY, MERCHANT_KEY}) {
+                HttpResponse<String> response = rawPost(path, key == null ? Map.of()
+                        : Map.of("X-Api-Key", key, "X-AcqB-Webhook-Signature", webhookSignature(body)), body);
+                assertThat(response.statusCode()).as(path).isEqualTo(404);
+                assertThat(response.body()).contains("\"code\":\"not_found\"");
+            }
+        }
+        // Next to the webhook path: still the "other /api/**" chain.
+        assertThat(get("/api/v1/psp/acquirer_b/webhooks/x", MERCHANT_KEY).getStatus().value()).isEqualTo(403);
+    }
+
+    /**
+     * Other spellings of the webhook path: none may reach the handler, whatever the signature. Statuses as the chains
+     * stand: trailing slash and the lower-case PSP code variants fall to other chains or to the canonical-URI check.
+     */
+    @ParameterizedTest(name = "{0} -> {1}")
+    @CsvSource(delimiter = '|', value = {
+            "/api/v1/psp/acquirer_b/webhooks/      | 401",   // not the webhook pattern: "other /api/**", no key
+            "/API/v1/psp/acquirer_b/webhooks       | 404",   // case-sensitive: deny by default
+            "/api/v1/psp/ACQUIRER_B/webhooks       | 404",   // no such PSP code
+            "/api/v1/psp/acquirer%5Fb/webhooks     | 404",   // encoded spelling of an enabled code: refused
+            "/api/v1/psp/acquirer_b;x=1/webhooks   | 400",   // firewall: matrix parameter
+            "/api/v1/psp/acquirer_b%2Fwebhooks     | 400",   // firewall: encoded slash
+            "/api/v1/psp/acquirer_b/webhooks;x=1   | 400"})
+    void other_spellings_of_the_webhook_path_never_reach_the_handler(String path, int expected) throws Exception {
+        String eventId = "evt_" + UUID.randomUUID().toString().replace("-", "");
+        String body = webhookBody().replaceFirst("\"event_id\":\"[^\"]+\"", "\"event_id\":\"" + eventId + "\"");
+
+        HttpResponse<String> response = rawPost(path, Map.of("X-AcqB-Webhook-Signature", webhookSignature(body)),
+                body);
+
+        assertThat(response.statusCode()).isEqualTo(expected);
+        assertThat(jdbc.queryForObject("select count(*) from psp_webhook_event where event_id = ?", Integer.class,
+                eventId)).as("the use case never saw it").isZero();
     }
 
     // ------------------------------------------------------------------ deny by default
@@ -470,6 +569,44 @@ class ApiSecurityIntegrationTest {
                     .digest(value.getBytes(StandardCharsets.UTF_8)));
         } catch (Exception e) {
             throw new IllegalStateException(e);
+        }
+    }
+
+    private HttpResponse<String> rawPost(String path, Map<String, String> headers, String body) throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://localhost:" + serverPort + path))
+                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body));
+        headers.forEach(request::header);
+        return HttpClient.newHttpClient().send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    /** A well-formed acquirer_b event about a payment that does not exist. */
+    private static String webhookBody() {
+        return "{\"event_id\":\"evt_" + UUID.randomUUID().toString().replace("-", "") + "\","
+                + "\"type\":\"authorization\",\"outcome\":\"approved\",\"merchant_account\":\"acqb-acct-demo\","
+                + "\"merchant_reference\":\"" + UUID.randomUUID() + ":authorize\",\"psp_reference\":\"pay_1\","
+                + "\"amount\":{\"value\":100,\"currency\":\"EUR\"},\"created_at\":\"" + Instant.now() + "\"}";
+    }
+
+    /** {@code t=<epoch>,v1=hex(HMAC-SHA256(secret, t + "\n" + body))}, docs/adr/0008. */
+    private static String webhookSignature(String body) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(WEBHOOK_SECRET.getBytes(StandardCharsets.US_ASCII), "HmacSHA256"));
+            String t = Long.toString(Instant.now().getEpochSecond());
+            return "t=" + t + ",v1=" + HexFormat.of().formatHex(
+                    mac.doFinal((t + "\n" + body).getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static String secretFile(String secret) {
+        try {
+            Path file = Files.createTempFile("acquirer-b-secret", ".txt");
+            file.toFile().deleteOnExit();
+            return Files.writeString(file, secret + "\n", StandardCharsets.UTF_8).toString();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 

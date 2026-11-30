@@ -71,6 +71,15 @@ payment:
       connect-timeout: 2s
       read-timeout: 10s    # connect-timeout + read-timeout must be <= 1/4 of payment.reconciliation.min-age (ADR-0004)
       # signing-secret-file: /var/run/secrets/psp/acquirer-b-signing-secret   # mounted Secret; never an env var, never logged
+      # Signed webhooks POST /api/v1/psp/acquirer_b/webhooks (AcquirerBWebhookProperties / AcquirerBWebhookVerifier,
+      # docs/adr/0008). Disabled: that path answers 404. Requires acquirer-b.enabled. The path must be reachable by the
+      # acquirer (ingress), the consumer channels need not be.
+      webhook:
+        enabled: false
+        # secret-file: /var/run/secrets/psp/acquirer-b-webhook-secret            # current; must differ from signing-secret-file
+        # previous-secret-file: /var/run/secrets/psp/acquirer-b-webhook-secret-prev   # optional, rotation: still accepted until removed
+        tolerance: 5m        # |now - signed timestamp| allowed, both ways (replay of an old delivery, clock in the future)
+        max-body-size: 64KB  # larger bodies: 413 before any signature or JSON work
     # Circuit breaker + bulkhead per PSP code (PspResilienceProperties, validated at startup; ResilientPspAdapter).
     # Open circuit / full bulkhead: the PSP is NOT called, the answer is "unavailable" (503 + Retry-After, payment left
     # INITIATED / claimed): nothing was sent, so the client retry or the reconciliation job replays it with the same

@@ -23,4 +23,9 @@ regexes = [
   '''psp-test-api-key-5f1c9e''',
   '''acqb-test-signing-secret-0123456789abcdef''',
   '''it-acquirer-b-signing-secret-7c1e5a9d3f''',
+  # Test-only fixtures: acquirer_b webhook secrets (current, previous) of the unit and integration tests.
+  '''acqb-test-webhook-secret-0123456789abcdef''',
+  '''acqb-test-webhook-previous-secret-0123456789''',
+  '''it-acquirer-b-webhook-secret-4b8e2f6a1c''',
+  '''some-other-secret-0123456789abcdefghij''',
 ]

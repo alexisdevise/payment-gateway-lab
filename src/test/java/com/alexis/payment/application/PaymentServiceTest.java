@@ -309,6 +309,11 @@ class PaymentServiceTest {
             return Optional.ofNullable(rows.get(id)).filter(p -> p.merchantId().equals(merchantId)).map(this::copy);
         }
 
+        /** {@code UnscopedPaymentLookupPort} of the webhook tests ({@code payments::findById}). */
+        public Optional<PaymentTransaction> findById(PaymentId id) {
+            return Optional.ofNullable(rows.get(id)).map(this::copy);
+        }
+
         @Override
         public Optional<PaymentOperation> findOperation(PaymentId paymentId, IdempotencyKey key) {
             return operations.stream().filter(o -> key.equals(o.idempotencyKey())).findFirst();

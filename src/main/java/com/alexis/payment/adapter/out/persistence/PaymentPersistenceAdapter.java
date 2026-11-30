@@ -2,6 +2,7 @@ package com.alexis.payment.adapter.out.persistence;
 
 import com.alexis.payment.domain.exception.ConcurrentPaymentUpdateException;
 import com.alexis.payment.domain.exception.DuplicateIdempotencyKeyException;
+import com.alexis.payment.domain.exception.DuplicatePspEventException;
 import com.alexis.payment.domain.model.EncryptedPayload;
 import com.alexis.payment.domain.model.IdempotencyKey;
 import com.alexis.payment.domain.model.MerchantId;
@@ -17,6 +18,8 @@ import com.alexis.payment.domain.model.PspReference;
 import com.alexis.payment.domain.model.PspToken;
 import com.alexis.payment.domain.port.out.PaymentRepositoryPort;
 import com.alexis.payment.domain.port.out.PspContractPort;
+import com.alexis.payment.domain.port.out.PspEventLogPort;
+import com.alexis.payment.domain.port.out.UnscopedPaymentLookupPort;
 import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Limit;
@@ -35,21 +38,26 @@ import java.util.Optional;
  * {@code @Transactional} method would mark it rollback-only).
  */
 @Component
-class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPort {
+class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPort, PspEventLogPort,
+        UnscopedPaymentLookupPort {
 
     static final String UQ_IDEMPOTENCY = "uq_payment_merchant_idempotency";
     static final String UQ_OPERATION_IDEMPOTENCY = "uq_operation_payment_idempotency";
+    static final String UQ_WEBHOOK_EVENT = "uq_psp_webhook_event";
 
     private final PaymentTransactionJpaRepository payments;
     private final PaymentOperationJpaRepository operations;
     private final PspContractJpaRepository contracts;
+    private final PspWebhookEventJpaRepository webhookEvents;
     private final TransactionTemplate tx;
 
     PaymentPersistenceAdapter(PaymentTransactionJpaRepository payments, PaymentOperationJpaRepository operations,
-                              PspContractJpaRepository contracts, TransactionTemplate tx) {
+                              PspContractJpaRepository contracts, PspWebhookEventJpaRepository webhookEvents,
+                              TransactionTemplate tx) {
         this.payments = payments;
         this.operations = operations;
         this.contracts = contracts;
+        this.webhookEvents = webhookEvents;
         this.tx = tx;
     }
 
@@ -63,6 +71,11 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
     @Override
     public Optional<PaymentTransaction> findById(MerchantId merchantId, PaymentId id) {
         return payments.findByIdAndMerchantId(id.value(), merchantId.value()).map(this::toDomain);
+    }
+
+    @Override
+    public Optional<PaymentTransaction> findById(PaymentId id) {
+        return payments.findById(id.value()).map(this::toDomain);
     }
 
     @Override
@@ -122,25 +135,62 @@ class PaymentPersistenceAdapter implements PaymentRepositoryPort, PspContractPor
     @Override
     public PaymentTransaction update(PaymentTransaction payment) {
         try {
-            return tx.execute(status -> {
-                PaymentTransactionEntity entity = payments.findById(payment.id().value())
-                        .orElseThrow(() -> new IllegalStateException("payment vanished: " + payment.id()));
-                // Explicit check: the aggregate was loaded in a previous transaction (before the PSP call).
-                if (!Objects.equals(entity.getVersion(), payment.version())) {
-                    throw new ConcurrentPaymentUpdateException(payment.id());
-                }
-                copyMutableState(payment, entity);
-                // @Version still guards the window between this read and the flush.
-                PaymentTransactionEntity saved = payments.saveAndFlush(entity);
-                appendOperations(payment);
-                return toDomain(saved);
-            });
+            return tx.execute(status -> updateInTransaction(payment));
         } catch (ObjectOptimisticLockingFailureException e) {
             throw new ConcurrentPaymentUpdateException(payment.id());
         } catch (DataIntegrityViolationException e) {
             // Only the refund-operation unique index means "lost race"; a CHECK violation is a bug and must surface.
             if (isConstraint(e, UQ_OPERATION_IDEMPOTENCY)) {
                 throw new ConcurrentPaymentUpdateException(payment.id());
+            }
+            throw e;
+        }
+    }
+
+    private PaymentTransaction updateInTransaction(PaymentTransaction payment) {
+        PaymentTransactionEntity entity = payments.findById(payment.id().value())
+                .orElseThrow(() -> new IllegalStateException("payment vanished: " + payment.id()));
+        // Explicit check: the aggregate was loaded in a previous transaction (before the PSP call).
+        if (!Objects.equals(entity.getVersion(), payment.version())) {
+            throw new ConcurrentPaymentUpdateException(payment.id());
+        }
+        copyMutableState(payment, entity);
+        // @Version still guards the window between this read and the flush.
+        PaymentTransactionEntity saved = payments.saveAndFlush(entity);
+        appendOperations(payment);
+        return toDomain(saved);
+    }
+
+    // ------------------------------------------------------------------ PspEventLogPort
+
+    @Override
+    public boolean exists(String pspCode, String eventId) {
+        return webhookEvents.existsByPspCodeAndEventId(pspCode, eventId);
+    }
+
+    /**
+     * Event row first, then the payment, in one transaction: a concurrent delivery of the same event waits on the
+     * unique index until the first one commits, then fails on it (duplicate) instead of applying it a second time.
+     */
+    @Override
+    public void record(ProcessedEvent event, PaymentTransaction changedPayment) {
+        try {
+            tx.executeWithoutResult(status -> {
+                webhookEvents.saveAndFlush(new PspWebhookEventEntity(event.pspCode(), event.eventId(),
+                        event.receivedAt(), event.paymentId() == null ? null : event.paymentId().value(),
+                        event.outcome(), event.reason()));
+                if (changedPayment != null) {
+                    updateInTransaction(changedPayment);
+                }
+            });
+        } catch (ObjectOptimisticLockingFailureException e) {
+            throw new ConcurrentPaymentUpdateException(changedPayment.id());
+        } catch (DataIntegrityViolationException e) {
+            if (isConstraint(e, UQ_WEBHOOK_EVENT)) {
+                throw new DuplicatePspEventException(event.pspCode(), event.eventId());
+            }
+            if (changedPayment != null && isConstraint(e, UQ_OPERATION_IDEMPOTENCY)) {
+                throw new ConcurrentPaymentUpdateException(changedPayment.id());
             }
             throw e;
         }

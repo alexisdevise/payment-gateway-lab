@@ -4,6 +4,10 @@ import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationConverter;
 import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationProvider;
 import com.alexis.payment.adapter.in.web.security.ApiSecurityProblemHandler;
 import com.alexis.payment.adapter.in.web.security.ConsumerChannel;
+import com.alexis.payment.adapter.in.web.webhook.PspWebhookAuthenticationFilter;
+import com.alexis.payment.adapter.in.web.webhook.PspWebhookAuthenticationToken;
+import com.alexis.payment.adapter.in.web.webhook.PspWebhookMetrics;
+import com.alexis.payment.adapter.in.web.webhook.PspWebhooks;
 import jakarta.servlet.DispatcherType;
 import org.springframework.boot.actuate.autoconfigure.web.server.ManagementPortType;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
@@ -12,6 +16,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.ProviderManager;
 import org.springframework.security.config.Customizer;
@@ -34,6 +39,10 @@ import tools.jackson.databind.json.JsonMapper;
  * <ol>
  *   <li>{@code /api/v1/checkout/**}: {@code X-Api-Key} authentication, requires {@code ROLE_ECOMMERCE};</li>
  *   <li>{@code /api/v1/merchant/**}: {@code X-Api-Key} authentication, requires {@code ROLE_MERCHANT_BO};</li>
+ *   <li>{@code /api/v1/psp/{pspCode}/webhooks} (docs/adr/0008): no API key (an {@code X-Api-Key} is ignored), the PSP
+ *       signs the body ({@link PspWebhookAuthenticationFilter}): 404 for a PSP without enabled webhooks, 401 for a
+ *       missing / invalid / stale signature, 413 / 415 before any signature work; POST only, requires
+ *       {@code ROLE_PSP_WEBHOOK}, which no consumer has (and the webhook token opens no other chain);</li>
  *   <li>any other {@code /api/**}: authenticated or not, denied (401 without a valid key, 403 {@code wrong_channel}
  *       with one), as the hand-written filter did before;</li>
  *   <li>actuator, matched on the management port only ({@link EndpointRequest} ignores the API port when
@@ -99,9 +108,30 @@ class ApiSecurityConfiguration {
         return channelChain(http, ConsumerChannel.MERCHANT_BO, provider, problems);
     }
 
-    /** {@code /api/**} outside both channels: no consumer may call it, a valid key gets 403 rather than 404. */
+    /**
+     * PSP webhooks: authenticated by the signature of the raw body, never by an API key. Before the "other /api/**"
+     * chain, which would answer 401 to every PSP.
+     */
     @Bean
     @Order(3)
+    SecurityFilterChain pspWebhookChain(HttpSecurity http, PspWebhooks webhooks, PspWebhookMetrics metrics,
+                                        ApiSecurityProblemHandler problems) throws Exception {
+        statelessDefaults(http.securityMatcher(PspWebhookAuthenticationFilter.PATH), problems.webhookEntryPoint(),
+                problems)
+                // No cookie, no session, no browser credential: the signature is in an explicit header.
+                .csrf(AbstractHttpConfigurer::disable)
+                .addFilterBefore(new PspWebhookAuthenticationFilter(webhooks, metrics, problems),
+                        AnonymousAuthenticationFilter.class)
+                .authorizeHttpRequests(authorize -> authorize
+                        .requestMatchers(HttpMethod.POST, PspWebhookAuthenticationFilter.PATH)
+                        .hasRole(PspWebhookAuthenticationToken.ROLE)
+                        .anyRequest().denyAll());
+        return http.build();
+    }
+
+    /** {@code /api/**} outside both channels: no consumer may call it, a valid key gets 403 rather than 404. */
+    @Bean
+    @Order(4)
     SecurityFilterChain otherApiChain(HttpSecurity http, ApiKeyAuthenticationProvider provider,
                                       ApiSecurityProblemHandler problems) throws Exception {
         apiDefaults(http.securityMatcher("/api/**"), provider, problems)
@@ -110,7 +140,7 @@ class ApiSecurityConfiguration {
     }
 
     @Bean
-    @Order(4)
+    @Order(5)
     SecurityFilterChain managementChain(HttpSecurity http, ApiSecurityProblemHandler problems) throws Exception {
         statelessDefaults(http.securityMatcher(EndpointRequest.toAnyEndpoint()),
                 problems.notFound(), problems.notFound())
@@ -123,7 +153,7 @@ class ApiSecurityConfiguration {
     }
 
     @Bean
-    @Order(5)
+    @Order(6)
     SecurityFilterChain denyByDefaultChain(HttpSecurity http, ApiSecurityProblemHandler problems) throws Exception {
         statelessDefaults(http, problems.notFound(), problems.notFound())
                 // Nothing is permitted here (and no session could hold a token): CSRF protection has nothing to guard.

@@ -18,10 +18,13 @@ import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspConnector;
 import com.alexis.payment.adapter.out.psp.sandbox.SandboxPspProperties;
 import com.alexis.payment.adapter.out.psp.sandbox.SimulatedSandboxPspApi;
 import com.alexis.payment.application.PaymentService;
+import com.alexis.payment.application.PspEventService;
 import com.alexis.payment.application.ReconciliationService;
 import com.alexis.payment.domain.port.out.PaymentRepositoryPort;
 import com.alexis.payment.domain.port.out.PspAdapterPort;
 import com.alexis.payment.domain.port.out.PspContractPort;
+import com.alexis.payment.domain.port.out.PspEventLogPort;
+import com.alexis.payment.domain.port.out.UnscopedPaymentLookupPort;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
@@ -56,6 +59,13 @@ class PaymentConfiguration {
     ReconciliationService reconciliationService(PaymentRepositoryPort payments, PspContractPort contracts,
                                                 PspAdapterPort psp, Clock clock) {
         return new ReconciliationService(payments, contracts, psp, clock);
+    }
+
+    /** Signed PSP webhooks (docs/adr/0008): no PSP call, just the same transitions as PspCalls. */
+    @Bean
+    PspEventService pspEventService(PaymentRepositoryPort payments, UnscopedPaymentLookupPort lookup,
+                                    PspEventLogPort events, PspContractPort contracts, Clock clock) {
+        return new PspEventService(payments, lookup, events, contracts, clock);
     }
 
     @Bean

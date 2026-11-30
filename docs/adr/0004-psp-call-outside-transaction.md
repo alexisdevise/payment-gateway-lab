@@ -168,6 +168,13 @@ of the last successful run. Alerts in `deploy/helm/payment-app/files/payment-ale
 (warning) and `PaymentReconciliationRefundExpired` (critical: a released refund can be sent twice), plus
 `PaymentPspLookupNotFoundRatioHigh` (critical: a burst of `not_found` lookups points at a wrong account or mapping).
 
+### PSP webhooks first, reconciliation as the fallback (2026-11-30)
+Signed PSP webhooks ([ADR-0008](./0008-psp-webhooks.md)) now resolve most asynchronous outcomes (`received` refunds,
+captures, authorizations) within seconds, through the same transitions (`PspOutcomes`, extracted from `PspCalls`).
+The reconciliation job is unchanged and stays the safety net for everything webhooks miss (PSPs without webhooks,
+lost or refused deliveries, ignored events). Both paths save with optimistic locking: whichever comes second saves
+nothing (the job reports `CONCURRENT_UPDATE`, the webhook re-evaluates the event and finds it already resolved).
+
 ### Circuit breaker and bulkhead per PSP (2026-11-29)
 `ResilientPspAdapter` (outbound adapter, hand-rolled: no Resilience4j) keeps one count-based circuit breaker and
 one bulkhead (semaphore) per PSP code; the chain is `Metered(Resilient(Routing))`. It sits **before** the PSP call:
