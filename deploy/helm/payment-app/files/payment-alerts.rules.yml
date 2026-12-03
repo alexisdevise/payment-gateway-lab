@@ -226,3 +226,14 @@ groups:
         annotations:
           summary: "{{ $value | humanize }} API requests rejected with {{ $labels.status }} in 10 min"
           description: "Key guessing, a consumer with a revoked or rotated key, or a consumer calling the other channel's endpoints. See the 'API request rejected' WARN logs."
+      - alert: PaymentApiRateLimited
+        # payment_api_rate_limit_requests_total: RateLimitFilter, per replica and per channel (no consumer label: the
+        # consumer id is in the 'rate_limited' WARN logs). 429s reach no handler either, so they are not in the
+        # uri=~"/api/.*" ratios above.
+        expr: sum by (channel) (increase(payment_api_rate_limit_requests_total{outcome="limited"}[10m])) > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanize }} {{ $labels.channel }} API requests answered 429 in 10 min"
+          description: "A consumer sends more than its token bucket allows (payment.rate-limit.*): a retry loop, a stolen key, or a limit set too low for a legitimate peak. The 'rate_limited' WARN logs name the consumer. Limits are per replica."

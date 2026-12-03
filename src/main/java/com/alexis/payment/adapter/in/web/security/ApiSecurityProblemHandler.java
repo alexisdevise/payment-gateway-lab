@@ -27,6 +27,8 @@ import java.net.URI;
  *   <li>401 {@code unauthenticated} + {@code WWW-Authenticate: ApiKey ...} (entry point): no key or an unknown key. The
  *       body does not say which (no oracle), the log does: {@code missing_api_key} / {@code invalid_api_key};</li>
  *   <li>403 {@code wrong_channel} (access denied): a valid consumer outside its channel's URL space;</li>
+ *   <li>429 {@code rate_limited} + {@code Retry-After} ({@link #rateLimited}): an authenticated consumer over its token
+ *       bucket, see {@code ratelimit.RateLimitFilter};</li>
  *   <li>404 {@code not_found} ({@link #notFound()}): the deny-by-default chains, outside the API;</li>
  *   <li>400 {@code invalid_request} (firewall): a URL refused by Spring Security's {@code StrictHttpFirewall}
  *       ({@code ;}, encoded {@code /} or {@code .}, {@code //}...), which could otherwise hide a path from a matcher.</li>
@@ -114,6 +116,22 @@ public class ApiSecurityProblemHandler implements AuthenticationEntryPoint, Acce
         String detail = status == HttpStatus.UNSUPPORTED_MEDIA_TYPE ? "Content-Type must be application/json"
                 : "Request body too large";
         write(response, status, code, detail);
+    }
+
+    /**
+     * 429 {@code rate_limited} for a consumer over its limit. {@code Retry-After}: whole seconds until a token is back
+     * (at least 1). Written here, not through {@code sendError}: the request reaches no controller. WARN log: channel,
+     * consumer id (configuration, not personal data) and reason only. {@code logIt} is decided by the caller's
+     * throttle (first refusal, then once per interval): {@code suppressed} refusals were not logged since the last one.
+     */
+    public void rateLimited(HttpServletResponse response, ConsumerPrincipal principal, long retryAfterSeconds,
+                            boolean logIt, long suppressed) throws IOException {
+        if (logIt) {
+            log.warn("API request rejected: 429 (rate_limited, channel {}, consumer {}, {} more suppressed)",
+                    principal.channel(), loggable(principal.consumerId()), suppressed);
+        }
+        response.setHeader(HttpHeaders.RETRY_AFTER, Long.toString(retryAfterSeconds));
+        write(response, HttpStatus.TOO_MANY_REQUESTS, "rate_limited", "Too many requests, retry later");
     }
 
     /** Entry point of the webhook chain: a request left unauthenticated by the webhook filter (not a POST). */

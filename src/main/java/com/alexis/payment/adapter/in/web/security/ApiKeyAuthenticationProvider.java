@@ -10,9 +10,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -42,6 +44,7 @@ public class ApiKeyAuthenticationProvider implements AuthenticationProvider {
         }
         List<RegisteredConsumer> registered = new ArrayList<>();
         Set<String> hashes = new HashSet<>();
+        Map<String, ConsumerPrincipal> byId = new HashMap<>();
         for (int i = 0; i < properties.consumers().size(); i++) {
             ConsumerProperties.Consumer c = properties.consumers().get(i);
             RegisteredConsumer consumer = validated(i, c);
@@ -50,6 +53,12 @@ public class ApiKeyAuthenticationProvider implements AuthenticationProvider {
             if (!hashes.add(HexFormat.of().formatHex(consumer.keyHash()))) {
                 throw new IllegalStateException("payment.consumers[" + i + "] (" + c.id()
                         + "): api-key-sha256 already used by another consumer entry");
+            }
+            // Rotation entries of one id must agree: the rate limit bucket and the audit logs are keyed by the id.
+            ConsumerPrincipal known = byId.putIfAbsent(c.id(), consumer.principal());
+            if (known != null && !known.equals(consumer.principal())) {
+                throw new IllegalStateException("payment.consumers[" + i + "] (" + c.id()
+                        + "): same id as an earlier entry with a different channel or merchant-id");
             }
             registered.add(consumer);
         }

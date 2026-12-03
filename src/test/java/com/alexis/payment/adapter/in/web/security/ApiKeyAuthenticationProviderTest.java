@@ -74,6 +74,21 @@ class ApiKeyAuthenticationProviderTest {
     }
 
     @Test
+    void the_same_id_with_another_channel_or_merchant_fails_fast_without_the_hash() {
+        String hash = sha256("some-key");
+        for (ConsumerProperties.Consumer second : List.of(
+                consumer("checkout-web", ConsumerChannel.MERCHANT_BO, "merchant-a", sha256("k2")),
+                consumer("checkout-web", ConsumerChannel.ECOMMERCE, "merchant-b", sha256("k2")))) {
+            assertThatThrownBy(() -> new ApiKeyAuthenticationProvider(new ConsumerProperties(List.of(
+                    consumer("checkout-web", ConsumerChannel.ECOMMERCE, "merchant-a", hash), second))))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("payment.consumers[1] (checkout-web)")
+                    .hasMessageContaining("different channel or merchant-id")
+                    .satisfies(e -> assertThat(e.getMessage()).doesNotContain(hash).doesNotContain(sha256("k2")));
+        }
+    }
+
+    @Test
     void two_entries_sharing_a_key_hash_fail_fast_without_the_hash_in_the_message() {
         String shared = sha256(CHECKOUT_KEY);
         for (String secondId : new String[]{"backoffice", "checkout-web"}) {

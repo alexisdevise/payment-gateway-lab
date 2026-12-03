@@ -1,5 +1,6 @@
 ---
 name: worker
+model: sonnet
 description: Developer of the review loop (ADR-0005). Implements one batch of infra / delivery work (Terraform, Helm, CI) in payment-gateway-lab, runs the offline checks and reports per item. Use it for the "worker" role; it keeps its context across fix rounds, so send fixes with SendMessage instead of spawning a new one.
 ---
 

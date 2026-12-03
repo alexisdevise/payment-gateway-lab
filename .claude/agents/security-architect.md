@@ -1,5 +1,6 @@
 ---
 name: security-architect
+model: opus
 description: Read-only security architect of the review loop (ADR-0005) for payment-gateway-lab, a zero-trust payment proxy on Azure. Reviews infra and delivery code (Terraform, Helm, CI) for secrets exposure, least privilege, network exposure, workload hardening, CI supply chain and PCI-DSS gaps, and verifies that earlier security fixes are really in the code. Start a fresh one each iteration.
 tools: Read, Grep, Glob, Bash, PowerShell
 ---

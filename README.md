@@ -203,6 +203,26 @@ method, sanitized path, remote address and reason (`missing_api_key`, `invalid_a
 key. Browser preflights (profile `local` only) are answered by the dev CORS filter, which runs before the chains.
 Next: OAuth2 client credentials (roadmap phase 2, [ADR-0002](./docs/adr/0002-zero-trust-consumer-data.md)).
 
+**Rate limit per consumer** (`adapter.in.web.ratelimit`, `payment.rate-limit.*`): a hand-rolled token bucket per
+registered consumer id (`payment.consumers`: the map is built at startup, never keyed by anything the caller sends),
+lazy refill, no background thread. It runs in both consumer chains **after** authentication and authorization: a 401
+(no / unknown key) or a 403 (`wrong_channel`) consumes no token, so flooding with bad keys cannot starve a real
+consumer. Over the limit: `429` `rate_limited` ProblemDetail (`urn:payment-gateway:problem:rate_limited`) +
+`Retry-After` (whole seconds, always 1 with the 1 token per second minimum refill); the controller is not called and nothing is written to the
+database. WARN log: channel, consumer id, reason (never a key), throttled per consumer: the first refusal, then at most
+one line per 10 s with the number of suppressed ones. Defaults 100 requests burst, 50 per second per consumer,
+overridable per channel (`channels.merchant-bo.capacity` / `refill-per-second`), validated at startup. The PSP
+webhooks and the management port are **not** limited. The limit is **per replica** (in memory): with N replicas a
+consumer may send up to N x `capacity` at once, and N x `refill-per-second` sustained; a shared store (Redis) would give a
+global limit and is a later option. **What it does not do:** it caps the request volume (and so the PSP cost and load)
+of one consumer, it does **not** protect the shared PSP circuit breaker or bulkhead. With the defaults (burst 100,
+50/s) one consumer can still fill the breaker window (20 calls, 10 minimum) with PSP-side faults in one burst, or hold
+the 25 bulkhead slots with slow calls (read timeout 10 s) and starve the others
+([ADR-0004](./docs/adr/0004-psp-call-outside-transaction.md), cross-tenant blast radius). Backlog: a per-consumer
+concurrency cap on PSP calls below `bulkhead-max-concurrent-calls`, or a breaker / bulkhead per merchant account.
+Also, 401 / 403 floods are **not** limited by the app (they cost a SHA-256 and a log line, and must not consume a real
+consumer's tokens): a per-IP / global limit at the ingress (roadmap phase 6) is the required control for them.
+
 Behind the ingress (not deployed yet, roadmap phase 6), TLS ends at the ingress and the app sees plain HTTP:
 - **HSTS is set at the ingress**, not by the app. Spring Security only writes `Strict-Transport-Security` on requests
   it sees as secure, so the app sends none today.
@@ -231,6 +251,7 @@ Behind the ingress (not deployed yet, roadmap phase 6), TLS ends at the ingress 
 | `CircuitBreakerTest`, `BulkheadTest`, `ResilientPspAdapterTest`, `PspResiliencePropertiesTest`, `ProblemDetailsHandlerTest` | breaker state machine with a mutable clock (minimum calls, threshold over a sliding window, open wait, half-open success / failure, trial slots under 16 concurrent callers, late results of an earlier state ignored); bulkhead full / max wait / interrupt; decorator: open → PSP not called and `Unavailable("psp_circuit_open")`, declines, invalid payloads and 3xx / 4xx / pending answers (no `pspFault`) never open it nor use a half-open trial, 5xx / timeouts and exceptions (sneaky checked ones included) do, one breaker per PSP, lookups share it and never answer not found when open, full bulkhead → `psp_bulkhead_full` without opening, slots released on exception and handed back in half-open; meters as Prometheus scrapes them; transition counters from startup; Retry-After from the open wait in 10 s buckets |
 | `PspCircuitBreakerIntegrationTest` | real PostgreSQL + `mode=http`: 8 rejected requests (4xx) leave the circuit closed, then the stub answers 5xx until the circuit opens, then nothing reaches it (503 + Retry-After, payment `INITIATED`), after the wait a client retry closes it, and the reconciliation job authorizes the payment rejected while open with `<id>:authorize`, sent exactly once |
 | `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit), only `SandboxPspConnector` and `AcquirerBPspConnector` decrypt among the PSP adapters or use the plaintext `ConsumerPayload`, only `adapter.in.web` and `config` use Spring Security |
+| `TokenBucketTest`, `RateLimitPropertiesTest`, `RateLimitIntegrationTest` | token bucket with a mutable time source (burst, lazy refill capped at the capacity, no rounding loss on partial refills, `Retry-After` always 1 second, log throttle (first refusal, then once per 10 s with the suppressed count), time going backwards, extreme values without overflow, 64 threads never granted more than the capacity); properties validation at startup (empty channel entry: clear error) and kebab-case channel override binding, one bucket per consumer id; real PostgreSQL: 429 ProblemDetail + `Retry-After` on both chains after the burst, no payment row for a rejected request, another consumer unaffected, 401 / 403 consume no token, signed webhooks beyond the capacity and the management port not limited, WARN log without key, meter without consumer label |
 | `ApiSecurityDefaultProfileTest` | without profile `local`: HEAD / OPTIONS / GET / POST without key → 401 on both channels, no `Access-Control-Allow-Origin` on a preflight nor a 401, no CORS filter in any of the 6 chains |
 | `AcquirerBWebhookVerifierTest`, `AcquirerBWebhookPropertiesTest`, `PspEventServiceTest`, `PspWebhookControllerTest`, `PspWebhookAuthenticationFilterTest`, `PspWebhookConfigurationTest` | webhook signature (current / previous secret, wrong secret, tampered body or timestamp, stale both ways, missing, malformed headers, constant-time comparison checked with ArchUnit), strict event parsing never echoing values; use case: every pending type applied, duplicates, unknown reference / payment, PSP / account / key / amount mismatches ignored, late events ignored, contradictions → CONFLICT without change, one retry on a lost optimistic lock then 503 + Retry-After; a missing / malformed / stale signature header refused before the body is read; startup refused when the connector is off or a webhook secret equals the signing secret |
 | `PspWebhookIntegrationTest` | real PostgreSQL + acquirer_b stub: `received` authorization / capture / refund resolved by a signed webhook, redelivery processed once, late event after reconciliation ignored and a contradicting one counted as conflict, cross-account / cross-PSP events ignored, webhook racing the reconciliation replay applied once, 401 / 404 / 413 (declared and chunked) / 415 / 400, logs without secret or signature |
@@ -258,6 +279,7 @@ reference or a PSP reason code.
 | `payment_reconciliation_manual_review_payments` (gauge, last run only: capped by the batch size, each payment reported once per `manual-review-backoff`) | | `ReconciliationScheduler` |
 | `payment_reconciliation_stale_payments` (gauge, backlog) | | `ReconciliationScheduler` (count of every unresolved payment past `max-age`, deferred ones included) |
 | `payment_reconciliation_last_success_seconds` (gauge, epoch s) | | `ReconciliationScheduler` |
+| `payment_api_rate_limit_requests_total` | `channel` (ecommerce, merchant_bo), `outcome` (allowed, limited) | `RateLimitFilter` (authenticated consumer requests; `limited` = 429, per replica; no consumer label) |
 | `payment_psp_webhook_events_total` | `psp`, `outcome` (applied, ignored, duplicate, conflict, malformed, retry_later) | `PspWebhookMetrics` (webhook controller) |
 | `payment_psp_webhook_rejections_total` | `psp`, `reason` (missing_signature, invalid_signature, stale_timestamp, too_large, unsupported_media_type) | `PspWebhookMetrics` (webhook filter; unknown PSP codes not counted) |
 | `http_server_requests_seconds` (histogram) | Spring MVC defaults (401 / 403 rejected by the security chains: `uri="UNKNOWN"`; deny-by-default 404: `uri="NOT_FOUND"`) | Spring Boot |
@@ -267,7 +289,7 @@ absent / scrape failing, reconciliation gauge absent, PSP unknown-outcome ratio,
 full, PSP p95, undecryptable payloads,
 decline ratio, lookup not-found ratio, job stalled, manual review, stale backlog, job errors, expired operations
 (refunds critical), webhook conflicts (critical), webhook signature failures, unprocessable webhooks, API 5xx,
-401 / 403 bursts). Dashboard: [`files/payment-dashboard.json`](./deploy/helm/payment-app/files/payment-dashboard.json).
+401 / 403 bursts, 429 rate limiting). Dashboard: [`files/payment-dashboard.json`](./deploy/helm/payment-app/files/payment-dashboard.json).
 Both are deployed by the chart as a `PrometheusRule` and a Grafana sidecar ConfigMap, with a `PodMonitor`
 (`monitoring.*`, off by default: they need the Prometheus Operator CRDs).
 
@@ -325,8 +347,12 @@ small batch, in order. Revised 2026-11-29: Java first, each item lists what it n
 - [ ] OAuth2 client credentials (JWT resource server): Entra ID app roles `payments.authorize` / `payments.manage`,
   merchant from a claim, local issuer in tests, API keys only in profile `local`. Needs: Spring Security. Replaces
   the mTLS option (mTLS is ingress / mesh configuration rather than Java).
-- [ ] Rate limiting per consumer (token bucket, 429 + `Retry-After` ProblemDetail). Needs: Spring Security. Also
-  caps how hard one consumer can push a shared PSP circuit breaker (ADR-0004, cross-tenant blast radius).
+- [x] Rate limiting per consumer: hand-rolled token bucket per registered consumer, after authentication on both
+  consumer chains, 429 `rate_limited` + `Retry-After` ProblemDetail, metric + alert + dashboard panel. Per replica
+  (in memory): N replicas allow up to N x the limit; a shared store (Redis) is a later option. It caps request volume
+  per consumer, not breaker tripping or bulkhead monopolisation (ADR-0004).
+- [ ] Per-consumer concurrency cap on PSP calls (below `bulkhead-max-concurrent-calls`), or breaker / bulkhead per
+  merchant account: what actually bounds a consumer's share of the shared PSP breaker and bulkhead (ADR-0004).
 
 ### Phase 3 — Domain and test depth (Java)
 - [ ] Property-based tests (jqwik) on `PaymentTransaction`: any sequence keeps `refunded ≤ captured ≤ amount` and

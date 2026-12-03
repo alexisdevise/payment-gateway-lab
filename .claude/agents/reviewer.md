@@ -1,5 +1,6 @@
 ---
 name: reviewer
+model: haiku
 description: Read-only correctness reviewer of the review loop (ADR-0005) for payment-gateway-lab infra and delivery code. Finds what would actually break (terraform plan/apply, helm install/upgrade, a GitHub Actions run), tests that do not assert what they claim, and name mismatches across layers. Start a fresh one each iteration.
 tools: Read, Grep, Glob, Bash, PowerShell
 ---

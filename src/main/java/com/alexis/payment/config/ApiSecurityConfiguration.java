@@ -1,13 +1,18 @@
 package com.alexis.payment.config;
 
+import com.alexis.payment.adapter.in.web.ratelimit.ConsumerRateLimiter;
+import com.alexis.payment.adapter.in.web.ratelimit.RateLimitFilter;
+import com.alexis.payment.adapter.in.web.ratelimit.RateLimitProperties;
 import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationConverter;
 import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationProvider;
 import com.alexis.payment.adapter.in.web.security.ApiSecurityProblemHandler;
 import com.alexis.payment.adapter.in.web.security.ConsumerChannel;
+import com.alexis.payment.adapter.in.web.security.ConsumerProperties;
 import com.alexis.payment.adapter.in.web.webhook.PspWebhookAuthenticationFilter;
 import com.alexis.payment.adapter.in.web.webhook.PspWebhookAuthenticationToken;
 import com.alexis.payment.adapter.in.web.webhook.PspWebhookMetrics;
 import com.alexis.payment.adapter.in.web.webhook.PspWebhooks;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.DispatcherType;
 import org.springframework.boot.actuate.autoconfigure.web.server.ManagementPortType;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
@@ -27,6 +32,7 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.AccessDeniedHandler;
+import org.springframework.security.web.access.intercept.AuthorizationFilter;
 import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
 import org.springframework.security.web.authentication.AuthenticationEntryPointFailureHandler;
 import org.springframework.security.web.authentication.AuthenticationFilter;
@@ -38,7 +44,9 @@ import tools.jackson.databind.json.JsonMapper;
  * Spring Security, one {@link SecurityFilterChain} per consumer channel (roadmap phase 2, ADR-0002), checked in order:
  * <ol>
  *   <li>{@code /api/v1/checkout/**}: {@code X-Api-Key} authentication, requires {@code ROLE_ECOMMERCE};</li>
- *   <li>{@code /api/v1/merchant/**}: {@code X-Api-Key} authentication, requires {@code ROLE_MERCHANT_BO};</li>
+ *   <li>{@code /api/v1/merchant/**}: {@code X-Api-Key} authentication, requires {@code ROLE_MERCHANT_BO}. Both
+ *       consumer chains then rate limit the authenticated consumer ({@link RateLimitFilter}, after the authorization
+ *       filter: a 401 or a 403 consumes no token), 429 + {@code Retry-After} over the limit;</li>
  *   <li>{@code /api/v1/psp/{pspCode}/webhooks} (docs/adr/0008): no API key (an {@code X-Api-Key} is ignored), the PSP
  *       signs the body ({@link PspWebhookAuthenticationFilter}): 404 for a PSP without enabled webhooks, 401 for a
  *       missing / invalid / stale signature, 413 / 415 before any signature work; POST only, requires
@@ -94,18 +102,29 @@ class ApiSecurityConfiguration {
         return new ApiSecurityProblemHandler(jsonMapper);
     }
 
+    /**
+     * One bucket per registered consumer (static configuration), per replica. {@code System::nanoTime}: monotonic,
+     * unaffected by clock adjustments.
+     */
+    @Bean
+    ConsumerRateLimiter consumerRateLimiter(ConsumerProperties consumers, RateLimitProperties limits) {
+        return new ConsumerRateLimiter(consumers, limits, System::nanoTime);
+    }
+
     @Bean
     @Order(1)
     SecurityFilterChain ecommerceChain(HttpSecurity http, ApiKeyAuthenticationProvider provider,
-                                       ApiSecurityProblemHandler problems) throws Exception {
-        return channelChain(http, ConsumerChannel.ECOMMERCE, provider, problems);
+                                       ApiSecurityProblemHandler problems, RateLimitProperties limits,
+                                       ConsumerRateLimiter limiter, MeterRegistry meters) throws Exception {
+        return channelChain(http, ConsumerChannel.ECOMMERCE, provider, problems, limits, limiter, meters);
     }
 
     @Bean
     @Order(2)
     SecurityFilterChain merchantBackOfficeChain(HttpSecurity http, ApiKeyAuthenticationProvider provider,
-                                                ApiSecurityProblemHandler problems) throws Exception {
-        return channelChain(http, ConsumerChannel.MERCHANT_BO, provider, problems);
+                                                ApiSecurityProblemHandler problems, RateLimitProperties limits,
+                                                ConsumerRateLimiter limiter, MeterRegistry meters) throws Exception {
+        return channelChain(http, ConsumerChannel.MERCHANT_BO, provider, problems, limits, limiter, meters);
     }
 
     /**
@@ -166,9 +185,15 @@ class ApiSecurityConfiguration {
 
     private static SecurityFilterChain channelChain(HttpSecurity http, ConsumerChannel channel,
                                                     ApiKeyAuthenticationProvider provider,
-                                                    ApiSecurityProblemHandler problems) throws Exception {
+                                                    ApiSecurityProblemHandler problems, RateLimitProperties limits,
+                                                    ConsumerRateLimiter limiter, MeterRegistry meters)
+            throws Exception {
         apiDefaults(http.securityMatcher(channel.pathPattern()), provider, problems)
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().hasRole(channel.role()));
+        if (limits.enabled()) {
+            // After the authorization filter: only an authenticated consumer on its own channel consumes a token.
+            http.addFilterAfter(new RateLimitFilter(limiter, problems, meters), AuthorizationFilter.class);
+        }
         return http.build();
     }
 

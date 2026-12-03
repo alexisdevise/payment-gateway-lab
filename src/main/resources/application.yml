@@ -51,6 +51,22 @@ payment:
   crypto:
     keys: {}
   consumers: []
+  # Rate limit per consumer (RateLimitProperties, validated at startup; RateLimitFilter): one token bucket per registered
+  # consumer id, on both API chains, after authentication (a 401 / 403 consumes no token). Over the limit: 429
+  # rate_limited + Retry-After (whole seconds), nothing reaches the controller. PER REPLICA, in memory: with N replicas
+  # the effective limit of a consumer is up to N x capacity (a shared store is a later option). Not on the PSP webhooks
+  # nor on the management port. It caps request volume (PSP cost / load) per consumer; it does NOT stop one consumer
+  # from tripping the shared PSP breaker or filling the bulkhead (a per-consumer concurrency cap is backlog, ADR-0004).
+  # 401 / 403 floods are not limited here: the ingress must limit per IP.
+  rate-limit:
+    enabled: true
+    capacity: 100          # burst: requests a consumer may send at once
+    refill-per-second: 50  # sustained rate: tokens added per second
+    # Optional override per channel (both values required), e.g. a slower back-office:
+    # channels:
+    #   merchant-bo:
+    #     capacity: 20
+    #     refill-per-second: 10
   # Sandbox PSP transport (SandboxPspProperties, validated at startup).
   psp:
     sandbox:

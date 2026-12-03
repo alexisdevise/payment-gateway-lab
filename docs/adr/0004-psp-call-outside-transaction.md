@@ -213,6 +213,19 @@ carried. The PSP executes the operation at most once, whichever attempt reaches 
   `bulkhead_full` of `payment_psp_requests_seconds` (left out of the latency and unknown-outcome ratio queries).
   Alerts `PaymentPspCircuitOpen` (critical, 3 min) and `PaymentPspBulkheadFull` (warning).
 
+### Rate limit per consumer (2026-12-03)
+
+A token bucket per registered consumer on both API chains (`payment.rate-limit.*`, 429 `rate_limited` +
+`Retry-After`, after authentication: a 401 / 403 consumes nothing) caps the request volume, hence the PSP cost and
+load, of one consumer. It does **not** close the cross-tenant risk above: with the defaults (burst 100, 50/s) one
+consumer can still fill the breaker window (20 calls, 10 minimum, 50 %) with PSP-side faults in one burst, or hold the
+25 bulkhead slots with slow calls (read timeout 10 s), starving the others. Nor does it isolate consumers once the
+breaker is open. The limit is per replica and in memory (effective limit N x configured; a shared store such as Redis
+would make it global, later). 401 / 403 floods are not limited in the app: the ingress (phase 6) must do it per IP.
+
+Next steps: a per-consumer concurrency cap on PSP calls below `bulkhead-max-concurrent-calls`, or a circuit breaker /
+bulkhead per merchant account, is what bounds one consumer's share of the shared breaker (roadmap, phase 2).
+
 ## Rejected
 - `SELECT ... FOR UPDATE` across the PSP call: simplest correctness, worst scalability.
 - Outbox + async worker for PSP calls: right answer for capture/refund at scale, but the checkout flow needs a
