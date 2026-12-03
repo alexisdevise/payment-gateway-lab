@@ -29,6 +29,10 @@ Card data (PAN/CVV) must never reach us at all (PCI-DSS scope reduction).
      everything else 404. Same RFC 7807 bodies (401 `unauthenticated`, 403 `wrong_channel`) and WARN logs without
      the key. Controllers read the principal with `@AuthenticationPrincipal`; ArchUnit keeps Spring Security out
      of the domain, the application and the outbound adapters. Details: README, section Security.
+   - *Update 2026-12-03 (roadmap phase 2, item 3):* API keys are now accepted in profile `local` only; everywhere else
+     consumers authenticate with OAuth2 client credentials (Entra ID app roles `payments.authorize` /
+     `payments.manage`, JWT bearer). The merchant still comes from the configuration entry of the token's client
+     (`azp`), not from a claim. See [ADR-0009](./0009-oauth2-client-credentials.md).
 
 ## Consequences
 - + A dump of `payment_db` reveals amounts, statuses and PSP references, but no PII and no card data.
@@ -39,10 +43,8 @@ Card data (PAN/CVV) must never reach us at all (PCI-DSS scope reduction).
 
 ## Next steps (not done yet)
 Order and dependencies: README roadmap (revised 2026-11-29).
-- Replace API keys by OAuth2 client credentials (Entra ID app roles) through Spring Security; API keys only in
-  profile `local`. mTLS is left to the ingress / mesh. The filter chains are in place: the channel chains get a JWT
-  resource server (app role -> channel authority, merchant from a claim) next to, then instead of, the API key
-  filter; the authorization rules and the `ConsumerPrincipal` seen by the controllers stay the same.
+- ~~Replace API keys by OAuth2 client credentials~~ done in the application, see ADR-0009 (the Entra ID app
+  registrations and the Helm / Terraform wiring are infrastructure backlog items).
 - Retention, step 1: purge `encrypted_payload` once the payment is terminal + N days (no KMS needed).
 - Envelope encryption with a KMS (Vault Transit / cloud KMS): per-payment data keys, consumer encrypts with the
   payment API **public** key (HPKE / RSA-OAEP + AES-GCM) so consumers cannot decrypt each other's data. The app

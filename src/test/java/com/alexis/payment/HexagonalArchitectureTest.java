@@ -31,13 +31,24 @@ class HexagonalArchitectureTest {
 
     /**
      * Authentication is an inbound web concern: the domain, the application and the outbound adapters receive a
-     * {@code MerchantId}, never a Spring Security type (a future OAuth2 client-credentials switch stays in the web
-     * adapter and its configuration).
+     * {@code MerchantId}, never a Spring Security type (the OAuth2 client-credentials JWT validation, docs/adr/0009,
+     * stays in the web adapter and its configuration).
      */
     @ArchTest
     static final ArchRule only_the_web_adapter_and_config_use_spring_security = noClasses()
             .that().resideOutsideOfPackages("..adapter.in.web..", "..config..")
             .should().dependOnClassesThat().resideInAPackage("org.springframework.security..");
+
+    /**
+     * Same for the OAuth2 resource server (JWT, bearer tokens) and the JOSE library behind it: no domain,
+     * application or outbound adapter class parses a token or sees a claim. Redundant with the rule above on purpose
+     * (it would still hold if that one were ever narrowed to some Spring Security packages).
+     */
+    @ArchTest
+    static final ArchRule only_the_web_adapter_and_config_use_oauth2_and_jose = noClasses()
+            .that().resideOutsideOfPackages("..adapter.in.web..", "..config..")
+            .should().dependOnClassesThat().resideInAnyPackage("org.springframework.security.oauth2..",
+                    "com.nimbusds..");
 
     @ArchTest
     static final ArchRule only_psp_adapters_use_the_payload_cipher = noClasses()

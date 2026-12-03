@@ -56,19 +56,25 @@ secrets:
       # AES key ring: one entry per key id (payload_key_id). Rotation: add the new key and keep the old one as long
       # as payloads encrypted with it exist.
       payment.crypto.keys.dev-2026-11: PAYMENT-CRYPTO-KEY-dev-2026-11
-      API_KEY_SHA256_CHECKOUT_WEB: API-KEY-SHA256-CHECKOUT-WEB
-      API_KEY_SHA256_MERCHANT_BACKOFFICE: API-KEY-SHA256-MERCHANT-BACKOFFICE
+      # No API key hashes: profile azure only accepts OAuth2 access tokens (ADR-0009). The API-KEY-SHA256-* Key Vault
+      # secrets are no longer read; deleting them (Terraform / out of band) is a later item.
 
-# Consumers of this environment (not secret); apiKeyFile = file holding the SHA-256 of their key.
+# OAuth2 token validation (public values; outputs / app registrations, Terraform item to come, ADR-0009).
+jwt:
+  issuer: https://login.microsoftonline.com/<tenant_id>/v2.0
+  audience: <payment_api_client_id> # client id (GUID) of the API app registration, not api://...
+  jwkSetUri: https://login.microsoftonline.com/<tenant_id>/discovery/v2.0/keys
+
+# Consumers of this environment (not secret); clientId = Entra ID app registration of the consumer application.
 consumers:
   - id: checkout-web
     channel: ECOMMERCE
     merchantId: merchant-demo
-    apiKeyFile: API_KEY_SHA256_CHECKOUT_WEB
+    clientId: <checkout_web_client_id>
   - id: merchant-backoffice
     channel: MERCHANT_BO
     merchantId: merchant-demo
-    apiKeyFile: API_KEY_SHA256_MERCHANT_BACKOFFICE
+    clientId: <merchant_backoffice_client_id>
 
 migrations:
   job:

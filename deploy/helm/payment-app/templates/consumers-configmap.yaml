@@ -1,6 +1,9 @@
 {{- if .Values.consumers }}
-# Consumer registry (not secret). The SHA-256 of each API key stays a secret: only a ${<file>} placeholder here,
-# resolved by Spring from the files in /run/secrets/payment (configtree).
+# Consumer registry (not secret). Profile azure (docs/adr/0009): each consumer is an OAuth2 client (clientId = the Entra
+# ID app registration whose token has azp = clientId), no API key; plus the JWT validation settings (issuer, audience,
+# keys URL: public values). Other profiles: the SHA-256 of an API key stays a secret, only a ${<file>} placeholder
+# here, resolved by Spring from the files in /run/secrets/payment (configtree).
+{{- $azure := has "azure" (splitList "," (.Values.config.springProfilesActive | default "" | nospace)) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -11,15 +14,32 @@ metadata:
 data:
   consumers.yml: |
     payment:
+      {{- if or $azure .Values.jwt.issuer }}
+      security:
+        jwt:
+          issuer: {{ required "jwt.issuer is required (Entra ID v2: https://login.microsoftonline.com/<tenant>/v2.0)" .Values.jwt.issuer | quote }}
+          audience: {{ required "jwt.audience is required (client id of the payment API app registration)" .Values.jwt.audience | quote }}
+          jwk-set-uri: {{ required "jwt.jwkSetUri is required (https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys)" .Values.jwt.jwkSetUri | quote }}
+      {{- end }}
       consumers:
         {{- range .Values.consumers }}
-        {{- $file := required "consumers[].apiKeyFile is required" .apiKeyFile }}
-        {{- if not (regexMatch "^API_KEY_SHA256_[A-Z0-9_]+$" $file) }}
-        {{- fail (printf "consumers[].apiKeyFile %q: expected API_KEY_SHA256_<NAME> (a secret file name, never a value)" $file) }}
-        {{- end }}
         - id: {{ required "consumers[].id is required" .id | quote }}
           channel: {{ required "consumers[].channel is required" .channel | quote }}
           merchant-id: {{ required "consumers[].merchantId is required" .merchantId | quote }}
+          {{- if $azure }}
+          {{- if .apiKeyFile }}
+          {{- fail (printf "consumers[%s].apiKeyFile: API keys are not accepted by profile azure (ADR-0009): use clientId" .id) }}
+          {{- end }}
+          client-id: {{ required "consumers[].clientId is required with profile azure (Entra ID app registration)" .clientId | quote }}
+          {{- else }}
+          {{- $file := required "consumers[].apiKeyFile is required" .apiKeyFile }}
+          {{- if not (regexMatch "^API_KEY_SHA256_[A-Z0-9_]+$" $file) }}
+          {{- fail (printf "consumers[].apiKeyFile %q: expected API_KEY_SHA256_<NAME> (a secret file name, never a value)" $file) }}
+          {{- end }}
           api-key-sha256: ${ {{- $file -}} }
+          {{- if .clientId }}
+          client-id: {{ .clientId | quote }}
+          {{- end }}
+          {{- end }}
         {{- end }}
 {{- end }}

@@ -34,6 +34,10 @@ env:
     --set postgres.entra.principalName=id-payment-prod-frc-app
     --set secrets.externalSecrets.vaultUrl=https://kv-payment-prod-frc.vault.azure.net/
     --set consumers[0].merchantId=merchant-prod --set consumers[1].merchantId=merchant-prod
+    --set consumers[0].clientId=00000000-0000-0000-0000-0000000000c1 --set consumers[1].clientId=00000000-0000-0000-0000-0000000000c2
+    --set jwt.issuer=https://login.microsoftonline.com/00000000-0000-0000-0000-000000000002/v2.0
+    --set jwt.audience=00000000-0000-0000-0000-0000000000a1
+    --set jwt.jwkSetUri=https://login.microsoftonline.com/00000000-0000-0000-0000-000000000002/discovery/v2.0/keys
     --set postgres.tls.caConfigMap=postgres-ca
     --set networkPolicy.egress.fqdn.fqdns[0]=api.psp-prod.payment-lab.dev
   KUBECONFORM_VERSION: v0.6.7
@@ -134,6 +138,12 @@ jobs:
           refuse "placeholders with requireDigest (non-strict)" "unset values" "${dev[@]}" --set image.requireDigest=true --set image.digest=$DUMMY_DIGEST
           # Passwordless Postgres (postgres.auth=entra) and separate app / External Secrets identities.
           refuse "prod with Postgres password auth" "postgres.auth must be entra" "${prod[@]}" $PROD_SET --set postgres.auth=password
+          # OAuth2 consumers (docs/adr/0009): profile azure takes client ids and JWT settings, never API keys.
+          refuse "azure consumer with an API key file" "API keys are not accepted by profile azure" "${dev[@]}" --set consumers[0].apiKeyFile=API_KEY_SHA256_CHECKOUT_WEB
+          refuse "azure consumer without a client id" "consumers[].clientId is required" "${dev[@]}" --set consumers[0].clientId=
+          refuse "azure without jwt issuer" "jwt.issuer is required" "${dev[@]}" --set jwt.issuer=
+          refuse "azure without jwt audience" "jwt.audience is required" "${dev[@]}" --set jwt.audience=
+          refuse "azure without jwt keys URL" "jwt.jwkSetUri is required" "${dev[@]}" --set jwt.jwkSetUri=
           refuse "unknown Postgres auth mode" 'postgres.auth: "token" rejected' "${dev[@]}" --set postgres.auth=token
           refuse "entra without app Workload Identity" "postgres.auth=entra requires serviceAccount.workloadIdentity" "${dev[@]}" --set serviceAccount.workloadIdentity.enabled=false
           refuse "entra without app client id" "postgres.auth=entra requires serviceAccount.workloadIdentity" "${dev[@]}" --set serviceAccount.workloadIdentity.clientId=

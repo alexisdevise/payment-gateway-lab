@@ -1,6 +1,7 @@
 package com.alexis.payment.config;
 
 import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationProvider;
+import com.alexis.payment.adapter.in.web.security.ConsumerClientRegistry;
 import com.alexis.payment.adapter.in.web.security.ConsumerProperties;
 import com.alexis.payment.adapter.out.crypto.AesGcmPayloadCipher;
 import com.alexis.payment.adapter.out.psp.MeteredPspAdapter;
@@ -30,6 +31,9 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+import org.springframework.context.annotation.Profile;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Clock;
@@ -42,6 +46,13 @@ import java.util.List;
  */
 @Configuration
 class PaymentConfiguration {
+
+    /** Profile of the dev conveniences: demo data, CORS, API keys (never in AKS). */
+    static final String LOCAL_PROFILE = "local";
+
+    PaymentConfiguration(Environment environment) {
+        LocalProfileGuard.requireSafe(environment);
+    }
 
     @Bean
     Clock clock() {
@@ -148,12 +159,24 @@ class PaymentConfiguration {
     }
 
     /**
-     * The {@code X-Api-Key} check of the security filter chains (ApiSecurityConfiguration). Declared here, in every
-     * mode (also without a web server), so that a missing consumer list fails the startup. Being an
-     * AuthenticationProvider bean, it also makes Boot's UserDetailsServiceAutoConfiguration back off: no default user,
-     * no generated password.
+     * OAuth2 client id -> consumer (docs/adr/0009), in every mode and profile so that a missing or inconsistent consumer
+     * list fails the startup even without a web server: outside {@code local} every consumer needs a client id and none
+     * may carry an API key hash.
      */
     @Bean
+    ConsumerClientRegistry consumerClientRegistry(ConsumerProperties consumers, Environment environment) {
+        return ConsumerClientRegistry.of(consumers, environment.acceptsProfiles(Profiles.of(LOCAL_PROFILE)));
+    }
+
+    /**
+     * The {@code X-Api-Key} check of the security filter chains (ApiSecurityConfiguration), profile {@code local}
+     * only: outside it API keys are not accepted (OAuth2 client credentials, docs/adr/0009) and the bean does not
+     * exist. Declared here, so that a missing consumer list fails the local startup in every mode (also without a web
+     * server). Being an AuthenticationProvider bean, it also makes Boot's UserDetailsServiceAutoConfiguration back
+     * off: no default user, no generated password (outside local the JwtDecoder bean of ApiSecurityConfiguration does).
+     */
+    @Bean
+    @Profile(LOCAL_PROFILE)
     ApiKeyAuthenticationProvider apiKeyAuthenticationProvider(ConsumerProperties consumers) {
         return new ApiKeyAuthenticationProvider(consumers);
     }

@@ -9,10 +9,15 @@
 #                                                 only: with Entra ID auth DB_USER comes from the chart ConfigMap and
 #                                                 there is no DB_PASSWORD, see spring.datasource below)
 #   payment.crypto.keys.<keyId>                -> payment.crypto.keys[<keyId>]  (one file per key: rotation = add a file)
-#   API_KEY_SHA256_<CONSUMER>                  -> ${API_KEY_SHA256_<CONSUMER>} of the consumers file below
-# Consumers (id, channel, merchant: not secret) are rendered by the chart from its values into
-# /etc/payment/config/consumers.yml, imported by the chart (SPRING_CONFIG_IMPORT).
-# Missing keys or consumers make the app fail at startup (AesGcmPayloadCipher, ApiKeyAuthenticationProvider).
+# API keys are NOT accepted in this profile (docs/adr/0009): consumers authenticate with OAuth2 client credentials
+# (Entra ID access tokens, JWT bearer). No secret is involved: a consumer is a client-id, and the tokens are verified
+# with the public signing keys of the issuer.
+# Consumers (id, channel, merchant, client-id: none is secret) are rendered by the chart from its values into
+# /etc/payment/config/consumers.yml, imported by the chart (SPRING_CONFIG_IMPORT); payment.security.jwt.issuer /
+# audience / jwk-set-uri (not secret either, see application.yml) come from the chart too.
+# Missing keys, consumers or JWT settings, an api-key-sha256 or a consumer without client-id make the app fail at
+# startup (AesGcmPayloadCipher, ApiSecurityConfiguration). The chart renders exactly this (consumers.yml with client-id
+# and payment.security.jwt.*, no API key file) and refuses an apiKeyFile with this profile.
 spring:
   flyway:
     locations: classpath:db/migration,classpath:db/callback   # callback: afterMigrate.sql

@@ -27,6 +27,8 @@ metadata:
     app.kubernetes.io/part-of: payment-gateway-lab
 data:
   SPRING_PROFILES_ACTIVE: "local"
+  # kind is a laptop: profile local (demo data, API keys) is refused on Kubernetes unless this says it is on purpose.
+  PAYMENT_ALLOW_LOCAL_ON_K8S: "true"
   # "postgres" = the headless Service below; resolves straight to the postgres-0 pod IP.
   DB_URL: "jdbc:postgresql://postgres:5432/payment_db"
 ---

@@ -38,7 +38,8 @@ spec:
           rules:
             dns:
               {{- include "payment-app.dnsRulesBlock" (dict "root" . "psp" true) | nindent 14 }}
-    {{- $entra := eq .Values.postgres.auth "entra" }}
+    {{- /* Entra ID host: the Postgres token (entra mode) and the JWT signing keys (jwt.issuer, same host in Azure) */}}
+    {{- $entra := or (eq .Values.postgres.auth "entra") .Values.jwt.issuer }}
     {{- if or $fqdn.fqdns $fqdn.patterns $entra }}
     # PSPs: HTTPS only, to the IPs resolved for these exact names (matchName) and for the explicitly allowed
     # patterns (matchPattern, separate list checked by the guards).

@@ -24,6 +24,7 @@ payment:
       # keyId -> base64(256-bit key), shared with the consumer apps that encrypt payloads
       dev-2026-11: ${PAYMENT_CRYPTO_KEY_DEV}   # no default: the app fails at startup if it is not provided
   # Who the consumers are (id, channel, merchant) is plain config; their API key hashes are secrets from the env.
+  # API keys exist in this profile only (docs/adr/0009); a client-id plus payment.security.jwt.* (application.yml) adds JWT bearer tokens.
   consumers:
     - id: checkout-web
       channel: ECOMMERCE

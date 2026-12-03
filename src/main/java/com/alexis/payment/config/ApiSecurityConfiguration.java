@@ -7,20 +7,27 @@ import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationConverter;
 import com.alexis.payment.adapter.in.web.security.ApiKeyAuthenticationProvider;
 import com.alexis.payment.adapter.in.web.security.ApiSecurityProblemHandler;
 import com.alexis.payment.adapter.in.web.security.ConsumerChannel;
+import com.alexis.payment.adapter.in.web.security.ConsumerClientRegistry;
+import com.alexis.payment.adapter.in.web.security.ConsumerJwtDecoders;
 import com.alexis.payment.adapter.in.web.security.ConsumerProperties;
+import com.alexis.payment.adapter.in.web.security.JwtConsumerAuthenticationProvider;
+import com.alexis.payment.adapter.in.web.security.JwtProperties;
 import com.alexis.payment.adapter.in.web.webhook.PspWebhookAuthenticationFilter;
 import com.alexis.payment.adapter.in.web.webhook.PspWebhookAuthenticationToken;
 import com.alexis.payment.adapter.in.web.webhook.PspWebhookMetrics;
 import com.alexis.payment.adapter.in.web.webhook.PspWebhooks;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.DispatcherType;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.actuate.autoconfigure.web.server.ManagementPortType;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.security.autoconfigure.actuate.web.servlet.EndpointRequest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.ProviderManager;
@@ -29,6 +36,8 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.access.AccessDeniedHandler;
@@ -40,11 +49,13 @@ import org.springframework.security.web.context.NullSecurityContextRepository;
 import org.springframework.security.web.savedrequest.NullRequestCache;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.time.Clock;
+
 /**
  * Spring Security, one {@link SecurityFilterChain} per consumer channel (roadmap phase 2, ADR-0002), checked in order:
  * <ol>
- *   <li>{@code /api/v1/checkout/**}: {@code X-Api-Key} authentication, requires {@code ROLE_ECOMMERCE};</li>
- *   <li>{@code /api/v1/merchant/**}: {@code X-Api-Key} authentication, requires {@code ROLE_MERCHANT_BO}. Both
+ *   <li>{@code /api/v1/checkout/**}: authentication, requires {@code ROLE_ECOMMERCE};</li>
+ *   <li>{@code /api/v1/merchant/**}: authentication, requires {@code ROLE_MERCHANT_BO}. Both
  *       consumer chains then rate limit the authenticated consumer ({@link RateLimitFilter}, after the authorization
  *       filter: a 401 or a 403 consumes no token), 429 + {@code Retry-After} over the limit;</li>
  *   <li>{@code /api/v1/psp/{pspCode}/webhooks} (docs/adr/0008): no API key (an {@code X-Api-Key} is ignored), the PSP
@@ -62,7 +73,12 @@ import tools.jackson.databind.json.JsonMapper;
  *       outside {@code /api/**} stays unreachable until it gets a chain; error dispatches are let through so that an
  *       error raised behind a chain above still gets its body).</li>
  * </ol>
- * Every chain is STATELESS: no session, no {@code JSESSIONID}, no saved request, no security context stored between
+ * Authentication of the consumer chains (docs/adr/0009): an OAuth2 JWT bearer token (client credentials, Entra ID;
+ * {@link JwtConsumerAuthenticationProvider}) and, only in profile {@code local}, the {@code X-Api-Key} header. Outside
+ * {@code local} the API key filter is not registered at all (an {@code X-Api-Key} is just an unauthenticated request),
+ * the JWT settings are mandatory and API key hashes in the consumers are refused: the startup fails.
+ *
+ * <p>Every chain is STATELESS: no session, no {@code JSESSIONID}, no saved request, no security context stored between
  * requests ({@link NullSecurityContextRepository}); no form login, no HTTP basic, no logout. The default security
  * headers (nosniff, frame DENY, no-store, HSTS on HTTPS) are kept on every chain.
  *
@@ -98,8 +114,50 @@ class ApiSecurityConfiguration {
 
     /** Also the firewall's {@code RequestRejectedHandler} (picked up as a bean by {@code WebSecurity}). */
     @Bean
-    ApiSecurityProblemHandler apiSecurityProblemHandler(JsonMapper jsonMapper) {
-        return new ApiSecurityProblemHandler(jsonMapper);
+    ApiSecurityProblemHandler apiSecurityProblemHandler(JsonMapper jsonMapper, ConsumerAuthentication authentication) {
+        return new ApiSecurityProblemHandler(jsonMapper, authentication.apiKeys() != null,
+                authentication.jwt() != null);
+    }
+
+    /**
+     * Verifies the bearer tokens, see {@link ConsumerJwtDecoders}. It only fetches
+     * the signing keys at the first token (cached, refreshed on an unknown key id): no network at startup. A bean, so
+     * that Boot's UserDetailsServiceAutoConfiguration backs off outside profile {@code local} too (no default user,
+     * no generated password; in {@code local} the API key provider does it).
+     */
+    @Bean
+    @ConditionalOnProperty(prefix = "payment.security.jwt", name = "jwk-set-uri")
+    JwtDecoder consumerJwtDecoder(JwtProperties jwt, Clock clock) {
+        return ConsumerJwtDecoders.create(jwt, clock);
+    }
+
+    /** The authentication methods of the consumer chains, checked at startup (see the class javadoc). */
+    @Bean
+    ConsumerAuthentication consumerAuthentication(Environment environment, ConsumerClientRegistry clients,
+                                                  JwtProperties jwt, ObjectProvider<ApiKeyAuthenticationProvider> apiKeys,
+                                                  ObjectProvider<JwtDecoder> decoder) {
+        boolean local = environment.acceptsProfiles(Profiles.of(PaymentConfiguration.LOCAL_PROFILE));
+        ApiKeyAuthenticationProvider apiKeyProvider = apiKeys.getIfAvailable();
+        if (!jwt.enabled()) {
+            if (!local) {
+                throw new IllegalStateException("payment.security.jwt.issuer, audience and jwk-set-uri are required "
+                        + "outside profile local (API keys are not accepted there)");
+            }
+            if (!clients.isEmpty()) {
+                throw new IllegalStateException("payment.consumers[].client-id is set but payment.security.jwt.* "
+                        + "is not configured");
+            }
+            return new ConsumerAuthentication(apiKeyProvider, null);
+        }
+        if (clients.isEmpty()) {
+            throw new IllegalStateException("payment.security.jwt.* is configured but no consumer has a client-id");
+        }
+        return new ConsumerAuthentication(apiKeyProvider,
+                new JwtConsumerAuthenticationProvider(decoder.getObject(), clients));
+    }
+
+    /** What may authenticate a consumer on this instance; {@code null} = not accepted. */
+    record ConsumerAuthentication(ApiKeyAuthenticationProvider apiKeys, JwtConsumerAuthenticationProvider jwt) {
     }
 
     /**
@@ -113,18 +171,18 @@ class ApiSecurityConfiguration {
 
     @Bean
     @Order(1)
-    SecurityFilterChain ecommerceChain(HttpSecurity http, ApiKeyAuthenticationProvider provider,
+    SecurityFilterChain ecommerceChain(HttpSecurity http, ConsumerAuthentication authentication,
                                        ApiSecurityProblemHandler problems, RateLimitProperties limits,
                                        ConsumerRateLimiter limiter, MeterRegistry meters) throws Exception {
-        return channelChain(http, ConsumerChannel.ECOMMERCE, provider, problems, limits, limiter, meters);
+        return channelChain(http, ConsumerChannel.ECOMMERCE, authentication, problems, limits, limiter, meters);
     }
 
     @Bean
     @Order(2)
-    SecurityFilterChain merchantBackOfficeChain(HttpSecurity http, ApiKeyAuthenticationProvider provider,
+    SecurityFilterChain merchantBackOfficeChain(HttpSecurity http, ConsumerAuthentication authentication,
                                                 ApiSecurityProblemHandler problems, RateLimitProperties limits,
                                                 ConsumerRateLimiter limiter, MeterRegistry meters) throws Exception {
-        return channelChain(http, ConsumerChannel.MERCHANT_BO, provider, problems, limits, limiter, meters);
+        return channelChain(http, ConsumerChannel.MERCHANT_BO, authentication, problems, limits, limiter, meters);
     }
 
     /**
@@ -151,9 +209,9 @@ class ApiSecurityConfiguration {
     /** {@code /api/**} outside both channels: no consumer may call it, a valid key gets 403 rather than 404. */
     @Bean
     @Order(4)
-    SecurityFilterChain otherApiChain(HttpSecurity http, ApiKeyAuthenticationProvider provider,
+    SecurityFilterChain otherApiChain(HttpSecurity http, ConsumerAuthentication authentication,
                                       ApiSecurityProblemHandler problems) throws Exception {
-        apiDefaults(http.securityMatcher("/api/**"), provider, problems)
+        apiDefaults(http.securityMatcher("/api/**"), authentication, problems)
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().denyAll());
         return http.build();
     }
@@ -184,11 +242,11 @@ class ApiSecurityConfiguration {
     }
 
     private static SecurityFilterChain channelChain(HttpSecurity http, ConsumerChannel channel,
-                                                    ApiKeyAuthenticationProvider provider,
+                                                    ConsumerAuthentication authentication,
                                                     ApiSecurityProblemHandler problems, RateLimitProperties limits,
                                                     ConsumerRateLimiter limiter, MeterRegistry meters)
             throws Exception {
-        apiDefaults(http.securityMatcher(channel.pathPattern()), provider, problems)
+        apiDefaults(http.securityMatcher(channel.pathPattern()), authentication, problems)
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().hasRole(channel.role()));
         if (limits.enabled()) {
             // After the authorization filter: only an authenticated consumer on its own channel consumes a token.
@@ -198,22 +256,34 @@ class ApiSecurityConfiguration {
     }
 
     /**
-     * API chains: {@code X-Api-Key} authentication on every request. CSRF protection is disabled because it defends
-     * ambient browser credentials (session cookie, HTTP basic) and these chains have none: the key is an explicit
-     * header a cross-site page cannot make a browser send, and no session exists.
+     * API chains: bearer token authentication, then (profile {@code local} only) {@code X-Api-Key} authentication, on
+     * every request. CSRF protection is disabled because it defends ambient browser credentials (session cookie, HTTP
+     * basic) and these chains have none: the token / key is an explicit header a cross-site page cannot make a browser
+     * send, and no session exists. The bearer filter reads {@code Authorization: Bearer} only (no form or query
+     * parameter).
      */
-    private static HttpSecurity apiDefaults(HttpSecurity http, ApiKeyAuthenticationProvider provider,
+    private static HttpSecurity apiDefaults(HttpSecurity http, ConsumerAuthentication authentication,
                                             ApiSecurityProblemHandler problems) throws Exception {
-        AuthenticationManager authenticationManager = new ProviderManager(provider);
-        AuthenticationFilter apiKeyFilter = new AuthenticationFilter(authenticationManager,
-                new ApiKeyAuthenticationConverter());
-        // Default success handler = saved-request redirect: here, just go on down the chain.
-        apiKeyFilter.setSuccessHandler((request, response, authentication) -> { });
-        apiKeyFilter.setFailureHandler(new AuthenticationEntryPointFailureHandler(problems));
-        apiKeyFilter.setSecurityContextRepository(new NullSecurityContextRepository());
-        return statelessDefaults(http, problems, problems)
-                .csrf(AbstractHttpConfigurer::disable)
-                .addFilterBefore(apiKeyFilter, AnonymousAuthenticationFilter.class);
+        statelessDefaults(http, problems, problems).csrf(AbstractHttpConfigurer::disable);
+        if (authentication.jwt() != null) {
+            BearerTokenAuthenticationFilter bearerFilter = new BearerTokenAuthenticationFilter(
+                    new ProviderManager(authentication.jwt()));
+            bearerFilter.setAuthenticationEntryPoint(problems);
+            bearerFilter.setAuthenticationFailureHandler(new AuthenticationEntryPointFailureHandler(problems));
+            bearerFilter.setSecurityContextRepository(new NullSecurityContextRepository());
+            http.addFilterBefore(bearerFilter, AnonymousAuthenticationFilter.class);
+        }
+        if (authentication.apiKeys() != null) {
+            AuthenticationManager authenticationManager = new ProviderManager(authentication.apiKeys());
+            AuthenticationFilter apiKeyFilter = new AuthenticationFilter(authenticationManager,
+                    new ApiKeyAuthenticationConverter());
+            // Default success handler = saved-request redirect: here, just go on down the chain.
+            apiKeyFilter.setSuccessHandler((request, response, authenticated) -> { });
+            apiKeyFilter.setFailureHandler(new AuthenticationEntryPointFailureHandler(problems));
+            apiKeyFilter.setSecurityContextRepository(new NullSecurityContextRepository());
+            http.addFilterBefore(apiKeyFilter, AnonymousAuthenticationFilter.class);
+        }
+        return http;
     }
 
     private static HttpSecurity statelessDefaults(HttpSecurity http, AuthenticationEntryPoint entryPoint,

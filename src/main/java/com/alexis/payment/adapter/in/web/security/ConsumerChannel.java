@@ -7,14 +7,24 @@ package com.alexis.payment.adapter.in.web.security;
  */
 public enum ConsumerChannel {
     /** Checkout front/back: may only authorize and read payments. */
-    ECOMMERCE("/api/v1/checkout/**"),
+    ECOMMERCE("/api/v1/checkout/**", "payments.authorize"),
     /** Merchant back-office: may only capture, void, refund and read payments. */
-    MERCHANT_BO("/api/v1/merchant/**");
+    MERCHANT_BO("/api/v1/merchant/**", "payments.manage");
 
     private final String pathPattern;
+    private final String appRole;
 
-    ConsumerChannel(String pathPattern) {
+    ConsumerChannel(String pathPattern, String appRole) {
         this.pathPattern = pathPattern;
+        this.appRole = appRole;
+    }
+
+    /**
+     * Entra ID app role (value of the {@code roles} claim of a client-credentials token) that a consumer of this
+     * channel must hold: {@code payments.authorize} for ECOMMERCE, {@code payments.manage} for MERCHANT_BO.
+     */
+    public String appRole() {
+        return appRole;
     }
 
     /** URL space of the channel (Spring {@code PathPattern} syntax), the {@code securityMatcher} of its chain. */

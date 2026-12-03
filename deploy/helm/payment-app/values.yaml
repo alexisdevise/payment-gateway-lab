@@ -119,9 +119,20 @@ migrations:
         memory: 768Mi
 
 # Consumers (id, channel, merchant: not secret), rendered to /etc/payment/config/consumers.yml (ConfigMap).
-# apiKeyFile = name of the secret file holding the SHA-256 of their API key.
+# Profile azure (ADR-0009): clientId = OAuth2 client (Entra ID app registration) whose access token (azp) authenticates
+# as this consumer; apiKeyFile is REFUSED there. Other profiles: apiKeyFile = name of the secret file holding the
+# SHA-256 of their API key (clientId optional).
 # Empty = declared by the Spring profile (local: application-local.yml).
 consumers: []
+
+# Validation of the consumers' access tokens (payment.security.jwt.*, public values, same file as the consumers).
+# Required with profile azure. Entra ID v2: issuer https://login.microsoftonline.com/<tenant_id>/v2.0, audience = CLIENT ID
+# (GUID) of the payment API app registration (never api://...), jwkSetUri .../<tenant_id>/discovery/v2.0/keys.
+# Its host (login.microsoftonline.com) is added to the app egress rules (DNS + 443) when issuer is set.
+jwt:
+  issuer: ""
+  audience: ""
+  jwkSetUri: ""
 
 # Actuator (health, prometheus) on its own port, never on 8080 (the exposed API).
 management:

@@ -25,7 +25,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * The security chains without the {@code local} profile (as in AKS): no dev CORS filter, so a browser gets no
  * {@code Access-Control-Allow-Origin} even on a preflight or a 401, and the chains add no CORS handling of their own;
- * HEAD and OPTIONS without a key are 401 like any other method.
+ * HEAD and OPTIONS without a token are 401 like any other method, with a {@code Bearer} challenge only (no API key
+ * scheme: an {@code X-Api-Key} is not accepted outside {@code local}, see {@code OAuth2ClientCredentialsIntegrationTest}).
  */
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
@@ -33,11 +34,15 @@ import static org.assertj.core.api.Assertions.assertThat;
         "payment.consumers[0].id=checkout-web",
         "payment.consumers[0].channel=ECOMMERCE",
         "payment.consumers[0].merchant-id=merchant-demo",
-        "payment.consumers[0].api-key-sha256=180571dc3b0a005f768df736f1f36be396b48b5827f9caf4bc8352f4efdec9c6",
+        "payment.consumers[0].client-id=11111111-aaaa-4aaa-8aaa-111111111111",
         "payment.consumers[1].id=merchant-backoffice",
         "payment.consumers[1].channel=MERCHANT_BO",
         "payment.consumers[1].merchant-id=merchant-demo",
-        "payment.consumers[1].api-key-sha256=f42484cc93a1f4e1fff048dbb7d6b1f0a8884901c4cd369a3d4a4123dc3c5799",
+        "payment.consumers[1].client-id=22222222-bbbb-4bbb-8bbb-222222222222",
+        // Never reached: no request here carries a token, so the keys are not fetched.
+        "payment.security.jwt.issuer=https://login.test.example/t/v2.0",
+        "payment.security.jwt.audience=5a5a5a5a-0000-4000-8000-000000000002",
+        "payment.security.jwt.jwk-set-uri=http://127.0.0.1:9/keys",
         "payment.reconciliation.enabled=false"})
 class ApiSecurityDefaultProfileTest {
 
@@ -54,13 +59,13 @@ class ApiSecurityDefaultProfileTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"HEAD", "OPTIONS", "GET", "POST"})
-    void every_method_without_a_key_is_401_on_both_channels(String method) throws Exception {
+    void every_method_without_a_token_is_401_on_both_channels(String method) throws Exception {
         for (String path : new String[]{"/api/v1/checkout/payments", "/api/v1/merchant/payments/" + UUID.randomUUID()}) {
             HttpResponse<String> response = send(HttpRequest.newBuilder(uri(path))
                     .method(method, HttpRequest.BodyPublishers.noBody()));
 
             assertThat(response.statusCode()).as(method + " " + path).isEqualTo(401);
-            assertThat(response.headers().firstValue("WWW-Authenticate")).isPresent();
+            assertThat(response.headers().allValues("WWW-Authenticate")).containsExactly("Bearer realm=\"payment-gateway\"");
         }
     }
 

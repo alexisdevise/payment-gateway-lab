@@ -28,7 +28,8 @@ running on **Kubernetes**: `kind` locally, AKS on Azure (Helm chart + Terraform)
 - **No card data.** Only PSP tokens. Anything that looks like a PAN is rejected at the API boundary.
 - **The payment API owns PSP contracts and routing.** Consumers never choose or talk to a PSP.
 - **Two channels, isolated.** `ECOMMERCE` can only authorize/read; `MERCHANT_BO` can only capture/void/refund/read.
-  The merchant scope comes from the API key, never from the body; other merchants' payments answer 404.
+  The merchant scope comes from the consumer's registration (API key in `local`, OAuth2 client in AKS), never from the body
+  nor from a claim; other merchants' payments answer 404.
   Enforced by Spring Security, one filter chain per channel, see [Security](#security).
 - **Idempotency enforced by PostgreSQL** (`UNIQUE (merchant_id, idempotency_key)` + request fingerprint), and
   propagated to the PSP so a retry after a timeout never double-charges. → [ADR-0003](./docs/adr/0003-idempotency-strategy.md)
@@ -50,7 +51,7 @@ com.alexis.payment
 ├── domain          model, ports (in/out), exceptions — zero framework imports (checked by ArchUnit)
 ├── application     PaymentService, ReconciliationService, PspEventService (webhooks): framework-free
 ├── adapter
-│   ├── in/web      REST controllers per channel, RFC 7807 errors; security/: API-key AuthenticationProvider;
+│   ├── in/web      REST controllers per channel, RFC 7807 errors; security/: JWT bearer + API-key (`local`) AuthenticationProviders;
 │   │               webhook/: signed PSP webhooks (one verifier per PSP)
 │   ├── psp         what inbound and outbound PSP adapters share (secret file rules, acquirer_b codes)
 │   └── out
@@ -62,7 +63,7 @@ com.alexis.payment
 
 ## Run it locally
 
-Local secrets (DB password, AES payload key, SHA-256 of the consumer API keys) live in a git-ignored `.env`.
+Local secrets (DB password, AES payload key, SHA-256 of the consumer API keys: **profile `local` only**) live in a git-ignored `.env`.
 Create it once from the template:
 
 ```bash
@@ -187,21 +188,59 @@ default user), default security headers kept (`nosniff`, `X-Frame-Options: DENY`
 
 | Chain | Matches | Rule |
 |---|---|---|
-| ECOMMERCE | `/api/v1/checkout/**` | `X-Api-Key` → `ROLE_ECOMMERCE` required |
-| MERCHANT_BO | `/api/v1/merchant/**` | `X-Api-Key` → `ROLE_MERCHANT_BO` required |
+| ECOMMERCE | `/api/v1/checkout/**` | `Authorization: Bearer` JWT with app role `payments.authorize` (profile `local`: or `X-Api-Key`) → `ROLE_ECOMMERCE` required |
+| MERCHANT_BO | `/api/v1/merchant/**` | `Authorization: Bearer` JWT with app role `payments.manage` (profile `local`: or `X-Api-Key`) → `ROLE_MERCHANT_BO` required |
 | PSP webhooks | `/api/v1/psp/{pspCode}/webhooks` | no API key: HMAC signature of the raw body (404 for a PSP without enabled webhooks, 413 / 415 before the signature, 401 missing / invalid / stale), `ROLE_PSP_WEBHOOK`, POST only ([ADR-0008](./docs/adr/0008-psp-webhooks.md)) |
-| other API | `/api/**` | denied: 401 without a valid key, 403 `wrong_channel` with one |
+| other API | `/api/**` | denied: 401 without valid credentials, 403 `wrong_channel` with them |
 | management | actuator, **management port 8081 only** | `health`, `info`, `prometheus`, `metrics` open (kubelet probes, Prometheus; the port is not in the Service and the NetworkPolicy limits who reaches it); any other actuator path 404. The app refuses to start, and the chart to render, if that port is not distinct from the API port |
 | default | everything else, both ports | 404 `not_found` (deny by default) |
 
-`ApiKeyAuthenticationProvider` hashes the presented key (SHA-256) and compares it in constant time with every hash of
-`payment.consumers` (only hashes are configured). The authenticated principal is a `ConsumerPrincipal` (consumer,
-channel, merchant) that the controllers read with `@AuthenticationPrincipal`: the merchant never comes from the
-request. Errors are RFC 7807: 401 `unauthenticated` (+ `WWW-Authenticate: ApiKey ...`), 403 `wrong_channel`, 400
+**OAuth2 client credentials** ([ADR-0009](./docs/adr/0009-oauth2-client-credentials.md)): the consumers are Entra ID
+app registrations that call the API with a JWT access token from the client credentials flow.
+`JwtConsumerAuthenticationProvider` checks, in this order: header `alg` = RS256 (`none`, HS256 forged with the public key, RS384...
+refused), signature against the issuer's keys (`jwk-set-uri`, no OIDC discovery: the application starts without
+network; keys cached 1 h, refetch for an unknown `kid` rate limited to one per 30 s, last good set served for 6 h
+during an outage, explicit timeouts and size limit), exact `iss`, `payment.security.jwt.audience` in `aud` (the API
+registration's client id, a GUID: v2 tokens never carry `api://...`, which fails the startup), `exp` required,
+`exp` / `nbf` with `clock-skew` (default 60 s), no `scp` claim and `oid` = `sub` when present (a delegated user token is
+not a consumer).
+The token's `azp` (v2; `appid` for a v1 token without `azp`) must be the `client-id` of a `payment.consumers` entry:
+**the principal, merchant included, is that entry** (never a claim: tests send a `merchant_id` claim and it is
+ignored); unknown client → 401. The `roles` claim must hold the channel's app role (`payments.authorize` for
+ECOMMERCE, `payments.manage` for MERCHANT_BO), else 403 `wrong_channel` (log reason `missing_role`). Then the
+`ConsumerPrincipal`, the controllers, the BOLA checks and the rate limiter are exactly those of an API key consumer.
+
+```yaml
+# Entra ID v2 (login.microsoftonline.com is in the egress list, ADR-0006); no Helm / Terraform wiring yet
+payment:
+  security.jwt:
+    issuer: https://login.microsoftonline.com/<tenant-id>/v2.0
+    audience: <payment-api-client-id>   # GUID: v2 tokens carry the client id in aud; an api:// value fails the startup
+    jwk-set-uri: https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys   # https (http: localhost only)
+    clock-skew: 60s
+  consumers:
+    - {id: checkout-web, channel: ECOMMERCE, merchant-id: merchant-demo, client-id: <checkout app registration>}
+```
+
+**API keys exist in profile `local` only**, and `local` itself is refused together with `azure`, and inside a
+Kubernetes pod unless `payment.allow-local-on-k8s=true` (set by `deploy/k8s/k8s-local.yml` for kind). There `ApiKeyAuthenticationProvider` hashes the presented `X-Api-Key`
+(SHA-256) and compares it in constant time with every `api-key-sha256` of `payment.consumers`; JWT is optional there
+(all of `payment.security.jwt.*`, and at least one `client-id`, or none). **Everywhere else** the API key filter is not
+registered (an `X-Api-Key` header is an unauthenticated request: 401), and the application **refuses to start** if the
+`payment.security.jwt.*` settings are missing, a consumer has no `client-id`, or a consumer still has an
+`api-key-sha256` (fail fast rather than ignore a leftover hash). The Helm chart renders the `azure` configuration
+accordingly (`consumers[].clientId`, `jwt.*`, no API key file).
+
+The authenticated principal is a `ConsumerPrincipal` (consumer, channel, merchant) that the controllers read with
+`@AuthenticationPrincipal`: the merchant never comes from the request. Errors are RFC 7807: 401 `unauthenticated` (+
+`WWW-Authenticate: Bearer realm=..., error="invalid_token"` outside `local`, an `ApiKey` challenge next to it in
+`local`; never the token), 403 `wrong_channel` (+ `Bearer error="insufficient_scope"` for a token), 400
 `invalid_request` for URLs refused by the firewall (`;`, encoded `/`...). Each 401 / 403 is logged at WARN with
-method, sanitized path, remote address and reason (`missing_api_key`, `invalid_api_key`, `wrong_channel`), never the
-key. Browser preflights (profile `local` only) are answered by the dev CORS filter, which runs before the chains.
-Next: OAuth2 client credentials (roadmap phase 2, [ADR-0002](./docs/adr/0002-zero-trust-consumer-data.md)).
+method, sanitized path, remote address and a bounded reason (`missing_api_key`, `invalid_api_key`, `wrong_channel`,
+`missing_credentials`, `api_key_not_accepted`, `expired`, `wrong_issuer`, `wrong_audience`, `unsupported_alg`,
+`invalid_token`, `unknown_client`, `missing_role`...), never the key nor the token nor a claim (the client id of a
+signature-verified token with an unknown client is the only exception). Browser preflights (profile `local` only) are
+answered by the dev CORS filter, which runs before the chains.
 
 **Rate limit per consumer** (`adapter.in.web.ratelimit`, `payment.rate-limit.*`): a hand-rolled token bucket per
 registered consumer id (`payment.consumers`: the map is built at startup, never keyed by anything the caller sends),
@@ -252,9 +291,16 @@ Behind the ingress (not deployed yet, roadmap phase 6), TLS ends at the ingress 
 | `PspCircuitBreakerIntegrationTest` | real PostgreSQL + `mode=http`: 8 rejected requests (4xx) leave the circuit closed, then the stub answers 5xx until the circuit opens, then nothing reaches it (503 + Retry-After, payment `INITIATED`), after the wait a client retry closes it, and the reconciliation job authorizes the payment rejected while open with `<id>:authorize`, sent exactly once |
 | `HexagonalArchitectureTest` | CLAUDE.md rules as code (ArchUnit), only `SandboxPspConnector` and `AcquirerBPspConnector` decrypt among the PSP adapters or use the plaintext `ConsumerPayload`, only `adapter.in.web` and `config` use Spring Security |
 | `TokenBucketTest`, `RateLimitPropertiesTest`, `RateLimitIntegrationTest` | token bucket with a mutable time source (burst, lazy refill capped at the capacity, no rounding loss on partial refills, `Retry-After` always 1 second, log throttle (first refusal, then once per 10 s with the suppressed count), time going backwards, extreme values without overflow, 64 threads never granted more than the capacity); properties validation at startup (empty channel entry: clear error) and kebab-case channel override binding, one bucket per consumer id; real PostgreSQL: 429 ProblemDetail + `Retry-After` on both chains after the burst, no payment row for a rejected request, another consumer unaffected, 401 / 403 consume no token, signed webhooks beyond the capacity and the management port not limited, WARN log without key, meter without consumer label |
-| `ApiSecurityDefaultProfileTest` | without profile `local`: HEAD / OPTIONS / GET / POST without key → 401 on both channels, no `Access-Control-Allow-Origin` on a preflight nor a 401, no CORS filter in any of the 6 chains |
+| `ApiSecurityDefaultProfileTest` | without profile `local`: HEAD / OPTIONS / GET / POST without token → 401 (`Bearer` challenge only) on both channels, no `Access-Control-Allow-Origin` on a preflight nor a 401, no CORS filter in any of the 6 chains |
 | `AcquirerBWebhookVerifierTest`, `AcquirerBWebhookPropertiesTest`, `PspEventServiceTest`, `PspWebhookControllerTest`, `PspWebhookAuthenticationFilterTest`, `PspWebhookConfigurationTest` | webhook signature (current / previous secret, wrong secret, tampered body or timestamp, stale both ways, missing, malformed headers, constant-time comparison checked with ArchUnit), strict event parsing never echoing values; use case: every pending type applied, duplicates, unknown reference / payment, PSP / account / key / amount mismatches ignored, late events ignored, contradictions → CONFLICT without change, one retry on a lost optimistic lock then 503 + Retry-After; a missing / malformed / stale signature header refused before the body is read; startup refused when the connector is off or a webhook secret equals the signing secret |
 | `PspWebhookIntegrationTest` | real PostgreSQL + acquirer_b stub: `received` authorization / capture / refund resolved by a signed webhook, redelivery processed once, late event after reconciliation ignored and a contradicting one counted as conflict, cross-account / cross-PSP events ignored, webhook racing the reconciliation replay applied once, 401 / 404 / 413 (declared and chunked) / 415 / 400, logs without secret or signature |
+| `JwtPropertiesTest`, `ConsumerClientRegistryTest`, `ConsumerJwtValidatorTest`, `ApiSecurityProblemHandlerTest` | `payment.security.jwt.*` (all or nothing, https except localhost, skew 0..5 min); client-id → consumer mapping (unique, exact, hashes refused and a client-id required outside `local`); claims (exact issuer, `aud` contains, `exp` required, skew on `exp` / `nbf` at the boundary, `scp` refused, bounded error codes); 401 challenges per accepted method |
+| `JwtConsumerAuthenticationProviderTest` | real RSA signatures against a JWKS served by a JDK `HttpServer` (`LocalJwtIssuer`): valid token → configured consumer + channel authority; merchant claims ignored; `azp` over `appid`; unknown client; app role missing / of the other channel / wrong shape → no authority; `none`, HS256 with the public key, RS384, foreign key, unknown key id, tampered payload, garbage refused; reasons without token or claim in the exception; unreachable key set refused and logged once (cause class only); 50 tokens with random key ids = at most one key set fetch; keys endpoint down after the cache TTL: valid tokens still accepted; `oid` ≠ `sub` refused; building the decoder makes no call |
+| `OAuth2ClientCredentialsIntegrationTest` | real PostgreSQL, no `local` profile: every endpoint × no token / expired / wrong issuer / wrong audience / `alg: none` / HS256 forged with the public key / foreign key / unknown client / delegated user token (`scp`) / missing role / other channel's role / other channel / other merchant / owner → 401 (`Bearer error="invalid_token"`) / 403 `wrong_channel` (`insufficient_scope`) / 404 / 2xx, refused calls change nothing; `X-Api-Key` refused outside `local` (no provider bean, no API key filter, no default user), ignored next to a valid token; merchant claim ignored; skew 60 s; header only (query parameter, other scheme, two tokens); key set fetched once; WARN logs with reasons and never a token segment or claim |
+| `LocalProfileGuardTest` | `local` + `azure` refused; `local` with `KUBERNETES_SERVICE_HOST` refused unless `payment.allow-local-on-k8s=true`; usual setups start |
+| `OAuth2RateLimitIntegrationTest` | 429 + `Retry-After` for a token consumer over its bucket, 401 / 403 spend no token, another consumer unaffected |
+| `ConsumerAuthenticationStartupTest` | outside `local`: JWT settings required, API key hash or missing client-id → startup failure (also through a real `SpringApplication`); in `local` API keys alone or with JWT (an entry with a client-id and no hash is JWT only), JWT and client ids go together |
+| `AzureProfileStartupTest` | profile `azure` as the chart renders it: config tree + consumers file bound; the WEB application refuses to start without the JWT settings and starts with a client-id and complete JWT settings (no API key provider) |
 | `ManagementPortStartupTest` | the app refuses to start when the actuator is not on its own port (unset, same as `server.port`, 8080 by default, disabled); accepts a separate or random port |
 | `ApiKeyAuthenticationProviderTest` | registered key → its consumer and only its channel role, no credential kept; unknown / empty / padded key → bad credentials without the key in the message; a presented key never in `toString` and cannot be flipped to authenticated; startup fails on no consumer, a hash shared by two entries (one id may hold two keys for a rotation), a hash that is not 32 bytes of hex, a missing id / channel / merchant, never with the hash in the message |
 | `ApiSecurityIntegrationTest` | real PostgreSQL: every endpoint (authorize, checkout GET, capture, void, refund, merchant GET) × no key / invalid key / other channel / other merchant / owner → 401 + `WWW-Authenticate` / 401 / 403 `wrong_channel` / 404 `payment_not_found` (authorize: a new payment, never another merchant's replay) / 2xx, refused calls change nothing; `/api/**` outside both channels refused; webhook path: no API key accepted, a valid webhook signature opens no consumer endpoint, 404 for PSPs without webhooks; anything else 404; `/error` and upper-case `/API/...` → 404; `;`, `%2F`, `%2e%2e`, `%5C`, `//` → 400 (firewall ProblemDetail, or Tomcat); an error dispatch behind an API chain keeps its status (500, not 404); 404s tagged `uri="NOT_FOUND"`; open actuator endpoints without key on the management port only, other actuator paths 404; no generated password, no `UserDetailsService`, no `Set-Cookie`, security headers present; WARN logs with reason, never the key; local CORS preflight and CORS headers on a 401 |
@@ -344,9 +390,13 @@ small batch, in order. Revised 2026-11-29: Java first, each item lists what it n
 ### Phase 2 — Channel security (Java)
 - [x] Spring Security: API keys as an `AuthenticationProvider`, one `SecurityFilterChain` per channel, same
   ProblemDetails; BOLA test parameterized over every endpoint and both channels (`ApiSecurityIntegrationTest`).
-- [ ] OAuth2 client credentials (JWT resource server): Entra ID app roles `payments.authorize` / `payments.manage`,
-  merchant from a claim, local issuer in tests, API keys only in profile `local`. Needs: Spring Security. Replaces
-  the mTLS option (mTLS is ingress / mesh configuration rather than Java).
+- [x] OAuth2 client credentials (JWT resource server): Entra ID app roles `payments.authorize` / `payments.manage`,
+  consumer (and merchant) from the token's `azp` through the `client-id` of its configuration entry (not from a free
+  claim, [ADR-0009](./docs/adr/0009-oauth2-client-credentials.md)), local issuer in tests, API keys only in profile
+  `local` (the startup fails outside it if hashes are configured). Replaces the mTLS option (ingress / mesh). The Helm
+  chart renders `consumers[].clientId` and `jwt.*` (placeholders in `values-azure-*.yaml`). 🔁 Still to do,
+  infrastructure: Terraform for the Entra ID app registrations (API + one per consumer, app roles, assignment required,
+  federated credentials), and deleting the `API-KEY-SHA256-*` Key Vault secrets.
 - [x] Rate limiting per consumer: hand-rolled token bucket per registered consumer, after authentication on both
   consumer chains, 429 `rate_limited` + `Retry-After` ProblemDetail, metric + alert + dashboard panel. Per replica
   (in memory): N replicas allow up to N x the limit; a shared store (Redis) is a later option. It caps request volume

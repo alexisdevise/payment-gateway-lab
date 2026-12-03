@@ -19,14 +19,16 @@ import java.util.Set;
 
 /**
  * Minimal service-to-service authentication: {@code X-Api-Key} -> consumer -> channel role + merchant scope.
- * Deliberately simple for a lab (see ADR-0002 for the mTLS / OAuth2 client-credentials target).
+ * Deliberately simple for a lab, and profile {@code local} only: everywhere else consumers authenticate with OAuth2
+ * client credentials ({@link JwtConsumerAuthenticationProvider}, docs/adr/0009) and this bean does not exist.
  *
  * <p>Only the SHA-256 of each key is configured ({@link ConsumerProperties}); the presented key is hashed and compared
  * to every registered hash in constant time, without early exit, so neither the match position nor a common prefix
  * leaks through timing. A failure is a {@link BadCredentialsException} whose message never contains the key.
  *
  * <p>The registry is checked at startup (fails the boot): at least one consumer, each with an id, a channel, a
- * merchant and a 32-byte hash, and no hash shared by two entries.
+ * merchant and either a 32-byte hash or an OAuth2 {@code client-id} (an entry with only a client id is skipped here:
+ * it uses the bearer token chain), and no hash shared by two entries.
  *
  * <p>Registered as a bean: that alone makes Boot's {@code UserDetailsServiceAutoConfiguration} back off (no in-memory
  * user, no generated password in the log), see {@code ApiSecurityIntegrationTest}.
@@ -48,6 +50,9 @@ public class ApiKeyAuthenticationProvider implements AuthenticationProvider {
         for (int i = 0; i < properties.consumers().size(); i++) {
             ConsumerProperties.Consumer c = properties.consumers().get(i);
             RegisteredConsumer consumer = validated(i, c);
+            if (consumer == null) {
+                continue;   // an OAuth2 client without API key (JWT only): nothing to register here
+            }
             // One key = one consumer: a shared hash would authenticate as whichever entry comes last. The same id
             // may appear twice (old + new key during a rotation), the same key may not.
             if (!hashes.add(HexFormat.of().formatHex(consumer.keyHash()))) {
@@ -77,6 +82,9 @@ public class ApiKeyAuthenticationProvider implements AuthenticationProvider {
         }
         if (c.merchantId() == null || c.merchantId().isBlank()) {
             throw new IllegalStateException(entry + ": merchant-id is required");
+        }
+        if ((c.apiKeySha256() == null || c.apiKeySha256().isBlank()) && c.clientId() != null) {
+            return null;   // authenticates with its OAuth2 client only (ConsumerClientRegistry)
         }
         byte[] hash;
         try {

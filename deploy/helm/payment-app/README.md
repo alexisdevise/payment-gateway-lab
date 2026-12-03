@@ -8,7 +8,7 @@ ConfigMap, NetworkPolicy and, on Azure, `SecretStore` + `ExternalSecret` (Key Va
   `/run/secrets/payment` (mode `0440`, `fsGroup` 10001) and read by Spring
   (`SPRING_CONFIG_IMPORT=optional:configtree:/run/secrets/payment/`, file name = property name).
   `secrets.files` renames the keys of the local Secret (`POSTGRES_USER` → `DB_USER`...); on Azure, the keys produced
-  by the ExternalSecret already are the file names (`payment.crypto.keys.<keyId>`, `API_KEY_SHA256_*`) and the app
+  by the ExternalSecret already are the file names (`payment.crypto.keys.<keyId>`) and the app
   has no Postgres password any more (`postgres.auth: entra`, see below).
   Mode `0440`, not `0400`: the files belong to root and the app (uid 10001) reads them through the group.
 - **Actuator on port 8081** (`management.port`): probes on that port, Service limited to 8080 (port 8081 optional
@@ -23,8 +23,13 @@ ConfigMap, NetworkPolicy and, on Azure, `SecretStore` + `ExternalSecret` (Key Va
   kube-prometheus-stack `grafana.sidecar.dashboards.searchNamespace`), label `monitoring.grafanaDashboard.label`
   (only `grafana_dashboard`-like keys accepted; `monitoring.grafanaDashboard.namespace` was removed and is refused). `monitoring.labels` adds labels such as `release: kube-prometheus-stack` for the
   operator's selectors. Metrics are described in the root README (Observability).
-- **Consumers** (`consumers`, not secret) rendered to `/etc/payment/config/consumers.yml`; the SHA-256 of each
-  consumer's API key stays a secret file (`apiKeyFile`). Empty = declared by the Spring profile (`local`).
+- **Consumers** (`consumers`, not secret) rendered to `/etc/payment/config/consumers.yml`. Profile `azure`
+  ([ADR-0009](../../../docs/adr/0009-oauth2-client-credentials.md)): each consumer is an OAuth2 client (`clientId` =
+  Entra ID app registration), API keys are refused (`apiKeyFile` fails the render), and the token validation settings
+  `jwt.issuer` / `jwt.audience` (client id of the API app registration, not `api://`) / `jwt.jwkSetUri` are required and
+  rendered in the same file; `login.microsoftonline.com` is allowed in the egress rules for the key set. Other profiles:
+  the SHA-256 of each API key stays a secret file (`apiKeyFile`). Empty = declared by the Spring profile (`local`).
+  The Entra app registrations (Terraform) and deleting the old `API-KEY-SHA256-*` Key Vault secrets are a later item.
 - **Verified Postgres TLS** (`postgres.tls.caConfigMap`): the `root.crt` ConfigMap is mounted under
   `/etc/postgres-ca` and the JDBC URL switches to `sslmode=verify-full&sslrootcert=...` (any existing `sslmode` /
   `sslrootcert`, such as the `?sslmode=require` of the Terraform output, is removed: verify-full wins).
@@ -216,7 +221,8 @@ The `local` profile also applies the `db/seed` repeatable migration (demo PSP co
   replayed), and rejects `DB_PASSWORD` / `DB_USER` in `secrets.externalSecrets.data` or `secrets.files`.
   `secrets.externalSecrets.enabled` requires `secrets.externalSecrets.workloadIdentity.clientId`, different from the
   app's, and a `serviceAccountName` that is neither the app's nor the migrations'.
-- `consumers[].apiKeyFile` must look like `API_KEY_SHA256_<NAME>` (a file name, never a value).
+- `consumers[].apiKeyFile` must look like `API_KEY_SHA256_<NAME>` (a file name, never a value) and is refused with
+  profile `azure`, where `consumers[].clientId` and `jwt.*` are required.
 - `networkPolicy.egress.fqdn`: `fqdns` and `extraDnsNames` only accept exact lower-case names (no wildcard);
   `patterns` only accepts `*.<domain>.<tld>` (`*`, `*.com`, `api.*.com`, `**.x.com` rejected); `clusterDnsNames`
   only names under `.cluster.local` or `*.<ns>.svc.cluster.local`. In every environment: no name or pattern

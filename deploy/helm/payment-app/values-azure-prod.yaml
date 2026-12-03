@@ -37,16 +37,22 @@ secrets:
       payment.crypto.keys.dev-2026-11: null
       payment.crypto.keys.prod-2026-11: PAYMENT-CRYPTO-KEY-prod-2026-11
 
+# OAuth2 token validation (public values, ADR-0009): the prod tenant and API app registration.
+jwt:
+  issuer: https://login.microsoftonline.com/<tenant_id>/v2.0
+  audience: <payment_api_client_id> # client id (GUID), not api://...
+  jwkSetUri: https://login.microsoftonline.com/<tenant_id>/discovery/v2.0/keys
+
 # Prod consumers: replace with the real ones (same fields as in values-azure-dev.yaml).
 consumers:
   - id: checkout-web
     channel: ECOMMERCE
     merchantId: <merchant_id>
-    apiKeyFile: API_KEY_SHA256_CHECKOUT_WEB
+    clientId: <checkout_web_client_id>
   - id: merchant-backoffice
     channel: MERCHANT_BO
     merchantId: <merchant_id>
-    apiKeyFile: API_KEY_SHA256_MERCHANT_BACKOFFICE
+    clientId: <merchant_backoffice_client_id>
 
 autoscaling:
   minReplicas: 3

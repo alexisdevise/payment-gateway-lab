@@ -12,6 +12,7 @@ import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.core.OAuth2AuthenticationException;
 import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.security.web.firewall.RequestRejectedException;
@@ -24,9 +25,14 @@ import java.net.URI;
 /**
  * RFC 7807 answers of the security filter chains, same bodies as the controllers' errors:
  * <ul>
- *   <li>401 {@code unauthenticated} + {@code WWW-Authenticate: ApiKey ...} (entry point): no key or an unknown key. The
- *       body does not say which (no oracle), the log does: {@code missing_api_key} / {@code invalid_api_key};</li>
- *   <li>403 {@code wrong_channel} (access denied): a valid consumer outside its channel's URL space;</li>
+ *   <li>401 {@code unauthenticated} + {@code WWW-Authenticate} (entry point): no credential, an unknown API key (profile
+ *       {@code local} only: {@code ApiKey ...}) or a bearer token that is not accepted ({@code Bearer ...}, with
+ *       {@code error="invalid_token"} when one was presented; the token and its claims are never echoed). The body
+ *       does not say which (no oracle), the log does: {@code missing_api_key} / {@code invalid_api_key} /
+ *       {@code missing_credentials} / {@code api_key_not_accepted} (outside {@code local}) or the reason of a
+ *       {@link BearerAuthenticationException};</li>
+ *   <li>403 {@code wrong_channel} (access denied): a valid consumer outside its channel's URL space, or a valid token
+ *       without the app role of its channel (logged {@code missing_role}, {@code Bearer error="insufficient_scope"});</li>
  *   <li>429 {@code rate_limited} + {@code Retry-After} ({@link #rateLimited}): an authenticated consumer over its token
  *       bucket, see {@code ratelimit.RateLimitFilter};</li>
  *   <li>404 {@code not_found} ({@link #notFound()}): the deny-by-default chains, outside the API;</li>
@@ -49,24 +55,71 @@ public class ApiSecurityProblemHandler implements AuthenticationEntryPoint, Acce
     /** Webhook chain (docs/adr/0008): the PSP authenticates with a signature of the body, never with an API key. */
     static final String WEBHOOK_WWW_AUTHENTICATE = "PspSignature realm=\"payment-gateway-webhooks\"";
 
+    /** OAuth2 bearer challenge (RFC 6750). */
+    static final String BEARER_CHALLENGE = "Bearer realm=\"payment-gateway\"";
+
     private static final Logger log = LoggerFactory.getLogger(ApiSecurityProblemHandler.class);
 
     private final JsonMapper jsonMapper;
+    private final boolean apiKeysAccepted;
+    private final boolean bearerAccepted;
 
+    /** API keys only (the historical behaviour, unit tests). */
     public ApiSecurityProblemHandler(JsonMapper jsonMapper) {
+        this(jsonMapper, true, false);
+    }
+
+    /** {@code apiKeysAccepted}: profile {@code local}; {@code bearerAccepted}: JWT authentication configured. */
+    public ApiSecurityProblemHandler(JsonMapper jsonMapper, boolean apiKeysAccepted, boolean bearerAccepted) {
         this.jsonMapper = jsonMapper;
+        this.apiKeysAccepted = apiKeysAccepted;
+        this.bearerAccepted = bearerAccepted;
     }
 
     @Override
     public void commence(HttpServletRequest request, HttpServletResponse response, AuthenticationException e)
             throws IOException {
-        String reason = request.getHeader(ApiKeyAuthenticationConverter.HEADER) == null
-                ? "missing_api_key" : "invalid_api_key";
-        log.warn("API request rejected: 401 {} {} from {} ({})", request.getMethod(),
-                loggable(request.getRequestURI()), request.getRemoteAddr(), reason);
-        response.setHeader(HttpHeaders.WWW_AUTHENTICATE, WWW_AUTHENTICATE);
-        write(response, HttpStatus.UNAUTHORIZED, "unauthenticated",
-                "Missing or invalid " + ApiKeyAuthenticationConverter.HEADER);
+        String reason;
+        String tokenError = null;
+        String client = "";
+        if (e instanceof BearerAuthenticationException bearer) {
+            reason = bearer.reason();
+            tokenError = "invalid_token";
+            // Only set for a token whose signature was verified; still client input for the log.
+            client = bearer.clientId() == null ? "" : ", client " + loggable(truncate(bearer.clientId()));
+        } else if (e instanceof OAuth2AuthenticationException) {
+            // Refused by the bearer token resolver before any validation: several tokens, malformed header.
+            reason = "malformed_request";
+            tokenError = "invalid_request";
+        } else if (request.getHeader(ApiKeyAuthenticationConverter.HEADER) != null) {
+            reason = apiKeysAccepted ? "invalid_api_key" : "api_key_not_accepted";
+        } else {
+            reason = apiKeysAccepted ? "missing_api_key" : "missing_credentials";
+        }
+        log.warn("API request rejected: 401 {} {} from {} ({}{})", request.getMethod(),
+                loggable(request.getRequestURI()), request.getRemoteAddr(), reason, client);
+        challenge(response, tokenError);
+        write(response, HttpStatus.UNAUTHORIZED, "unauthenticated", apiKeysAccepted && !bearerAccepted
+                ? "Missing or invalid " + ApiKeyAuthenticationConverter.HEADER
+                : bearerAccepted && !apiKeysAccepted ? "Missing or invalid bearer token"
+                : "Missing or invalid credentials");
+    }
+
+    /** One challenge per accepted scheme; the Bearer one carries the RFC 6750 error code (never the token). */
+    private void challenge(HttpServletResponse response, String tokenError) {
+        boolean first = true;
+        if (apiKeysAccepted) {
+            response.setHeader(HttpHeaders.WWW_AUTHENTICATE, WWW_AUTHENTICATE);
+            first = false;
+        }
+        if (bearerAccepted) {
+            String value = tokenError == null ? BEARER_CHALLENGE : BEARER_CHALLENGE + ", error=\"" + tokenError + "\"";
+            if (first) {
+                response.setHeader(HttpHeaders.WWW_AUTHENTICATE, value);
+            } else {
+                response.addHeader(HttpHeaders.WWW_AUTHENTICATE, value);
+            }
+        }
     }
 
     @Override
@@ -74,8 +127,13 @@ public class ApiSecurityProblemHandler implements AuthenticationEntryPoint, Acce
             throws IOException {
         Authentication authentication = SecurityContextHolder.getContextHolderStrategy().getContext().getAuthentication();
         if (authentication != null && authentication.getPrincipal() instanceof ConsumerPrincipal principal) {
-            log.warn("API request rejected: 403 {} {} from {} (wrong_channel, consumer {})", request.getMethod(),
-                    loggable(request.getRequestURI()), request.getRemoteAddr(), principal.consumerId());
+            boolean missingRole = authentication instanceof ConsumerJwtAuthenticationToken jwt && !jwt.roleGranted();
+            log.warn("API request rejected: 403 {} {} from {} ({}, consumer {})", request.getMethod(),
+                    loggable(request.getRequestURI()), request.getRemoteAddr(),
+                    missingRole ? "missing_role" : "wrong_channel", principal.consumerId());
+            if (authentication instanceof ConsumerJwtAuthenticationToken) {
+                response.setHeader(HttpHeaders.WWW_AUTHENTICATE, BEARER_CHALLENGE + ", error=\"insufficient_scope\"");
+            }
             write(response, HttpStatus.FORBIDDEN, "wrong_channel",
                     "Consumer channel " + principal.channel() + " cannot call this endpoint");
             return;
@@ -178,6 +236,10 @@ public class ApiSecurityProblemHandler implements AuthenticationEntryPoint, Acce
         response.setStatus(status.value());
         response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
         jsonMapper.writeValue(response.getOutputStream(), problem);
+    }
+
+    private static String truncate(String value) {
+        return value.length() > 64 ? value.substring(0, 64) + "..." : value;
     }
 
     /** The path is client input: control characters out (no forged log lines), length capped. */

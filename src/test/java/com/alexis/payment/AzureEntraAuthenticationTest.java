@@ -57,7 +57,6 @@ class AzureEntraAuthenticationTest {
     private static final String AZURE_POSTGRES_SCOPE = "https://ossrdbms-aad.database.windows.net/.default";
 
     private static final String AES_KEY = "OR+gyWqOKMP+WybfmCTzFW1LYLAZ6u2d5zCW46iv4fI=";
-    private static final String CHECKOUT_SHA = "180571dc3b0a005f768df736f1f36be396b48b5827f9caf4bc8352f4efdec9c6";
 
     /** Token returned by the test credential, and scopes it was asked for. */
     static volatile String tokenToReturn = FAKE_TOKEN;
@@ -136,14 +135,13 @@ class AzureEntraAuthenticationTest {
         // Config tree as the chart mounts it in entra mode: no DB_PASSWORD (nor DB_USER) file.
         Path secrets = Files.createDirectories(dir.resolve("secrets"));
         Files.writeString(secrets.resolve("payment.crypto.keys.azure-2026-11"), AES_KEY + "\n");
-        Files.writeString(secrets.resolve("API_KEY_SHA256_CHECKOUT_WEB"), CHECKOUT_SHA + "\n");
         Path consumers = Files.writeString(dir.resolve("consumers.yml"), """
                 payment:
                   consumers:
                     - id: "checkout-web"
                       channel: "ECOMMERCE"
                       merchant-id: "merchant-azure"
-                      api-key-sha256: ${API_KEY_SHA256_CHECKOUT_WEB}
+                      client-id: "11111111-aaaa-4aaa-8aaa-111111111111"
                 """);
 
         try (ConfigurableApplicationContext context = new SpringApplicationBuilder(PaymentGatewayApplication.class)

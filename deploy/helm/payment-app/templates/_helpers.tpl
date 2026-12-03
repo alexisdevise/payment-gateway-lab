@@ -322,7 +322,7 @@ Parameters (dict): root = chart context; psp = true for the app.
 {{- range ($fqdn.extraDnsNames | default list) }}
 - matchName: {{ . | quote }}
 {{- end }}
-{{- if eq .root.Values.postgres.auth "entra" }}
+{{- if or (eq .root.Values.postgres.auth "entra") .root.Values.jwt.issuer }}
 - matchName: {{ include "payment-app.entraAuthorityHost" .root | quote }}
 {{- end }}
 {{- end }}

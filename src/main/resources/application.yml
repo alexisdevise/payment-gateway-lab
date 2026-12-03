@@ -50,7 +50,29 @@ management:
 payment:
   crypto:
     keys: {}
+  # Registered consumer applications (ConsumerProperties). Profile local: id, channel, merchant-id and api-key-sha256 (the
+  # X-Api-Key hash), see application-local.yml. Everywhere else (AKS) API keys are NOT accepted: each consumer has
+  # id, channel, merchant-id and client-id, the OAuth2 client (Entra ID app registration, client credentials) whose
+  # access token has azp (v2) or appid (v1) = client-id and the app role of the channel in roles: payments.authorize
+  # (ECOMMERCE) / payments.manage (MERCHANT_BO). The merchant is this entry's, never a claim (docs/adr/0009). An
+  # api-key-sha256 outside local, or a missing client-id, fails the startup.
+  #   consumers:
+  #     - id: checkout-web
+  #       channel: ECOMMERCE
+  #       merchant-id: merchant-demo
+  #       client-id: 00000000-0000-0000-0000-000000000000
   consumers: []
+  # Validation of the JWT bearer tokens (JwtProperties, validated at startup; ConsumerJwtValidator). Required outside
+  # profile local, optional in local. RS256 only (none / HS* refused), exact issuer, audience contained in aud, exp
+  # required, exp / nbf with clock-skew, no scp claim (delegated user token). No OIDC discovery: the application starts
+  # without network, the signing keys are fetched at the first token (cached, refreshed on an unknown key id).
+  # Entra ID v2 in Azure (login.microsoftonline.com is in the egress list, docs/adr/0006):
+  #   issuer: https://login.microsoftonline.com/<tenant-id>/v2.0
+  #   audience: <payment-api-client-id>              # GUID: a v2 access token has the API's CLIENT ID in aud, never api://... (refused at startup)
+  #   jwk-set-uri: https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys   # https required (plain http: localhost only)
+  security:
+    jwt:
+      clock-skew: 60s      # tolerance on exp / nbf, at most 5m
   # Rate limit per consumer (RateLimitProperties, validated at startup; RateLimitFilter): one token bucket per registered
   # consumer id, on both API chains, after authentication (a 401 / 403 consumes no token). Over the limit: 429
   # rate_limited + Retry-After (whole seconds), nothing reaches the controller. PER REPLICA, in memory: with N replicas
